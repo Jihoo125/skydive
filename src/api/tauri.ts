@@ -1,0 +1,106 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AgentStateSnapshot,
+  AppSettings,
+  ApprovalDecision,
+  DesktopObservation,
+  DiagnosticLogEntry,
+  EndpointConfig,
+  EndpointExportBundle,
+  EndpointTestResult,
+  EndpointUpsertRequest,
+  MonitorInfo,
+  OverlayUpdatePayload,
+  SpeechSynthesisResult,
+  StreamDeltaPayload,
+  SystemDiagnostics,
+  TaskEventRecord,
+  TaskSessionRecord,
+  TranscriptionResult,
+  WindowInfo,
+} from "@/types";
+
+export function formatError(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.message === "string") return rec.message;
+  }
+  return String(err);
+}
+
+export const api = {
+  // Settings
+  getSettings: () => invoke<AppSettings>("get_settings"),
+  saveSettings: (settings: AppSettings) =>
+    invoke<AppSettings>("save_settings", { settings }),
+  setVoiceApiKey: (apiKey: string) =>
+    invoke<boolean>("set_voice_api_key", { apiKey }),
+
+  // Endpoints
+  listEndpoints: () => invoke<EndpointConfig[]>("list_endpoints"),
+  upsertEndpoint: (request: EndpointUpsertRequest) =>
+    invoke<EndpointConfig>("upsert_endpoint", { request }),
+  duplicateEndpoint: (endpointId: string) =>
+    invoke<EndpointConfig>("duplicate_endpoint", { endpointId }),
+  deleteEndpoint: (endpointId: string) =>
+    invoke<void>("delete_endpoint", { endpointId }),
+  setDefaultEndpoint: (endpointId: string) =>
+    invoke<EndpointConfig>("set_default_endpoint", { endpointId }),
+  exportEndpoints: () => invoke<EndpointExportBundle>("export_endpoints"),
+  importEndpoints: (bundleJson: string) =>
+    invoke<EndpointConfig[]>("import_endpoints", { bundleJson }),
+  testEndpointConnection: (endpointId: string) =>
+    invoke<EndpointTestResult>("test_endpoint_connection", { endpointId }),
+  testEndpointVision: (endpointId: string) =>
+    invoke<EndpointTestResult>("test_endpoint_vision", { endpointId }),
+
+  // Perception
+  getMonitors: () => invoke<MonitorInfo[]>("get_monitors"),
+  getVisibleWindows: () => invoke<WindowInfo[]>("get_visible_windows"),
+  captureDesktopPreview: (includeOcr = false) =>
+    invoke<DesktopObservation>("capture_desktop_preview", { includeOcr }),
+
+  // Agent Control
+  getAgentState: () => invoke<AgentStateSnapshot>("get_agent_state"),
+  startAgentTask: (instruction: string, endpointId: string | null) =>
+    invoke<string>("start_agent_task", { instruction, endpointId }),
+  stopAgentTask: () => invoke<void>("stop_agent_task"),
+  pauseAgentTask: () => invoke<void>("pause_agent_task"),
+  resumeAgentTask: () => invoke<void>("resume_agent_task"),
+  resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
+    invoke<void>("resolve_approval", { approvalId, decision }),
+  replyToAgent: (reply: string) => invoke<void>("reply_to_agent", { reply }),
+
+  // Voice
+  transcribeVoice: (audioBase64: string, mimeType: string) =>
+    invoke<TranscriptionResult>("transcribe_voice", { audioBase64, mimeType }),
+  synthesizeVoice: (text: string) =>
+    invoke<SpeechSynthesisResult>("synthesize_voice", { text }),
+  interruptVoice: () => invoke<void>("interrupt_voice"),
+
+  // History & Diagnostics
+  listTaskSessions: (limit = 30) =>
+    invoke<TaskSessionRecord[]>("list_task_sessions", { limit }),
+  listSessionEvents: (sessionId: string) =>
+    invoke<TaskEventRecord[]>("list_session_events", { sessionId }),
+  clearTaskHistory: () => invoke<void>("clear_task_history"),
+  listDiagnosticLogs: (limit = 200, level?: string) =>
+    invoke<DiagnosticLogEntry[]>("list_diagnostic_logs", { limit, level }),
+  clearDiagnosticLogs: () => invoke<void>("clear_diagnostic_logs"),
+  exportDiagnosticLogs: () => invoke<string>("export_diagnostic_logs"),
+  getSystemDiagnostics: () => invoke<SystemDiagnostics>("get_system_diagnostics"),
+
+  // Events
+  onAgentState: (cb: (payload: AgentStateSnapshot) => void): Promise<UnlistenFn> =>
+    listen<AgentStateSnapshot>("agent://state", (e) => cb(e.payload)),
+  onStreamDelta: (cb: (payload: StreamDeltaPayload) => void): Promise<UnlistenFn> =>
+    listen<StreamDeltaPayload>("agent://stream", (e) => cb(e.payload)),
+  onTaskEvent: (cb: (payload: TaskEventRecord) => void): Promise<UnlistenFn> =>
+    listen<TaskEventRecord>("agent://event", (e) => cb(e.payload)),
+  onObservation: (cb: (payload: DesktopObservation) => void): Promise<UnlistenFn> =>
+    listen<DesktopObservation>("agent://observation", (e) => cb(e.payload)),
+  onOverlayUpdate: (cb: (payload: OverlayUpdatePayload) => void): Promise<UnlistenFn> =>
+    listen<OverlayUpdatePayload>("overlay://update", (e) => cb(e.payload)),
+};

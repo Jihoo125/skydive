@@ -1,0 +1,116 @@
+# Open Skydive
+
+**An independent, open-source AI desktop agent for Windows 10/11 x64 — built with Tauri 2, Rust, React, TypeScript, and native Windows APIs.**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+
+Open Skydive lets you observe, understand, and control your Windows desktop using natural-language text or voice instructions, powered by **any compatible AI model and custom API endpoint you choose** — cloud or 100% local — with zero vendor lock-in.
+
+> **Independence Notice:** Open Skydive is an independent open-source project with its own architecture, codebase, and branding. It is not affiliated with, endorsed by, or dependent on OpenAI's proprietary Skydive product or internal APIs.
+
+---
+
+## Key Features
+
+- **Provider-Independent Custom AI Endpoint Manager**
+  - Configure OpenAI, OpenAI-compatible gateways, local inference servers (Ollama, LM Studio, vLLM, llama.cpp), or custom HTTP providers without editing source code.
+  - Explicit protocol selection per endpoint: **OpenAI Chat Completions API** (`/chat/completions`) and **OpenAI Responses API** (`/responses`).
+  - Full control over Base URL, API path, Model ID, custom auth headers, custom HTTP headers, timeout, retries, optional temperature, custom JSON parameters, and explicit capability toggles (Vision, Streaming, Structured JSON, Tool Calling, Context Window, Max Output Tokens).
+  - Switch endpoints and models live without restarting.
+  - Built-in **Test Connection** and **Test Vision Support** diagnostics.
+  - Secure API key storage in **Windows Credential Manager** (with Windows DPAPI support); secrets are never written to SQLite, logs, error messages, or exported JSON configs.
+
+- **Native Windows Desktop Perception & Interaction**
+  - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
+  - **Windows UI Automation (UIA)** semantic tree inspection and pattern execution (`InvokePattern`, `ValuePattern`) with automatic password field redaction.
+  - Native **Windows 10/11 WinRT OCR** (`Windows.Media.Ocr`) fallback with zero external binaries.
+  - Smooth, cancellable Win32 `SendInput` mouse movement, clicking, dragging, scrolling, full Unicode text typing, keyboard shortcuts, and window switching.
+  - Perceptual difference hashing (dHash) to detect unchanged screens and avoid wasteful model calls.
+
+- **Safety & User Control First**
+  - Configurable **Global Emergency Stop shortcut** (default `Ctrl+Shift+X`) plus `Esc` in-app and prominent red Stop button for instant cancellation.
+  - Live **Pause / Resume** controls.
+  - Strict separation between **Observation Permissions** and **Execution Permissions**.
+  - **Confirmation Gate** before consequential actions (Send, Submit, Delete, Shift+Delete, Purchase, App Launch, sensitive windows like terminals/email/banking).
+  - Sensitive window privacy blocklist (e.g., password managers withheld from capture by default).
+  - Prompt-injection framing (`<untrusted_screen_observation>`) and on-screen injection pattern detection.
+  - Shell/script execution disabled by default and always gated by explicit per-action approval.
+
+- **Polished Windows 11 Fluent UI & Visual HUD**
+  - Floating natural-language command bar with live status indicator and streaming model output.
+  - Real-time Activity & Reasoning panel with plan checklist, approval cards, clarification prompts, and local SQLite task history.
+  - Live Desktop Perception preview with highlighted UIA boxes, OCR inspector, and optional click-through transparent desktop HUD overlay.
+  - Dark, Light, and System themes.
+
+- **Modular Voice Interaction**
+  - Push-to-Talk and Voice Activity Detection (VAD) modes with real microphone selection and level meter.
+  - Speech-to-Text via WebView Speech Recognition or custom OpenAI-compatible `/audio/transcriptions` (e.g., Whisper / local `whisper.cpp`).
+  - Optional Text-to-Speech via native Windows Speech Synthesis or custom `/audio/speech`, with instant voice interruption.
+
+---
+
+## Quick Start
+
+### Installation (Prebuilt Windows x64 Installer)
+
+1. Download the latest Windows x64 installer (`.exe` NSIS setup or `.msi`) from the [GitHub Releases](https://github.com/Jihoo125/skydive/releases) page (or build locally using [docs/BUILDING.md](docs/BUILDING.md)).
+2. Run the installer (requires Windows 10/11 x64; WebView2 Runtime is included on Windows 11 and bootstrapped automatically on Windows 10).
+3. Launch **Open Skydive**, open **Settings → AI Endpoints**, and configure your model provider.
+
+### Example Custom Endpoint Configuration
+
+| Field | Example (Custom Cloud) | Example (Local Ollama) |
+|---|---|---|
+| Display Name | `My Vision Model` | `Local Qwen2.5-VL` |
+| Base URL | `https://api.example.com/v1` | `http://localhost:11434/v1` |
+| API Path | `/chat/completions` | `/chat/completions` |
+| Model ID | `my-vision-model` | `qwen2.5vl:7b` |
+| Protocol | `OpenAI Chat Completions API` | `OpenAI Chat Completions API` |
+| API Key | User-provided secret (Windows Credential Manager) | *(optional)* |
+
+See [docs/API_PROVIDERS.md](docs/API_PROVIDERS.md) for Responses API, LM Studio, vLLM, custom headers, and capability settings.
+
+---
+
+## Building & Testing From Source
+
+Prerequisites: Windows 10/11 x64, Node.js 20+, Rust stable (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools (C++ workload + Windows 10/11 SDK).
+
+```powershell
+# 1. Install frontend dependencies
+npm install
+
+# 2. Run frontend typecheck and unit tests
+npm run typecheck
+npm run test
+
+# 3. Run Rust unit + mocked HTTP/SSE integration tests (requires no API keys)
+.\scripts\with-msvc.ps1 cargo test --manifest-path src-tauri\Cargo.toml
+
+# 4. Run development app
+.\scripts\with-msvc.ps1 npm run tauri dev
+
+# 5. Build production Windows x64 installers (NSIS .exe & MSI)
+.\scripts\with-msvc.ps1 npm run tauri build
+```
+
+Full setup instructions live in [docs/BUILDING.md](docs/BUILDING.md).
+
+---
+
+## Documentation
+
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [AI Providers & Custom Endpoints Guide](docs/API_PROVIDERS.md)
+- [Building & Packaging Guide](docs/BUILDING.md)
+- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+- [Security Policy & Threat Model](SECURITY.md)
+- [Contributing Guide](CONTRIBUTING.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+
+---
+
+## License
+
+Open Skydive is released under the [MIT License](LICENSE).

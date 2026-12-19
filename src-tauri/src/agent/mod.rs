@@ -1,0 +1,1250 @@
+use crate::ai::parser::{parse_agent_plan, AgentPlanResponse, GoalStatus, ProposedAction};
+use crate::ai::prompts::{build_observation_user_prompt, AGENT_SYSTEM_PROMPT};
+use crate::ai::{AiImage, AiMessage, AiRequest, DeltaCallback, EndpointManager};
+use crate::error::{AppError, AppResult};
+use crate::interaction::{
+    resolve_proposed_action, InteractionBackend, ResolvedAction, Win32InteractionBackend,
+};
+use crate::logging::DiagnosticLogger;
+use crate::models::{
+    AppSettings, CaptureSettings, ObservationPermissions, TaskEventRecord, TaskSessionRecord,
+};
+use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
+use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
+use crate::safety::{
+    assess_action, detect_prompt_injection, ApprovalDecision, ApprovalGate, ApprovalRequestPayload,
+    PauseController, RiskLevel,
+};
+use crate::storage::Database;
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    Idle,
+    Observing,
+    Thinking,
+    Executing,
+    Paused,
+    AwaitingApproval,
+    AwaitingUserInput,
+    Completed,
+    Cancelled,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStateSnapshot {
+    pub session_id: Option<String>,
+    pub status: AgentStatus,
+    pub instruction: Option<String>,
+    pub endpoint_id: Option<String>,
+    pub model_id: Option<String>,
+    pub step_number: u32,
+    pub max_steps: u32,
+    pub reasoning_summary: String,
+    pub plan_steps: Vec<String>,
+    pub current_action: Option<String>,
+    pub final_message: Option<String>,
+    pub pending_approval: Option<ApprovalRequestPayload>,
+    pub pending_question: Option<UserQuestionPayload>,
+    pub error_message: Option<String>,
+    pub paused: bool,
+}
+
+impl Default for AgentStateSnapshot {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            status: AgentStatus::Idle,
+            instruction: None,
+            endpoint_id: None,
+            model_id: None,
+            step_number: 0,
+            max_steps: 25,
+            reasoning_summary: String::new(),
+            plan_steps: Vec::new(),
+            current_action: None,
+            final_message: None,
+            pending_approval: None,
+            pending_question: None,
+            error_message: None,
+            paused: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserQuestionPayload {
+    pub id: String,
+    pub session_id: String,
+    pub question: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamDeltaPayload {
+    pub session_id: String,
+    pub step_number: u32,
+    pub delta: String,
+    pub reset: bool,
+}
+
+/// Abstract perception source so integration tests can inject deterministic snapshots.
+#[async_trait]
+pub trait PerceptionProvider: Send + Sync {
+    async fn observe(
+        &self,
+        capture_settings: CaptureSettings,
+        obs_perms: ObservationPermissions,
+        max_dim_override: Option<u32>,
+        previous_hash: Option<String>,
+        include_ocr: bool,
+    ) -> AppResult<DesktopObservation>;
+}
+
+pub struct WindowsPerceptionProvider;
+
+#[async_trait]
+impl PerceptionProvider for WindowsPerceptionProvider {
+    async fn observe(
+        &self,
+        capture_settings: CaptureSettings,
+        obs_perms: ObservationPermissions,
+        max_dim_override: Option<u32>,
+        previous_hash: Option<String>,
+        include_ocr: bool,
+    ) -> AppResult<DesktopObservation> {
+        observe_desktop(
+            capture_settings,
+            obs_perms,
+            max_dim_override,
+            previous_hash,
+            include_ocr,
+        )
+        .await
+    }
+}
+
+/// Event emission sink decoupling agent orchestration from Tauri window transport.
+pub trait AgentEventSink: Send + Sync {
+    fn emit_state(&self, state: &AgentStateSnapshot);
+    fn emit_stream(&self, delta: &StreamDeltaPayload);
+    fn emit_event(&self, event: &TaskEventRecord);
+    fn emit_observation(&self, obs: &DesktopObservation);
+    fn emit_overlay(
+        &self,
+        settings: &AppSettings,
+        obs: Option<&DesktopObservation>,
+        payload: OverlayUpdatePayload,
+    );
+    fn hide_overlay(&self);
+}
+
+pub struct TauriEventSink {
+    app: AppHandle,
+}
+
+impl TauriEventSink {
+    pub fn new(app: AppHandle) -> Self {
+        Self { app }
+    }
+}
+
+impl AgentEventSink for TauriEventSink {
+    fn emit_state(&self, state: &AgentStateSnapshot) {
+        let _ = self.app.emit("agent://state", state);
+    }
+
+    fn emit_stream(&self, delta: &StreamDeltaPayload) {
+        let _ = self.app.emit("agent://stream", delta);
+    }
+
+    fn emit_event(&self, event: &TaskEventRecord) {
+        let _ = self.app.emit("agent://event", event);
+    }
+
+    fn emit_observation(&self, obs: &DesktopObservation) {
+        let _ = self.app.emit("agent://observation", obs);
+    }
+
+    fn emit_overlay(
+        &self,
+        settings: &AppSettings,
+        obs: Option<&DesktopObservation>,
+        payload: OverlayUpdatePayload,
+    ) {
+        let monitor = obs.and_then(|o| {
+            o.screenshot
+                .as_ref()
+                .and_then(|s| o.monitors.iter().find(|m| m.id == s.monitor_id))
+                .or_else(|| o.monitors.iter().find(|m| m.is_primary))
+                .or_else(|| o.monitors.first())
+        });
+        update_overlay(&self.app, &settings.appearance, monitor, payload);
+    }
+
+    fn hide_overlay(&self) {
+        hide_overlay(&self.app);
+    }
+}
+
+/// No-op/recording sink for automated tests.
+#[derive(Default)]
+pub struct RecordingEventSink {
+    pub states: Mutex<Vec<AgentStateSnapshot>>,
+    pub events: Mutex<Vec<TaskEventRecord>>,
+    pub streams: Mutex<Vec<String>>,
+}
+
+impl AgentEventSink for RecordingEventSink {
+    fn emit_state(&self, state: &AgentStateSnapshot) {
+        self.states.lock().unwrap().push(state.clone());
+    }
+    fn emit_stream(&self, delta: &StreamDeltaPayload) {
+        self.streams.lock().unwrap().push(delta.delta.clone());
+    }
+    fn emit_event(&self, event: &TaskEventRecord) {
+        self.events.lock().unwrap().push(event.clone());
+    }
+    fn emit_observation(&self, _obs: &DesktopObservation) {}
+    fn emit_overlay(
+        &self,
+        _settings: &AppSettings,
+        _obs: Option<&DesktopObservation>,
+        _payload: OverlayUpdatePayload,
+    ) {
+    }
+    fn hide_overlay(&self) {}
+}
+
+struct ActiveRunControl {
+    cancel: CancellationToken,
+    pause: PauseController,
+    pending_question_tx: Option<oneshot::Sender<String>>,
+}
+
+/// Coordinates the full observe -> plan -> validate -> approve -> execute -> observe loop.
+#[derive(Clone)]
+pub struct TaskOrchestrator {
+    db: Database,
+    endpoints: EndpointManager,
+    perception: Arc<dyn PerceptionProvider>,
+    interaction: Arc<dyn InteractionBackend>,
+    approval_gate: ApprovalGate,
+    state: Arc<Mutex<AgentStateSnapshot>>,
+    active_run: Arc<Mutex<Option<ActiveRunControl>>>,
+    sink: Arc<Mutex<Option<Arc<dyn AgentEventSink>>>>,
+    logger: DiagnosticLogger,
+    ripple_counter: Arc<AtomicU64>,
+}
+
+impl TaskOrchestrator {
+    pub fn new(
+        db: Database,
+        endpoints: EndpointManager,
+        logger: DiagnosticLogger,
+    ) -> Self {
+        Self::with_backends(
+            db,
+            endpoints,
+            Arc::new(WindowsPerceptionProvider),
+            Arc::new(Win32InteractionBackend),
+            logger,
+        )
+    }
+
+    pub fn with_backends(
+        db: Database,
+        endpoints: EndpointManager,
+        perception: Arc<dyn PerceptionProvider>,
+        interaction: Arc<dyn InteractionBackend>,
+        logger: DiagnosticLogger,
+    ) -> Self {
+        Self {
+            db,
+            endpoints,
+            perception,
+            interaction,
+            approval_gate: ApprovalGate::new(),
+            state: Arc::new(Mutex::new(AgentStateSnapshot::default())),
+            active_run: Arc::new(Mutex::new(None)),
+            sink: Arc::new(Mutex::new(None)),
+            logger,
+            ripple_counter: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn attach_sink(&self, sink: Arc<dyn AgentEventSink>) {
+        *self.sink.lock().unwrap() = Some(sink);
+    }
+
+    pub fn current_state(&self) -> AgentStateSnapshot {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn update_state(&self, f: impl FnOnce(&mut AgentStateSnapshot)) {
+        let snapshot = {
+            let mut guard = self.state.lock().unwrap();
+            f(&mut guard);
+            guard.clone()
+        };
+        if let Some(sink) = self.sink.lock().unwrap().clone() {
+            sink.emit_state(&snapshot);
+        }
+    }
+
+    fn record_event(
+        &self,
+        session_id: &str,
+        kind: &str,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        risk_level: Option<RiskLevel>,
+        save_history: bool,
+    ) {
+        let ev = TaskEventRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            kind: kind.to_string(),
+            title: title.into(),
+            detail: detail.into(),
+            risk_level: risk_level.map(|r| format!("{:?}", r).to_ascii_lowercase()),
+            timestamp: Utc::now(),
+        };
+        if save_history {
+            let _ = self.db.append_task_event(&ev);
+        }
+        if let Some(sink) = self.sink.lock().unwrap().clone() {
+            sink.emit_event(&ev);
+        }
+    }
+
+    /// Immediately cancels any running task, active network call, approval prompt, or wait.
+    pub fn cancel_current_task(&self) {
+        let had_active = {
+            let mut active = self.active_run.lock().unwrap();
+            if let Some(ctrl) = active.as_mut() {
+                ctrl.cancel.cancel();
+                ctrl.pause.resume();
+                if let Some(tx) = ctrl.pending_question_tx.take() {
+                    let _ = tx.send(String::new());
+                }
+                true
+            } else {
+                false
+            }
+        };
+        self.approval_gate.cancel_all();
+        if let Some(sink) = self.sink.lock().unwrap().clone() {
+            sink.hide_overlay();
+        }
+        if had_active {
+            self.update_state(|s| {
+                if matches!(
+                    s.status,
+                    AgentStatus::Observing
+                        | AgentStatus::Thinking
+                        | AgentStatus::Executing
+                        | AgentStatus::Paused
+                        | AgentStatus::AwaitingApproval
+                        | AgentStatus::AwaitingUserInput
+                ) {
+                    s.status = AgentStatus::Cancelled;
+                    s.paused = false;
+                    s.pending_approval = None;
+                    s.pending_question = None;
+                    s.current_action = None;
+                }
+            });
+            self.logger.warn("agent", "Task cancelled by user");
+        }
+    }
+
+    pub fn pause(&self) -> AppResult<()> {
+        let active = self.active_run.lock().unwrap();
+        let Some(ctrl) = active.as_ref() else {
+            return Err(AppError::InvalidInput("No active task to pause".into()));
+        };
+        ctrl.pause.pause();
+        self.update_state(|s| {
+            s.paused = true;
+            if matches!(
+                s.status,
+                AgentStatus::Observing | AgentStatus::Thinking | AgentStatus::Executing
+            ) {
+                s.status = AgentStatus::Paused;
+            }
+        });
+        self.logger.info("agent", "Task paused by user");
+        Ok(())
+    }
+
+    pub fn resume(&self) -> AppResult<()> {
+        let active = self.active_run.lock().unwrap();
+        let Some(ctrl) = active.as_ref() else {
+            return Err(AppError::InvalidInput("No active task to resume".into()));
+        };
+        ctrl.pause.resume();
+        self.update_state(|s| {
+            s.paused = false;
+            if s.status == AgentStatus::Paused {
+                s.status = AgentStatus::Observing;
+            }
+        });
+        self.logger.info("agent", "Task resumed by user");
+        Ok(())
+    }
+
+    pub fn submit_approval(&self, approval_id: &str, decision: ApprovalDecision) -> AppResult<()> {
+        self.approval_gate.resolve(approval_id, decision)?;
+        self.update_state(|s| {
+            s.pending_approval = None;
+        });
+        Ok(())
+    }
+
+    pub fn submit_user_reply(&self, reply: String) -> AppResult<()> {
+        let mut active = self.active_run.lock().unwrap();
+        let Some(ctrl) = active.as_mut() else {
+            return Err(AppError::InvalidInput("No active task waiting for reply".into()));
+        };
+        let Some(tx) = ctrl.pending_question_tx.take() else {
+            return Err(AppError::InvalidInput("Agent is not currently waiting for a reply".into()));
+        };
+        let _ = tx.send(reply);
+        self.update_state(|s| {
+            s.pending_question = None;
+            s.status = AgentStatus::Observing;
+        });
+        Ok(())
+    }
+
+    /// Starts a desktop task in a background Tokio task and returns the new session ID.
+    pub fn start_task(
+        &self,
+        instruction: String,
+        endpoint_id: Option<String>,
+    ) -> AppResult<String> {
+        let trimmed = instruction.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Please enter an instruction for Open Skydive.".into(),
+            ));
+        }
+
+        // Cancel any previously active run cleanly before starting a new one
+        self.cancel_current_task();
+
+        // Validate endpoint availability upfront so the user gets immediate feedback
+        let endpoint = match endpoint_id.as_deref() {
+            Some(id) => self.endpoints.get_endpoint(id)?,
+            None => self.endpoints.get_default_endpoint()?.ok_or_else(|| {
+                AppError::Config(
+                    "No AI endpoint configured. Open Settings > AI Endpoints to add your provider."
+                        .into(),
+                )
+            })?,
+        };
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+        let pause = PauseController::new();
+
+        {
+            let mut active = self.active_run.lock().unwrap();
+            *active = Some(ActiveRunControl {
+                cancel: cancel.clone(),
+                pause: pause.clone(),
+                pending_question_tx: None,
+            });
+        }
+
+        let orchestrator = self.clone();
+        let sid = session_id.clone();
+        let ep_id = endpoint.id.clone();
+
+        let task_future = async move {
+            if let Err(err) = orchestrator
+                .execute_task_loop(sid, trimmed, ep_id, cancel, pause)
+                .await
+            {
+                let msg = err.to_string();
+                orchestrator.logger.error("agent", format!("Task failed to start: {}", msg));
+                orchestrator.update_state(|s| {
+                    s.status = AgentStatus::Error;
+                    s.error_message = Some(msg);
+                    s.current_action = None;
+                    s.paused = false;
+                });
+            }
+        };
+
+        // Works safely whether invoked from a Tokio worker thread OR Tauri's main UI thread
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(task_future);
+        } else {
+            tauri::async_runtime::spawn(task_future);
+        }
+
+        Ok(session_id)
+    }
+
+    /// Runs the complete observe -> plan -> validate -> approve -> execute -> observe loop.
+    /// Public so automated integration tests can await completion deterministically.
+    pub async fn execute_task_loop(
+        &self,
+        session_id: String,
+        instruction: String,
+        endpoint_id: String,
+        cancel: CancellationToken,
+        pause: PauseController,
+    ) -> AppResult<AgentStateSnapshot> {
+        let initial_settings = self.db.load_settings().unwrap_or_default();
+        let save_history = initial_settings.privacy.save_task_history;
+        let max_steps = initial_settings.agent.max_steps_per_task.clamp(1, 100);
+        let endpoint_meta = self.endpoints.get_endpoint(&endpoint_id)?;
+
+        let mut session_record = TaskSessionRecord {
+            id: session_id.clone(),
+            instruction: instruction.clone(),
+            endpoint_id: Some(endpoint_meta.id.clone()),
+            model_id: Some(endpoint_meta.model_id.clone()),
+            status: "running".into(),
+            summary: None,
+            step_count: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        if save_history {
+            let _ = self.db.upsert_session(&session_record);
+        }
+
+        self.update_state(|s| {
+            *s = AgentStateSnapshot {
+                session_id: Some(session_id.clone()),
+                status: AgentStatus::Observing,
+                instruction: Some(instruction.clone()),
+                endpoint_id: Some(endpoint_meta.id.clone()),
+                model_id: Some(endpoint_meta.model_id.clone()),
+                step_number: 0,
+                max_steps,
+                reasoning_summary: "Starting task and inspecting current desktop state...".into(),
+                plan_steps: Vec::new(),
+                current_action: None,
+                final_message: None,
+                pending_approval: None,
+                pending_question: None,
+                error_message: None,
+                paused: false,
+            };
+        });
+
+        self.record_event(
+            &session_id,
+            "instruction",
+            "User instruction received",
+            &instruction,
+            Some(RiskLevel::ReadOnly),
+            save_history,
+        );
+
+        let mut action_history: Vec<String> = Vec::new();
+        let mut previous_hash: Option<String> = None;
+        let mut unchanged_streak = 0u32;
+
+        let loop_result: AppResult<String> = async {
+            for step in 1..=max_steps {
+                pause.wait_if_paused(&cancel).await?;
+                if cancel.is_cancelled() {
+                    return Err(AppError::Cancelled);
+                }
+
+                // Reload settings and active endpoint on each step so users can adjust permissions
+                // or switch settings live without restarting!
+                let settings = self.db.load_settings().unwrap_or_default();
+                let endpoint = self.endpoints.get_endpoint(&endpoint_id)?;
+                let using_vision = endpoint.capabilities.supports_vision
+                    && settings.observation.allow_screen_capture;
+
+                self.update_state(|s| {
+                    s.status = AgentStatus::Observing;
+                    s.step_number = step;
+                    s.current_action = Some("Observing desktop state".into());
+                });
+
+                // 1. Observe Desktop
+                let obs = self
+                    .perception
+                    .observe(
+                        settings.capture.clone(),
+                        settings.observation.clone(),
+                        endpoint.capabilities.image_max_dimension,
+                        previous_hash.clone(),
+                        settings.observation.allow_ocr,
+                    )
+                    .await?;
+
+                if let Some(sink) = self.sink.lock().unwrap().clone() {
+                    sink.emit_observation(&obs);
+                }
+
+                // Privacy guard: sensitive/blocked window detected
+                if let Some(blocked) = &obs.blocked_window_detected {
+                    self.record_event(
+                        &session_id,
+                        "warning",
+                        "Sensitive window shielded",
+                        blocked,
+                        Some(RiskLevel::High),
+                        save_history,
+                    );
+                    let approval_id = uuid::Uuid::new_v4().to_string();
+                    let rx = self.approval_gate.create_request(&approval_id);
+                    let payload = ApprovalRequestPayload {
+                        id: approval_id.clone(),
+                        session_id: session_id.clone(),
+                        action_label: "Allow temporary observation of sensitive window".into(),
+                        action_detail: blocked.clone(),
+                        risk_level: RiskLevel::High,
+                        reasons: vec![
+                            "This window matches your Privacy/Observation blocklist.".into(),
+                            "Screen capture and UI inspection were withheld until you confirm."
+                                .into(),
+                        ],
+                        target_x: None,
+                        target_y: None,
+                        window_title: obs.active_window.as_ref().map(|w| w.title.clone()),
+                    };
+                    self.update_state(|s| {
+                        s.status = AgentStatus::AwaitingApproval;
+                        s.pending_approval = Some(payload);
+                    });
+
+                    let decision = self
+                        .approval_gate
+                        .wait_for_decision(&approval_id, rx, &cancel)
+                        .await?;
+                    match decision {
+                        ApprovalDecision::Deny { reason } => {
+                            let msg = reason.unwrap_or_else(|| {
+                                "User declined observation of sensitive window.".into()
+                            });
+                            return Err(AppError::DeniedByUser(msg));
+                        }
+                        ApprovalDecision::Approve | ApprovalDecision::ApproveAndPause => {
+                            if matches!(decision, ApprovalDecision::ApproveAndPause) {
+                                pause.pause();
+                            }
+                            action_history.push(format!(
+                                "Step {}: User approved continuing while '{}' is active.",
+                                step, blocked
+                            ));
+                        }
+                    }
+                }
+
+                if let Some(shot) = &obs.screenshot {
+                    if !obs.changed_since_previous && step > 1 {
+                        unchanged_streak += 1;
+                    } else {
+                        unchanged_streak = 0;
+                    }
+                    previous_hash = Some(shot.perceptual_hash.clone());
+                }
+
+                // Update overlay with detected UI elements
+                if let Some(sink) = self.sink.lock().unwrap().clone() {
+                    let origin = obs
+                        .screenshot
+                        .as_ref()
+                        .map(|s| (s.origin_x, s.origin_y))
+                        .unwrap_or((0, 0));
+                    sink.emit_overlay(
+                        &settings,
+                        Some(&obs),
+                        OverlayUpdatePayload {
+                            active: true,
+                            status_text: format!(
+                                "Step {}/{} • Analyzing desktop ({})",
+                                step, max_steps, endpoint.model_id
+                            ),
+                            origin_x: origin.0,
+                            origin_y: origin.1,
+                            target_x: None,
+                            target_y: None,
+                            target_label: None,
+                            show_elements: settings.appearance.highlight_ui_elements,
+                            show_cursor_annotations: settings.appearance.show_cursor_annotations,
+                            elements: build_overlay_elements(&obs.ui_elements, None),
+                            ripple_nonce: self.ripple_counter.load(Ordering::Relaxed),
+                        },
+                    );
+                }
+
+                // 2. Format observation and scan for prompt injection
+                let (mut obs_text, coord_note) = format_observation_for_model(&obs, using_vision);
+                if unchanged_streak >= 1 {
+                    obs_text.push_str(&format!(
+                        "\nNOTE: Screen visual state appears unchanged for {} consecutive step(s). Consider verifying focus or trying an alternative approach.\n",
+                        unchanged_streak
+                    ));
+                }
+
+                let injection_warn = detect_prompt_injection(&obs_text);
+                if let Some(warn) = &injection_warn {
+                    self.logger.warn("safety", warn);
+                    self.record_event(
+                        &session_id,
+                        "warning",
+                        "Prompt injection guard triggered",
+                        warn,
+                        Some(RiskLevel::High),
+                        save_history,
+                    );
+                }
+
+                let history_text = action_history.join("\n");
+                let user_prompt = build_observation_user_prompt(
+                    &instruction,
+                    step,
+                    &history_text,
+                    &obs_text,
+                    &coord_note,
+                    injection_warn.as_deref(),
+                );
+
+                // 3. Call AI Model with streaming deltas
+                self.update_state(|s| {
+                    s.status = AgentStatus::Thinking;
+                    s.current_action = Some(format!("Consulting {}", endpoint.display_name));
+                });
+
+                if let Some(sink) = self.sink.lock().unwrap().clone() {
+                    sink.emit_stream(&StreamDeltaPayload {
+                        session_id: session_id.clone(),
+                        step_number: step,
+                        delta: String::new(),
+                        reset: true,
+                    });
+                }
+
+                let user_msg = if using_vision {
+                    if let Some(shot) = &obs.screenshot {
+                        AiMessage::user_with_image(
+                            user_prompt,
+                            AiImage {
+                                mime_type: shot.mime_type.clone(),
+                                base64_data: shot.base64_data.clone(),
+                                detail: Some("auto".into()),
+                            },
+                        )
+                    } else {
+                        AiMessage::user(user_prompt)
+                    }
+                } else {
+                    AiMessage::user(user_prompt)
+                };
+
+                let ai_req = AiRequest {
+                    messages: vec![AiMessage::system(AGENT_SYSTEM_PROMPT), user_msg],
+                    require_json: endpoint.capabilities.supports_structured_json,
+                    stream: settings.agent.stream_responses && endpoint.capabilities.supports_streaming,
+                    max_output_tokens: endpoint.capabilities.max_output_tokens,
+                };
+
+                let sink_for_delta = self.sink.lock().unwrap().clone();
+                let sid_for_delta = session_id.clone();
+                let delta_cb: Option<DeltaCallback> = sink_for_delta.map(|sink| {
+                    Arc::new(move |chunk: String| {
+                        sink.emit_stream(&StreamDeltaPayload {
+                            session_id: sid_for_delta.clone(),
+                            step_number: step,
+                            delta: chunk,
+                            reset: false,
+                        });
+                    }) as DeltaCallback
+                });
+
+                let ai_resp = self
+                    .endpoints
+                    .complete(Some(&endpoint.id), &ai_req, delta_cb, &cancel)
+                    .await?;
+
+                let plan: AgentPlanResponse = match parse_agent_plan(&ai_resp.text) {
+                    Ok(p) => p,
+                    Err(parse_err) => {
+                        self.logger.warn(
+                            "agent",
+                            format!("Plan parse retry on step {}: {}", step, parse_err),
+                        );
+                        // Attempt one structured JSON repair pass
+                        let repair_req = AiRequest {
+                            messages: vec![
+                                AiMessage::system(AGENT_SYSTEM_PROMPT),
+                                AiMessage::user(format!(
+                                    "Your previous response could not be parsed as the required JSON schema ({}). Convert your response into ONLY valid JSON matching the schema.\nPrevious response:\n{}",
+                                    parse_err,
+                                    ai_resp.text.chars().take(1200).collect::<String>()
+                                )),
+                            ],
+                            require_json: endpoint.capabilities.supports_structured_json,
+                            stream: false,
+                            max_output_tokens: Some(1024),
+                        };
+                        let repaired = self
+                            .endpoints
+                            .complete(Some(&endpoint.id), &repair_req, None, &cancel)
+                            .await?;
+                        parse_agent_plan(&repaired.text)?
+                    }
+                };
+
+                session_record.step_count = step;
+                session_record.updated_at = Utc::now();
+                if save_history {
+                    let _ = self.db.upsert_session(&session_record);
+                }
+
+                self.update_state(|s| {
+                    s.reasoning_summary = plan.reasoning_summary.clone();
+                    if !plan.plan_steps.is_empty() {
+                        s.plan_steps = plan.plan_steps.clone();
+                    }
+                });
+
+                self.record_event(
+                    &session_id,
+                    "reasoning",
+                    format!("Step {} plan", step),
+                    &plan.reasoning_summary,
+                    Some(RiskLevel::ReadOnly),
+                    save_history,
+                );
+
+                // Check completion or blocked status
+                if plan.goal_status == GoalStatus::Completed && plan.actions.is_empty() {
+                    let msg = plan
+                        .user_message
+                        .unwrap_or_else(|| plan.reasoning_summary.clone());
+                    return Ok(msg);
+                }
+
+                if plan.goal_status == GoalStatus::Blocked {
+                    let msg = plan
+                        .user_message
+                        .unwrap_or_else(|| plan.reasoning_summary.clone());
+                    return Err(AppError::AiProvider {
+                        status: None,
+                        message: format!("Agent cannot proceed: {}", msg),
+                    });
+                }
+
+                // Handle user clarification request
+                if plan.goal_status == GoalStatus::NeedsUser
+                    || plan
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, ProposedAction::AskUser { .. }))
+                {
+                    let (question, options) = plan
+                        .actions
+                        .iter()
+                        .find_map(|a| match a {
+                            ProposedAction::AskUser {
+                                question, options, ..
+                            } => Some((question.clone(), options.clone())),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            (
+                                plan.user_message
+                                    .clone()
+                                    .unwrap_or_else(|| plan.reasoning_summary.clone()),
+                                Vec::new(),
+                            )
+                        });
+
+                    let q_id = uuid::Uuid::new_v4().to_string();
+                    let (tx, rx) = oneshot::channel::<String>();
+                    {
+                        let mut active = self.active_run.lock().unwrap();
+                        if let Some(ctrl) = active.as_mut() {
+                            ctrl.pending_question_tx = Some(tx);
+                        }
+                    }
+
+                    self.record_event(
+                        &session_id,
+                        "question",
+                        "Clarification requested",
+                        &question,
+                        Some(RiskLevel::ReadOnly),
+                        save_history,
+                    );
+
+                    self.update_state(|s| {
+                        s.status = AgentStatus::AwaitingUserInput;
+                        s.pending_question = Some(UserQuestionPayload {
+                            id: q_id,
+                            session_id: session_id.clone(),
+                            question: question.clone(),
+                            options,
+                        });
+                    });
+
+                    let user_reply = tokio::select! {
+                        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                        ans = rx => ans.map_err(|_| AppError::Cancelled)?,
+                    };
+
+                    if cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+
+                    self.record_event(
+                        &session_id,
+                        "user_reply",
+                        "User replied",
+                        &user_reply,
+                        Some(RiskLevel::ReadOnly),
+                        save_history,
+                    );
+                    action_history.push(format!(
+                        "Step {}: Asked user \"{}\" -> User replied: \"{}\"",
+                        step, question, user_reply
+                    ));
+                    continue;
+                }
+
+                if plan.actions.is_empty() {
+                    let msg = plan
+                        .user_message
+                        .unwrap_or_else(|| plan.reasoning_summary.clone());
+                    return Ok(msg);
+                }
+
+                // 4. Validate, Approve, and Execute proposed actions (up to 4 per step)
+                for proposed in plan.actions.iter().take(4) {
+                    pause.wait_if_paused(&cancel).await?;
+                    if cancel.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
+
+                    let resolved = match resolve_proposed_action(proposed, &obs, using_vision) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            self.record_event(
+                                &session_id,
+                                "warning",
+                                "Invalid proposed action skipped",
+                                &err_str,
+                                Some(RiskLevel::Medium),
+                                save_history,
+                            );
+                            action_history.push(format!(
+                                "Step {}: Proposed action rejected ({}).",
+                                step, err_str
+                            ));
+                            continue;
+                        }
+                    };
+
+                    let assessment = assess_action(
+                        &resolved,
+                        obs.active_window.as_ref(),
+                        &settings.execution,
+                    );
+
+                    if !assessment.permitted {
+                        let reason = assessment.reasons.join(" ");
+                        self.record_event(
+                            &session_id,
+                            "error",
+                            format!("Blocked: {}", resolved.label()),
+                            &reason,
+                            Some(RiskLevel::Blocked),
+                            save_history,
+                        );
+                        action_history.push(format!(
+                            "Step {}: Action '{}' blocked by permissions: {}",
+                            step,
+                            resolved.label(),
+                            reason
+                        ));
+                        continue;
+                    }
+
+                    // Show target preview on overlay BEFORE asking approval or executing
+                    if let Some(sink) = self.sink.lock().unwrap().clone() {
+                        let origin = obs
+                            .screenshot
+                            .as_ref()
+                            .map(|s| (s.origin_x, s.origin_y))
+                            .unwrap_or((0, 0));
+                        let target_pt = resolved.target_point();
+                        let target_el_id = match &resolved {
+                            ResolvedAction::Click { target_element, .. }
+                            | ResolvedAction::TypeText { target_element, .. } => {
+                                target_element.as_ref().map(|e| e.id.as_str())
+                            }
+                            _ => None,
+                        };
+                        let nonce = self.ripple_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        sink.emit_overlay(
+                            &settings,
+                            Some(&obs),
+                            OverlayUpdatePayload {
+                                active: true,
+                                status_text: if assessment.requires_approval {
+                                    format!("Awaiting approval: {}", resolved.label())
+                                } else {
+                                    format!("Executing: {}", resolved.label())
+                                },
+                                origin_x: origin.0,
+                                origin_y: origin.1,
+                                target_x: target_pt.map(|p| p.0),
+                                target_y: target_pt.map(|p| p.1),
+                                target_label: Some(resolved.label().to_string()),
+                                show_elements: settings.appearance.highlight_ui_elements,
+                                show_cursor_annotations: settings.appearance.show_cursor_annotations,
+                                elements: build_overlay_elements(&obs.ui_elements, target_el_id),
+                                ripple_nonce: nonce,
+                            },
+                        );
+                    }
+
+                    if assessment.requires_approval {
+                        let approval_id = uuid::Uuid::new_v4().to_string();
+                        let rx = self.approval_gate.create_request(&approval_id);
+                        let target_pt = resolved.target_point();
+                        let detail_json =
+                            serde_json::to_string(&resolved).unwrap_or_else(|_| resolved.label().into());
+                        let payload = ApprovalRequestPayload {
+                            id: approval_id.clone(),
+                            session_id: session_id.clone(),
+                            action_label: resolved.label().to_string(),
+                            action_detail: detail_json,
+                            risk_level: assessment.risk_level,
+                            reasons: assessment.reasons.clone(),
+                            target_x: target_pt.map(|p| p.0),
+                            target_y: target_pt.map(|p| p.1),
+                            window_title: obs.active_window.as_ref().map(|w| w.title.clone()),
+                        };
+
+                        self.record_event(
+                            &session_id,
+                            "approval_requested",
+                            format!("Confirmation required: {}", resolved.label()),
+                            assessment.reasons.join(" "),
+                            Some(assessment.risk_level),
+                            save_history,
+                        );
+
+                        self.update_state(|s| {
+                            s.status = AgentStatus::AwaitingApproval;
+                            s.current_action = Some(format!("Waiting for approval: {}", resolved.label()));
+                            s.pending_approval = Some(payload);
+                        });
+
+                        let decision = self
+                            .approval_gate
+                            .wait_for_decision(&approval_id, rx, &cancel)
+                            .await?;
+
+                        match decision {
+                            ApprovalDecision::Deny { reason } => {
+                                let msg = reason.unwrap_or_else(|| "Denied by user".into());
+                                self.record_event(
+                                    &session_id,
+                                    "approval_denied",
+                                    format!("Denied: {}", resolved.label()),
+                                    &msg,
+                                    Some(RiskLevel::High),
+                                    save_history,
+                                );
+                                action_history.push(format!(
+                                    "Step {}: User DENIED action '{}' ({}). Do not retry without changing approach.",
+                                    step,
+                                    resolved.label(),
+                                    msg
+                                ));
+                                continue;
+                            }
+                            ApprovalDecision::Approve => {
+                                self.record_event(
+                                    &session_id,
+                                    "approval_granted",
+                                    format!("Approved: {}", resolved.label()),
+                                    "Approved by user",
+                                    Some(assessment.risk_level),
+                                    save_history,
+                                );
+                            }
+                            ApprovalDecision::ApproveAndPause => {
+                                self.record_event(
+                                    &session_id,
+                                    "approval_granted",
+                                    format!("Approved (then pause): {}", resolved.label()),
+                                    "Approved by user with pause after action",
+                                    Some(assessment.risk_level),
+                                    save_history,
+                                );
+                                pause.pause();
+                            }
+                        }
+                    }
+
+                    // 5. Execute permitted & approved action
+                    self.update_state(|s| {
+                        s.status = AgentStatus::Executing;
+                        s.current_action = Some(resolved.label().to_string());
+                    });
+
+                    let report = self
+                        .interaction
+                        .execute(
+                            &resolved,
+                            settings.agent.smooth_cursor_movement,
+                            settings.agent.prefer_uia_over_coordinates,
+                            &cancel,
+                        )
+                        .await?;
+
+                    self.record_event(
+                        &session_id,
+                        "action",
+                        resolved.label(),
+                        format!("{} ({})", report.detail, report.method),
+                        Some(assessment.risk_level),
+                        save_history,
+                    );
+
+                    action_history.push(format!(
+                        "Step {}: Executed '{}' -> {}",
+                        step,
+                        resolved.label(),
+                        report.detail
+                    ));
+                }
+
+                if plan.goal_status == GoalStatus::Completed {
+                    let msg = plan
+                        .user_message
+                        .unwrap_or_else(|| plan.reasoning_summary.clone());
+                    return Ok(msg);
+                }
+
+                // 6. Settle delay before next observation
+                let settle_ms = settings.agent.action_settle_delay_ms.min(5000);
+                if settle_ms > 0 {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
+                    }
+                }
+            }
+
+            Ok(format!(
+                "Reached maximum step limit ({}) for this task. Review the activity log or send a follow-up instruction to continue.",
+                max_steps
+            ))
+        }
+        .await;
+
+        // Clean up overlay and active run slot
+        if let Some(sink) = self.sink.lock().unwrap().clone() {
+            sink.hide_overlay();
+        }
+        {
+            let mut active = self.active_run.lock().unwrap();
+            *active = None;
+        }
+
+        match loop_result {
+            Ok(summary) => {
+                session_record.status = "completed".into();
+                session_record.summary = Some(summary.clone());
+                session_record.updated_at = Utc::now();
+                if save_history {
+                    let _ = self.db.upsert_session(&session_record);
+                }
+                self.record_event(
+                    &session_id,
+                    "completed",
+                    "Task completed",
+                    &summary,
+                    Some(RiskLevel::ReadOnly),
+                    save_history,
+                );
+                self.update_state(|s| {
+                    s.status = AgentStatus::Completed;
+                    s.current_action = None;
+                    s.final_message = Some(summary);
+                    s.pending_approval = None;
+                    s.pending_question = None;
+                    s.paused = false;
+                });
+            }
+            Err(AppError::Cancelled) => {
+                session_record.status = "cancelled".into();
+                session_record.summary = Some("Cancelled by user".into());
+                session_record.updated_at = Utc::now();
+                if save_history {
+                    let _ = self.db.upsert_session(&session_record);
+                }
+                self.record_event(
+                    &session_id,
+                    "cancelled",
+                    "Task cancelled",
+                    "Execution stopped immediately by user.",
+                    Some(RiskLevel::ReadOnly),
+                    save_history,
+                );
+                self.update_state(|s| {
+                    s.status = AgentStatus::Cancelled;
+                    s.current_action = None;
+                    s.pending_approval = None;
+                    s.pending_question = None;
+                    s.paused = false;
+                });
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                session_record.status = "error".into();
+                session_record.summary = Some(err_msg.clone());
+                session_record.updated_at = Utc::now();
+                if save_history {
+                    let _ = self.db.upsert_session(&session_record);
+                }
+                self.record_event(
+                    &session_id,
+                    "error",
+                    "Task stopped with error",
+                    &err_msg,
+                    Some(RiskLevel::High),
+                    save_history,
+                );
+                self.update_state(|s| {
+                    s.status = AgentStatus::Error;
+                    s.current_action = None;
+                    s.error_message = Some(err_msg);
+                    s.pending_approval = None;
+                    s.pending_question = None;
+                    s.paused = false;
+                });
+            }
+        }
+
+        Ok(self.current_state())
+    }
+}

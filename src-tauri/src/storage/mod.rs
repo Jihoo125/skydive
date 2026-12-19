@@ -1,0 +1,458 @@
+pub mod credentials;
+
+use crate::error::{AppError, AppResult};
+use crate::models::{AppSettings, EndpointConfig, TaskEventRecord, TaskSessionRecord};
+use chrono::{DateTime, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// SQLite-backed local storage for endpoints (metadata only, never API keys),
+/// application settings, task sessions, step events, and audit trail.
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> AppResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.init_schema()?;
+        Ok(db)
+    }
+
+    fn init_schema(&self) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS endpoints (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_sessions (
+                id TEXT PRIMARY KEY,
+                instruction TEXT NOT NULL,
+                endpoint_id TEXT,
+                model_id TEXT,
+                status TEXT NOT NULL,
+                summary TEXT,
+                step_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                risk_level TEXT,
+                timestamp TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES task_sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_task_events_session ON task_events(session_id, timestamp);
+            ",
+        )?;
+        Ok(())
+    }
+
+    // ---- Settings ----
+
+    pub fn load_settings(&self) -> AppResult<AppSettings> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let json = serde_json::to_string(settings)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at)
+             VALUES ('app_settings', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![json, now],
+        )?;
+        Ok(())
+    }
+
+    // ---- Endpoints ----
+
+    pub fn list_endpoints(&self) -> AppResult<Vec<EndpointConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT config_json, is_default FROM endpoints ORDER BY is_default DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let json: String = row.get(0)?;
+            let is_default: i64 = row.get(1)?;
+            Ok((json, is_default != 0))
+        })?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            let (json, is_default) = item?;
+            let mut ep: EndpointConfig = serde_json::from_str(&json)?;
+            ep.is_default = is_default;
+            list.push(ep);
+        }
+        Ok(list)
+    }
+
+    pub fn get_endpoint(&self, id: &str) -> AppResult<Option<EndpointConfig>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT config_json, is_default FROM endpoints WHERE id = ?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((json, is_default)) => {
+                let mut ep: EndpointConfig = serde_json::from_str(&json)?;
+                ep.is_default = is_default != 0;
+                Ok(Some(ep))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_endpoint(&self, endpoint: &EndpointConfig) -> AppResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+
+        if endpoint.is_default {
+            tx.execute("UPDATE endpoints SET is_default = 0", [])?;
+        }
+
+        let mut sanitized = endpoint.clone();
+        sanitized.has_api_key = false;
+        let json = serde_json::to_string(&sanitized)?;
+        tx.execute(
+            "INSERT INTO endpoints (id, display_name, is_default, config_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                display_name = excluded.display_name,
+                is_default = excluded.is_default,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![
+                sanitized.id,
+                sanitized.display_name,
+                if sanitized.is_default { 1 } else { 0 },
+                json,
+                sanitized.created_at.to_rfc3339(),
+                sanitized.updated_at.to_rfc3339(),
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_default_endpoint(&self, id: &str) -> AppResult<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM endpoints WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(AppError::EndpointNotFound(id.to_string()));
+        }
+        tx.execute("UPDATE endpoints SET is_default = 0", [])?;
+        tx.execute("UPDATE endpoints SET is_default = 1 WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_endpoint(&self, id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let affected = conn.execute("DELETE FROM endpoints WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    // ---- Sessions & Events ----
+
+    pub fn upsert_session(&self, session: &TaskSessionRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO task_sessions (id, instruction, endpoint_id, model_id, status, summary, step_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                status = excluded.status,
+                summary = excluded.summary,
+                step_count = excluded.step_count,
+                updated_at = excluded.updated_at",
+            params![
+                session.id,
+                session.instruction,
+                session.endpoint_id,
+                session.model_id,
+                session.status,
+                session.summary,
+                session.step_count,
+                session.created_at.to_rfc3339(),
+                session.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_task_event(&self, event: &TaskEventRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO task_events (id, session_id, kind, title, detail, risk_level, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.id,
+                event.session_id,
+                event.kind,
+                event.title,
+                event.detail,
+                event.risk_level,
+                event.timestamp.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self, limit: usize) -> AppResult<Vec<TaskSessionRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, instruction, endpoint_id, model_id, status, summary, step_count, created_at, updated_at
+             FROM task_sessions ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let created: String = row.get(7)?;
+            let updated: String = row.get(8)?;
+            Ok(TaskSessionRecord {
+                id: row.get(0)?,
+                instruction: row.get(1)?,
+                endpoint_id: row.get(2)?,
+                model_id: row.get(3)?,
+                status: row.get(4)?,
+                summary: row.get(5)?,
+                step_count: row.get(6)?,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn list_session_events(&self, session_id: &str) -> AppResult<Vec<TaskEventRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, kind, title, detail, risk_level, timestamp
+             FROM task_events WHERE session_id = ?1 ORDER BY timestamp ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let ts: String = row.get(6)?;
+            Ok(TaskEventRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                kind: row.get(2)?,
+                title: row.get(3)?,
+                detail: row.get(4)?,
+                risk_level: row.get(5)?,
+                timestamp: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    pub fn clear_history(&self) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute("DELETE FROM task_events", [])?;
+        conn.execute("DELETE FROM task_sessions", [])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ApiProtocol;
+
+    #[test]
+    fn settings_persistence_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let mut settings = AppSettings::default();
+        settings.appearance.theme = "light".into();
+        settings.capture.max_image_dimension = 1024;
+        settings.execution.allow_app_launch = true;
+
+        db.save_settings(&settings).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn endpoint_default_switching_and_deletion() {
+        let db = Database::open_in_memory().unwrap();
+        let mut ep1 = EndpointConfig::default();
+        ep1.id = "ep-1".into();
+        ep1.display_name = "Local Ollama".into();
+        ep1.base_url = "http://localhost:11434/v1".into();
+        ep1.model_id = "qwen2.5vl".into();
+        ep1.is_default = true;
+
+        let mut ep2 = EndpointConfig::default();
+        ep2.id = "ep-2".into();
+        ep2.display_name = "Responses Endpoint".into();
+        ep2.base_url = "https://api.example.com/v1".into();
+        ep2.api_path = "/responses".into();
+        ep2.protocol = ApiProtocol::Responses;
+        ep2.model_id = "custom-vision".into();
+
+        db.upsert_endpoint(&ep1).unwrap();
+        db.upsert_endpoint(&ep2).unwrap();
+
+        let list = db.list_endpoints().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "ep-1");
+        assert!(list[0].is_default);
+
+        db.set_default_endpoint("ep-2").unwrap();
+        let list = db.list_endpoints().unwrap();
+        assert_eq!(list[0].id, "ep-2");
+        assert!(list[0].is_default);
+        assert!(!list[1].is_default);
+
+        assert!(db.delete_endpoint("ep-1").unwrap());
+        assert_eq!(db.list_endpoints().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_and_events_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let session = TaskSessionRecord {
+            id: "sess-1".into(),
+            instruction: "Open Notepad".into(),
+            endpoint_id: Some("ep-1".into()),
+            model_id: Some("test-model".into()),
+            status: "completed".into(),
+            summary: Some("Done".into()),
+            step_count: 2,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_session(&session).unwrap();
+        db.append_task_event(&TaskEventRecord {
+            id: "ev-1".into(),
+            session_id: "sess-1".into(),
+            kind: "action".into(),
+            title: "Click Start".into(),
+            detail: "Clicked button".into(),
+            risk_level: Some("low".into()),
+            timestamp: now,
+        })
+        .unwrap();
+
+        let sessions = db.list_sessions(10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let events = db.list_session_events("sess-1").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Click Start");
+    }
+}

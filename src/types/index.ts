@@ -1,0 +1,382 @@
+export type ApiProtocol = "chat_completions" | "responses";
+
+export interface ModelCapabilities {
+  supports_vision: boolean;
+  image_max_dimension: number | null;
+  image_max_bytes: number | null;
+  supports_structured_json: boolean;
+  supports_streaming: boolean;
+  supports_tool_calling: boolean;
+  context_window: number | null;
+  max_output_tokens: number | null;
+}
+
+export interface EndpointConfig {
+  id: string;
+  provider_name: string;
+  display_name: string;
+  base_url: string;
+  api_path: string;
+  model_id: string;
+  protocol: ApiProtocol;
+  auth_header_name: string;
+  auth_prefix: string;
+  custom_headers: Record<string, string>;
+  timeout_seconds: number;
+  max_retries: number;
+  temperature: number | null;
+  custom_params: Record<string, unknown>;
+  capabilities: ModelCapabilities;
+  is_default: boolean;
+  has_api_key: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EndpointUpsertRequest {
+  config: EndpointConfig;
+  api_key: string | null;
+}
+
+export interface EndpointExportBundle {
+  schema_version: number;
+  exported_at: string;
+  note: string;
+  endpoints: EndpointConfig[];
+}
+
+export interface EndpointTestResult {
+  ok: boolean;
+  test_type: string;
+  endpoint_id: string;
+  protocol: ApiProtocol;
+  http_status: number | null;
+  latency_ms: number;
+  model_reported: string | null;
+  response_preview: string | null;
+  error_message: string | null;
+  detected_capabilities: ModelCapabilities | null;
+}
+
+export interface ObservationPermissions {
+  allow_screen_capture: boolean;
+  allow_uia_inspection: boolean;
+  allow_ocr: boolean;
+  redact_password_fields: boolean;
+  blocked_window_patterns: string[];
+}
+
+export interface ExecutionPermissions {
+  allow_mouse_control: boolean;
+  allow_keyboard_input: boolean;
+  allow_app_switching: boolean;
+  allow_app_launch: boolean;
+  allow_shell_commands: boolean;
+  require_confirmation_for_consequential: boolean;
+  require_confirmation_for_all_actions: boolean;
+  require_confirmation_for_sensitive_windows: boolean;
+  require_confirmation_for_form_submit: boolean;
+  require_confirmation_for_file_deletion: boolean;
+}
+
+export interface CaptureSettings {
+  target_monitor_id: string | null;
+  capture_all_monitors: boolean;
+  max_image_dimension: number;
+  jpeg_quality: number;
+  image_format: string;
+  min_capture_interval_ms: number;
+  max_uia_elements: number;
+  uia_max_depth: number;
+  ocr_language: string | null;
+}
+
+export interface ShortcutSettings {
+  global_stop_shortcut: string;
+  push_to_talk_shortcut: string;
+  toggle_window_shortcut: string;
+}
+
+export interface VoiceSettings {
+  enabled: boolean;
+  stt_provider: "browser_speech" | "custom_endpoint" | string;
+  stt_base_url: string;
+  stt_api_path: string;
+  stt_model: string;
+  stt_language: string;
+  tts_enabled: boolean;
+  tts_provider: "windows_speech" | "custom_endpoint" | string;
+  tts_base_url: string;
+  tts_api_path: string;
+  tts_model: string;
+  tts_voice: string;
+  tts_rate: number;
+  microphone_device_id: string | null;
+  input_mode: "push_to_talk" | "vad" | string;
+  vad_threshold: number;
+  vad_silence_ms: number;
+  has_voice_api_key: boolean;
+}
+
+export interface AppearanceSettings {
+  theme: "dark" | "light" | "system" | string;
+  compact_mode: boolean;
+  show_desktop_overlay: boolean;
+  highlight_ui_elements: boolean;
+  show_cursor_annotations: boolean;
+  reduce_motion: boolean;
+}
+
+export interface PrivacySettings {
+  save_task_history: boolean;
+  store_screenshots_in_history: boolean;
+  log_level: string;
+  max_history_sessions: number;
+}
+
+export interface AgentSettings {
+  max_steps_per_task: number;
+  action_settle_delay_ms: number;
+  smooth_cursor_movement: boolean;
+  prefer_uia_over_coordinates: boolean;
+  stream_responses: boolean;
+  auto_hide_window_during_capture: boolean;
+}
+
+export interface AppSettings {
+  observation: ObservationPermissions;
+  execution: ExecutionPermissions;
+  capture: CaptureSettings;
+  shortcuts: ShortcutSettings;
+  voice: VoiceSettings;
+  appearance: AppearanceSettings;
+  privacy: PrivacySettings;
+  agent: AgentSettings;
+}
+
+export interface MonitorInfo {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  work_x: number;
+  work_y: number;
+  work_width: number;
+  work_height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
+export interface WindowInfo {
+  hwnd: number;
+  title: string;
+  class_name: string;
+  process_id: number;
+  process_name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_foreground: boolean;
+  is_minimized: boolean;
+}
+
+export interface CapturedFrame {
+  monitor_id: string;
+  origin_x: number;
+  origin_y: number;
+  physical_width: number;
+  physical_height: number;
+  encoded_width: number;
+  encoded_height: number;
+  mime_type: string;
+  base64_data: string;
+  byte_size: number;
+  perceptual_hash: string;
+  captured_at: string;
+}
+
+export interface UiElementNode {
+  id: string;
+  name: string;
+  control_type: string;
+  automation_id: string;
+  class_name: string;
+  value: string | null;
+  is_enabled: boolean;
+  is_offscreen: boolean;
+  is_keyboard_focusable: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  center_x: number;
+  center_y: number;
+}
+
+export interface OcrLineResult {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface OcrOutput {
+  available: boolean;
+  language: string | null;
+  full_text: string;
+  lines: OcrLineResult[];
+  note: string | null;
+}
+
+export interface DesktopObservation {
+  captured_at: string;
+  monitors: MonitorInfo[];
+  active_window: WindowInfo | null;
+  visible_windows: WindowInfo[];
+  screenshot: CapturedFrame | null;
+  ui_elements: UiElementNode[];
+  ocr: OcrOutput | null;
+  blocked_window_detected: string | null;
+  changed_since_previous: boolean;
+}
+
+export type RiskLevel = "read_only" | "low" | "medium" | "high" | "blocked";
+
+export interface ApprovalRequestPayload {
+  id: string;
+  session_id: string;
+  action_label: string;
+  action_detail: string;
+  risk_level: RiskLevel;
+  reasons: string[];
+  target_x: number | null;
+  target_y: number | null;
+  window_title: string | null;
+}
+
+export type ApprovalDecision =
+  | { decision: "approve" }
+  | { decision: "approve_and_pause" }
+  | { decision: "deny"; reason?: string };
+
+export interface UserQuestionPayload {
+  id: string;
+  session_id: string;
+  question: string;
+  options: string[];
+}
+
+export type AgentStatus =
+  | "idle"
+  | "observing"
+  | "thinking"
+  | "executing"
+  | "paused"
+  | "awaiting_approval"
+  | "awaiting_user_input"
+  | "completed"
+  | "cancelled"
+  | "error";
+
+export interface AgentStateSnapshot {
+  session_id: string | null;
+  status: AgentStatus;
+  instruction: string | null;
+  endpoint_id: string | null;
+  model_id: string | null;
+  step_number: number;
+  max_steps: number;
+  reasoning_summary: string;
+  plan_steps: string[];
+  current_action: string | null;
+  final_message: string | null;
+  pending_approval: ApprovalRequestPayload | null;
+  pending_question: UserQuestionPayload | null;
+  error_message: string | null;
+  paused: boolean;
+}
+
+export interface StreamDeltaPayload {
+  session_id: string;
+  step_number: number;
+  delta: string;
+  reset: boolean;
+}
+
+export interface TaskSessionRecord {
+  id: string;
+  instruction: string;
+  endpoint_id: string | null;
+  model_id: string | null;
+  status: string;
+  summary: string | null;
+  step_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskEventRecord {
+  id: string;
+  session_id: string;
+  kind: string;
+  title: string;
+  detail: string;
+  risk_level: string | null;
+  timestamp: string;
+}
+
+export interface OverlayElementBox {
+  id: string;
+  label: string;
+  control_type: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  is_target: boolean;
+}
+
+export interface OverlayUpdatePayload {
+  active: boolean;
+  status_text: string;
+  origin_x: number;
+  origin_y: number;
+  target_x: number | null;
+  target_y: number | null;
+  target_label: string | null;
+  show_elements: boolean;
+  show_cursor_annotations: boolean;
+  elements: OverlayElementBox[];
+  ripple_nonce: number;
+}
+
+export interface DiagnosticLogEntry {
+  timestamp: string;
+  level: string;
+  module: string;
+  message: string;
+}
+
+export interface SystemDiagnostics {
+  app_version: string;
+  os: string;
+  arch: string;
+  monitor_count: number;
+  ocr_languages: string[];
+  log_file_path: string | null;
+  endpoint_count: number;
+}
+
+export interface TranscriptionResult {
+  text: string;
+  language: string | null;
+}
+
+export interface SpeechSynthesisResult {
+  mime_type: string;
+  audio_base64: string;
+}

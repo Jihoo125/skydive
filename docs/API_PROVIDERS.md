@@ -1,0 +1,66 @@
+# AI Providers & Custom Endpoint Guide
+
+Open Skydive is completely provider-independent. You can connect cloud APIs, enterprise gateways, or local inference servers directly from **Settings → AI Endpoints** without touching source code.
+
+## Supported Wire Protocols
+
+Open Skydive never assumes an endpoint supports both OpenAI protocols. Select the protocol explicitly per endpoint:
+
+1. **OpenAI Chat Completions API** (`chat_completions`)
+   - Default path: `/chat/completions`
+   - Sends `messages` array (multimodal `image_url` parts when **Vision / Image Input** is enabled; pure text string when disabled).
+   - Supports non-streaming JSON and SSE streaming (`choices[].delta.content`, `[DONE]`).
+2. **OpenAI Responses API** (`responses`)
+   - Default path: `/responses`
+   - Sends `instructions` + `input` array (`input_text` and `input_image` parts when Vision is enabled).
+   - Supports non-streaming `output_text` / `output[].content[]` and SSE streaming (`response.output_text.delta`, `response.completed`).
+
+## Example Configurations
+
+### 1. OpenAI-Compatible Cloud Gateway
+- **Provider Name:** `openai-compatible`
+- **Base URL:** `https://api.example.com/v1`
+- **API Path:** `/chat/completions`
+- **Model ID:** `my-vision-model`
+- **Protocol:** OpenAI Chat Completions API
+- **API Key:** Your provider secret (stored in Windows Credential Manager)
+- **Capabilities:** Enable Vision, Streaming, and Structured JSON only if supported by your gateway.
+
+### 2. OpenAI Responses API
+- **Provider Name:** `openai`
+- **Base URL:** `https://api.openai.com/v1`
+- **API Path:** `/responses`
+- **Model ID:** *(your chosen OpenAI model ID)*
+- **Protocol:** OpenAI Responses API
+- **Temperature:** Uncheck **Temperature** if using a reasoning model that does not accept the `temperature` parameter.
+
+### 3. Local Ollama Server
+- **Provider Name:** `local-ollama`
+- **Base URL:** `http://localhost:11434/v1`
+- **API Path:** `/chat/completions`
+- **Model ID:** e.g. `qwen2.5vl:7b` (vision) or `llama3.2:latest` (text-only with UIA+OCR)
+- **Protocol:** OpenAI Chat Completions API
+- **API Key:** Leave blank (optional for local Ollama).
+
+### 4. Local LM Studio / vLLM / llama.cpp Server
+- **Provider Name:** `local-server`
+- **Base URL:** `http://localhost:1234/v1` (LM Studio) or `http://localhost:8000/v1` (vLLM)
+- **API Path:** `/chat/completions`
+- **Model ID:** Exact model identifier exposed by your local server
+- **Capabilities:** Uncheck **Vision / Image Input** for text-only local models — Open Skydive automatically switches to rich Windows UI Automation + native OCR descriptions!
+
+### 5. Custom Authentication Headers & Parameters
+- **Custom Auth Header:** Set **Auth Header** to `api-key` and clear **Auth Prefix** (empty string) for Azure-style or custom gateways.
+- **Custom HTTP Headers:** Use **Add Header** for headers like `HTTP-Referer`, `X-Title`, or `X-Organization-Id`.
+- **Custom Model Parameters:** Enter any JSON object (e.g. `{"seed": 42, "top_p": 0.9}`) to merge directly into every outgoing request body.
+
+## Testing & Capability Detection
+
+- **Test Connection:** Sends a tiny minimal request using the configured protocol, verifies HTTP status & JSON response schema, and reports round-trip latency.
+- **Test Vision Support:** Generates a compact 64×64 PNG probe image in memory and sends a multimodal request using your configured protocol to verify whether the endpoint accepts image inputs.
+
+## Exporting & Importing Endpoints Safely
+
+- Clicking **Export JSON** saves a versioned JSON file containing your endpoint metadata and capabilities.
+- **API keys are never exported.** Any custom HTTP headers whose names match `Authorization`, `*api-key*`, `*secret*`, or `*token*` are also stripped automatically.
+- Clicking **Import JSON** validates and imports endpoints safely; re-enter API keys in Windows Credential Manager afterward.

@@ -1,0 +1,282 @@
+import React, { useState } from "react";
+import {
+  Camera,
+  Crosshair,
+  Eye,
+  FileText,
+  Layers,
+  Loader2,
+  Monitor,
+  ShieldAlert,
+} from "lucide-react";
+import type {
+  AppSettings,
+  DesktopObservation,
+  OverlayUpdatePayload,
+  UiElementNode,
+} from "@/types";
+
+interface DesktopVisualizerProps {
+  observation: DesktopObservation | null;
+  overlayState: OverlayUpdatePayload | null;
+  settings: AppSettings;
+  capturing: boolean;
+  onCaptureNow: (withOcr: boolean) => void;
+  onToggleOverlaySetting: (enabled: boolean) => void;
+  onToggleHighlightSetting: (enabled: boolean) => void;
+}
+
+export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
+  observation,
+  overlayState,
+  settings,
+  capturing,
+  onCaptureNow,
+  onToggleOverlaySetting,
+  onToggleHighlightSetting,
+}) => {
+  const [hoveredEl, setHoveredEl] = useState<UiElementNode | null>(null);
+  const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
+
+  const shot = observation?.screenshot ?? null;
+  const elements = observation?.ui_elements ?? [];
+
+  // Project physical desktop coords into viewBox [0..physical_width, 0..physical_height]
+  const vbWidth = shot?.physical_width ?? 1920;
+  const vbHeight = shot?.physical_height ?? 1080;
+  const originX = shot?.origin_x ?? 0;
+  const originY = shot?.origin_y ?? 0;
+
+  return (
+    <section className="panel" aria-label="Desktop Interaction Visualization">
+      <div className="panel-header">
+        <div className="panel-title">
+          <Monitor size={15} style={{ color: "var(--accent)" }} />
+          <span>Desktop Perception &amp; Target View</span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${settings.appearance.highlight_ui_elements ? "btn-primary" : ""}`}
+            onClick={() => onToggleHighlightSetting(!settings.appearance.highlight_ui_elements)}
+            title="Highlight detected UI Automation elements"
+          >
+            <Layers size={13} />
+            <span>Elements</span>
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${settings.appearance.show_desktop_overlay ? "btn-primary" : ""}`}
+            onClick={() => onToggleOverlaySetting(!settings.appearance.show_desktop_overlay)}
+            title="Show live click-through visual annotations on your desktop"
+          >
+            <Eye size={13} />
+            <span>HUD</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => onCaptureNow(true)}
+            disabled={capturing}
+            title="Capture current desktop screenshot, UI Automation tree, and OCR"
+          >
+            {capturing ? <Loader2 size={13} /> : <Camera size={13} />}
+            <span>Inspect Now</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-body">
+        {observation?.blocked_window_detected && (
+          <div className="approval-card" style={{ padding: 10 }}>
+            <div className="approval-title">
+              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <ShieldAlert size={15} />
+                Privacy Shield Active
+              </span>
+            </div>
+            <div style={{ fontSize: 12.5 }}>
+              Screen capture withheld for sensitive window:{" "}
+              <strong>{observation.blocked_window_detected}</strong>
+            </div>
+          </div>
+        )}
+
+        {/* Live Desktop Preview with SVG Annotations */}
+        <div className="preview-stage">
+          {shot ? (
+            <>
+              <img
+                className="preview-img"
+                src={`data:${shot.mime_type};base64,${shot.base64_data}`}
+                alt="Latest observed desktop frame"
+              />
+              <svg
+                className="preview-svg"
+                viewBox={`0 0 ${vbWidth} ${vbHeight}`}
+                preserveAspectRatio="xMidYMid meet"
+              >
+                {settings.appearance.highlight_ui_elements &&
+                  elements.slice(0, 65).map((el) => {
+                    const rx = el.x - originX;
+                    const ry = el.y - originY;
+                    const isHover = hoveredEl?.id === el.id;
+                    return (
+                      <g key={el.id}>
+                        <rect
+                          x={rx}
+                          y={ry}
+                          width={Math.max(4, el.width)}
+                          height={Math.max(4, el.height)}
+                          fill={isHover ? "rgba(56,189,248,0.22)" : "rgba(56,189,248,0.06)"}
+                          stroke={isHover ? "#38bdf8" : "rgba(56,189,248,0.65)"}
+                          strokeWidth={isHover ? 4 : 2}
+                          rx={4}
+                        />
+                        {isHover && (
+                          <text
+                            x={rx + 4}
+                            y={Math.max(18, ry - 6)}
+                            fill="#ffffff"
+                            fontSize={22}
+                            fontWeight="bold"
+                          >
+                            [{el.id}] {el.name || el.control_type}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  })}
+
+                {/* Active Interaction Target Reticle */}
+                {settings.appearance.show_cursor_annotations &&
+                  overlayState?.target_x !== null &&
+                  overlayState?.target_x !== undefined &&
+                  overlayState?.target_y !== null &&
+                  overlayState?.target_y !== undefined && (
+                    <g
+                      transform={`translate(${overlayState.target_x - originX}, ${
+                        overlayState.target_y - originY
+                      })`}
+                    >
+                      <circle
+                        r={34}
+                        fill="rgba(14,165,233,0.18)"
+                        stroke="#38bdf8"
+                        strokeWidth={4}
+                      />
+                      <circle r={8} fill="#38bdf8" stroke="#ffffff" strokeWidth={3} />
+                      <line x1={-46} y1={0} x2={-16} y2={0} stroke="#ffffff" strokeWidth={3} />
+                      <line x1={16} y1={0} x2={46} y2={0} stroke="#ffffff" strokeWidth={3} />
+                      <line x1={0} y1={-46} x2={0} y2={-16} stroke="#ffffff" strokeWidth={3} />
+                      <line x1={0} y1={16} x2={0} y2={46} stroke="#ffffff" strokeWidth={3} />
+                    </g>
+                  )}
+              </svg>
+            </>
+          ) : (
+            <div style={{ textAlign: "center", color: "var(--text-muted)", padding: 20 }}>
+              <Monitor size={30} style={{ opacity: 0.45, marginBottom: 8 }} />
+              <div>Click <strong>Inspect Now</strong> or run a task to observe your desktop.</div>
+            </div>
+          )}
+        </div>
+
+        {/* Metadata Strip */}
+        <div className="preview-toolbar">
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {observation?.active_window && (
+              <span className="badge badge-neutral" title={observation.active_window.title}>
+                Window: {observation.active_window.title.slice(0, 34)}
+                {observation.active_window.title.length > 34 ? "…" : ""}
+              </span>
+            )}
+            {shot && (
+              <span className="badge badge-neutral">
+                {shot.encoded_width}×{shot.encoded_height} ({Math.round(shot.byte_size / 1024)} KB)
+              </span>
+            )}
+            {overlayState?.target_label && overlayState.active && (
+              <span className="badge badge-accent">
+                <Crosshair size={11} />
+                {overlayState.target_label}
+              </span>
+            )}
+          </div>
+
+          <div className="tabs-bar">
+            <button
+              type="button"
+              className={`tab-btn ${inspectTab === "elements" ? "active" : ""}`}
+              onClick={() => setInspectTab("elements")}
+            >
+              UI Elements ({elements.length})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${inspectTab === "ocr" ? "active" : ""}`}
+              onClick={() => setInspectTab("ocr")}
+            >
+              <FileText size={11} style={{ verticalAlign: "-1px", marginRight: 3 }} />
+              OCR ({observation?.ocr?.lines.length ?? 0})
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${inspectTab === "windows" ? "active" : ""}`}
+              onClick={() => setInspectTab("windows")}
+            >
+              Windows ({observation?.visible_windows.length ?? 0})
+            </button>
+          </div>
+        </div>
+
+        {/* Semantic Perception Inspector */}
+        {inspectTab === "elements" && (
+          <div className="element-pill-list">
+            {elements.length === 0 ? (
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                No UI Automation elements captured yet.
+              </span>
+            ) : (
+              elements.slice(0, 50).map((el) => (
+                <button
+                  key={el.id}
+                  type="button"
+                  className={`element-pill ${hoveredEl?.id === el.id ? "active" : ""}`}
+                  onMouseEnter={() => setHoveredEl(el)}
+                  onMouseLeave={() => setHoveredEl(null)}
+                  onClick={() => setHoveredEl(hoveredEl?.id === el.id ? null : el)}
+                >
+                  <strong>{el.id}</strong> {el.control_type}
+                  {el.name ? `: ${el.name.slice(0, 26)}` : ""}
+                </button>
+              ))
+            )}
+          </div>
+        )}
+
+        {inspectTab === "ocr" && (
+          <div className="stream-box" style={{ maxHeight: 135 }}>
+            {observation?.ocr?.available
+              ? observation.ocr.full_text || "(No text recognized on screen)"
+              : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
+          </div>
+        )}
+
+        {inspectTab === "windows" && (
+          <div className="element-pill-list">
+            {(observation?.visible_windows ?? []).map((w) => (
+              <span
+                key={w.hwnd}
+                className={`element-pill ${w.is_foreground ? "active" : ""}`}
+              >
+                {w.title.slice(0, 34)} ({w.process_name})
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};

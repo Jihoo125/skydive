@@ -1,0 +1,159 @@
+import React, { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import type { OverlayUpdatePayload } from "@/types";
+
+export const OverlayApp: React.FC = () => {
+  const [state, setState] = useState<OverlayUpdatePayload | null>(null);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<OverlayUpdatePayload>("overlay://update", (ev) => {
+      setState(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  if (!state || !state.active) {
+    return null;
+  }
+
+  const dpr = window.devicePixelRatio || 1;
+  const toCssX = (physX: number) => (physX - state.origin_x) / dpr;
+  const toCssY = (physY: number) => (physY - state.origin_y) / dpr;
+  const toCssLen = (phys: number) => phys / dpr;
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        inset: 0,
+        pointerEvents: "none",
+        userSelect: "none",
+        fontFamily: '"Segoe UI Variable", "Segoe UI", sans-serif',
+      }}
+    >
+      {/* Subtle Active Border Glow */}
+      <div
+        style={{
+          position: "fixed",
+          inset: 0,
+          border: "3px solid rgba(14, 165, 233, 0.55)",
+          boxSizing: "border-box",
+          boxShadow: "inset 0 0 28px rgba(14, 165, 233, 0.22)",
+        }}
+      />
+
+      {/* Top Execution Indicator Pill */}
+      <div
+        style={{
+          position: "fixed",
+          top: 14,
+          left: "50%",
+          transform: "translateX(-50%)",
+          background: "rgba(12, 16, 23, 0.88)",
+          color: "#f8fafc",
+          border: "1px solid rgba(56, 189, 248, 0.55)",
+          borderRadius: 999,
+          padding: "7px 16px",
+          fontSize: 13,
+          fontWeight: 600,
+          display: "flex",
+          alignItems: "center",
+          gap: 10,
+          boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+        }}
+      >
+        <span
+          style={{
+            width: 9,
+            height: 9,
+            borderRadius: "50%",
+            background: "#38bdf8",
+            boxShadow: "0 0 10px #38bdf8",
+          }}
+        />
+        <span>Open Skydive</span>
+        <span style={{ color: "#94a3b8" }}>•</span>
+        <span>{state.status_text}</span>
+      </div>
+
+      {/* Detected UI Element Outlines */}
+      {state.show_elements &&
+        state.elements.map((el) => (
+          <div
+            key={el.id}
+            style={{
+              position: "fixed",
+              left: toCssX(el.x),
+              top: toCssY(el.y),
+              width: Math.max(4, toCssLen(el.width)),
+              height: Math.max(4, toCssLen(el.height)),
+              border: el.is_target
+                ? "2px solid #38bdf8"
+                : "1px solid rgba(56, 189, 248, 0.4)",
+              background: el.is_target
+                ? "rgba(56, 189, 248, 0.16)"
+                : "rgba(56, 189, 248, 0.03)",
+              borderRadius: 4,
+              boxSizing: "border-box",
+            }}
+          >
+            {el.is_target && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: -20,
+                  left: 0,
+                  background: "#0284c7",
+                  color: "#ffffff",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: "1px 6px",
+                  borderRadius: 4,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {el.id}: {el.label.slice(0, 32)}
+              </span>
+            )}
+          </div>
+        ))}
+
+      {/* Active Target Crosshair & Ripple */}
+      {state.show_cursor_annotations &&
+        state.target_x !== null &&
+        state.target_y !== null && (
+          <div
+            key={state.ripple_nonce}
+            style={{
+              position: "fixed",
+              left: toCssX(state.target_x) - 22,
+              top: toCssY(state.target_y) - 22,
+              width: 44,
+              height: 44,
+              borderRadius: "50%",
+              border: "3px solid #38bdf8",
+              background: "rgba(14, 165, 233, 0.22)",
+              boxShadow: "0 0 18px rgba(56, 189, 248, 0.7)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <div
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: "50%",
+                background: "#ffffff",
+              }}
+            />
+          </div>
+        )}
+    </div>
+  );
+};

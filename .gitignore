@@ -1,0 +1,47 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Node & Frontend
+node_modules
+dist
+dist-ssr
+.vite
+coverage
+*.local
+
+# Rust / Tauri
+src-tauri/target
+src-tauri/gen/schemas
+*.rs.bk
+*.pdb
+
+# Databases & User Runtime Data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# Large local raw recordings (exceed GitHub 100MB git limit)
+assets/*.mp4
+assets/*.mov
+assets/*.mkv
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea
+.DS_Store
+Thumbs.db
+Desktop.ini

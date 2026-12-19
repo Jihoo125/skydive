@@ -1,0 +1,565 @@
+use crate::error::{AppError, AppResult};
+use crate::interaction::MouseButton;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Parses a human-readable key name into a Windows Virtual-Key (VK_*) code.
+pub fn parse_virtual_key(key: &str) -> Option<u16> {
+    let norm = key.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "enter" | "return" => Some(0x0D),
+        "tab" => Some(0x09),
+        "esc" | "escape" => Some(0x1B),
+        "backspace" | "back" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "space" | "spacebar" | " " => Some(0x20),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" | "page_up" => Some(0x21),
+        "pagedown" | "pgdn" | "page_down" => Some(0x22),
+        "up" | "arrowup" => Some(0x26),
+        "down" | "arrowdown" => Some(0x28),
+        "left" | "arrowleft" => Some(0x25),
+        "right" | "arrowright" => Some(0x27),
+        "ctrl" | "control" | "lctrl" => Some(0x11),
+        "rctrl" => Some(0xA3),
+        "shift" | "lshift" => Some(0x10),
+        "rshift" => Some(0xA1),
+        "alt" | "menu" | "lalt" => Some(0x12),
+        "ralt" => Some(0xA5),
+        "win" | "lwin" | "super" | "meta" | "windows" => Some(0x5B),
+        "rwin" => Some(0x5C),
+        "capslock" => Some(0x14),
+        "printscreen" | "prtsc" => Some(0x2C),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        "-" | "minus" => Some(0xBD),
+        "=" | "equal" | "plus" => Some(0xBB),
+        "[" => Some(0xDB),
+        "]" => Some(0xDD),
+        ";" => Some(0xBA),
+        "'" => Some(0xDE),
+        "," => Some(0xBC),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        "\\" => Some(0xDC),
+        "`" => Some(0xC0),
+        s if s.len() == 1 => {
+            let ch = s.chars().next()?;
+            if ch.is_ascii_alphabetic() {
+                Some(ch.to_ascii_uppercase() as u16)
+            } else if ch.is_ascii_digit() {
+                Some(ch as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Converts virtual desktop physical coordinates `(x, y)` to Win32 `SendInput` normalized `[0..=65535]`.
+pub fn to_absolute_virtual_coords(
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+) -> (i32, i32) {
+    let w = vw.max(1);
+    let h = vh.max(1);
+    let nx = (((x - vx) as f64) * 65535.0 / ((w - 1).max(1) as f64))
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    let ny = (((y - vy) as f64) * 65535.0 / ((h - 1).max(1) as f64))
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    (nx, ny)
+}
+
+#[cfg(windows)]
+fn virtual_screen_metrics() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        )
+    }
+}
+
+#[cfg(windows)]
+pub fn get_cursor_position() -> (i32, i32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+#[cfg(not(windows))]
+pub fn get_cursor_position() -> (i32, i32) {
+    (0, 0)
+}
+
+#[cfg(windows)]
+fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        return Err(AppError::Interaction(
+            "Win32 SendInput failed to inject mouse event (target may be elevated/UIPI protected)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    };
+    let (vx, vy, vw, vh) = virtual_screen_metrics();
+    let (ax, ay) = to_absolute_virtual_coords(x, y, vx, vy, vw, vh);
+    send_mouse_input(
+        ax,
+        ay,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn move_mouse_instant(_x: i32, _y: i32) -> AppResult<()> {
+    Ok(())
+}
+
+pub async fn move_mouse(
+    x: i32,
+    y: i32,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    if !smooth {
+        return move_mouse_instant(x, y);
+    }
+    let (sx, sy) = get_cursor_position();
+    let dist = (((x - sx) as f64).powi(2) + ((y - sy) as f64).powi(2)).sqrt();
+    if dist < 8.0 {
+        return move_mouse_instant(x, y);
+    }
+    let steps = ((dist / 45.0).round() as usize).clamp(6, 18);
+    for i in 1..=steps {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let t = i as f64 / steps as f64;
+        // Cubic ease-in-out
+        let eased = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        let cx = sx + ((x - sx) as f64 * eased).round() as i32;
+        let cy = sy + ((y - sy) as f64 * eased).round() as i32;
+        move_mouse_instant(cx, cy)?;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(8)) => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn click_mouse(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    double_click: bool,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+
+    move_mouse(x, y, smooth, cancel).await?;
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+
+    let count = if double_click { 2 } else { 1 };
+    for i in 0..count {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        send_mouse_input(0, 0, 0, down)?;
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = send_mouse_input(0, 0, 0, up);
+                return Err(AppError::Cancelled);
+            }
+            _ = tokio::time::sleep(Duration::from_millis(24)) => {}
+        }
+        send_mouse_input(0, 0, 0, up)?;
+        if i + 1 < count {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn click_mouse(
+    _x: i32,
+    _y: i32,
+    _button: MouseButton,
+    _double_click: bool,
+    _smooth: bool,
+    _cancel: &CancellationToken,
+) -> AppResult<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn drag_mouse(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: MouseButton,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+
+    move_mouse(from_x, from_y, smooth, cancel).await?;
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
+    send_mouse_input(0, 0, 0, down)?;
+    let move_res = move_mouse(to_x, to_y, true, cancel).await;
+    let _ = send_mouse_input(0, 0, 0, up);
+    move_res
+}
+
+#[cfg(not(windows))]
+pub async fn drag_mouse(
+    _from_x: i32,
+    _from_y: i32,
+    _to_x: i32,
+    _to_y: i32,
+    _button: MouseButton,
+    _smooth: bool,
+    _cancel: &CancellationToken,
+) -> AppResult<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn scroll_mouse(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_x: i32,
+    delta_y: i32,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL};
+
+    if let (Some(px), Some(py)) = (x, y) {
+        move_mouse(px, py, smooth, cancel).await?;
+    }
+    if delta_y != 0 {
+        send_mouse_input(0, 0, delta_y as u32, MOUSEEVENTF_WHEEL)?;
+    }
+    if delta_x != 0 {
+        send_mouse_input(0, 0, delta_x as u32, MOUSEEVENTF_HWHEEL)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn scroll_mouse(
+    _x: Option<i32>,
+    _y: Option<i32>,
+    _delta_x: i32,
+    _delta_y: i32,
+    _smooth: bool,
+    _cancel: &CancellationToken,
+) -> AppResult<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn send_vk(vk: u16, key_up: bool) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYBD_EVENT_FLAGS,
+        VIRTUAL_KEY,
+    };
+    let flags = if key_up {
+        KEYEVENTF_KEYUP
+    } else {
+        KEYBD_EVENT_FLAGS(0)
+    };
+    let input = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    if sent != 1 {
+        return Err(AppError::Interaction(
+            "Win32 SendInput failed to inject key event".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn send_unicode_unit(unit: u16) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        VIRTUAL_KEY,
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != 2 {
+        return Err(AppError::Interaction(
+            "Win32 SendInput failed to type Unicode character".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn type_text(
+    text: &str,
+    press_enter: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    for ch in text.chars() {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        match ch {
+            '\n' => {
+                send_vk(0x0D, false)?;
+                send_vk(0x0D, true)?;
+            }
+            '\r' => continue,
+            '\t' => {
+                send_vk(0x09, false)?;
+                send_vk(0x09, true)?;
+            }
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf).iter() {
+                    send_unicode_unit(*unit)?;
+                }
+            }
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(6)) => {}
+        }
+    }
+
+    if press_enter {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        send_vk(0x0D, false)?;
+        send_vk(0x0D, true)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn type_text(
+    _text: &str,
+    _press_enter: bool,
+    _cancel: &CancellationToken,
+) -> AppResult<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let vk = parse_virtual_key(key)
+        .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
+    send_vk(vk, false)?;
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = send_vk(vk, true);
+            return Err(AppError::Cancelled);
+        }
+        _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+    }
+    send_vk(vk, true)?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub async fn press_key(key: &str, _cancel: &CancellationToken) -> AppResult<()> {
+    let _ = parse_virtual_key(key)
+        .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResult<()> {
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        let vk = parse_virtual_key(k)
+            .ok_or_else(|| AppError::InvalidInput(format!("Unsupported hotkey token: '{}'", k)))?;
+        vks.push(vk);
+    }
+
+    let mut pressed = Vec::new();
+    let res: AppResult<()> = async {
+        for &vk in &vks {
+            if cancel.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
+            send_vk(vk, false)?;
+            pressed.push(vk);
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(())
+    }
+    .await;
+
+    // Always release in reverse order so modifier keys never stick
+    for &vk in pressed.iter().rev() {
+        let _ = send_vk(vk, true);
+    }
+
+    res
+}
+
+#[cfg(not(windows))]
+pub async fn send_hotkey(keys: &[String], _cancel: &CancellationToken) -> AppResult<()> {
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
+    }
+    for k in keys {
+        parse_virtual_key(k)
+            .ok_or_else(|| AppError::InvalidInput(format!("Unsupported hotkey token: '{}'", k)))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_virtual_keys() {
+        assert_eq!(parse_virtual_key("Ctrl"), Some(0x11));
+        assert_eq!(parse_virtual_key("Shift"), Some(0x10));
+        assert_eq!(parse_virtual_key("Enter"), Some(0x0D));
+        assert_eq!(parse_virtual_key("F12"), Some(0x7B));
+        assert_eq!(parse_virtual_key("a"), Some(b'A' as u16));
+        assert_eq!(parse_virtual_key("9"), Some(b'9' as u16));
+        assert_eq!(parse_virtual_key("unknown_xyz"), None);
+    }
+
+    #[test]
+    fn converts_multi_monitor_negative_virtual_coords() {
+        // Left monitor at -1920..0, primary at 0..1920 -> total width 3840
+        let (ax, ay) = to_absolute_virtual_coords(-1920, 0, -1920, 0, 3840, 1080);
+        assert_eq!((ax, ay), (0, 0));
+        let (bx, by) = to_absolute_virtual_coords(1919, 1079, -1920, 0, 3840, 1080);
+        assert_eq!((bx, by), (65535, 65535));
+    }
+}

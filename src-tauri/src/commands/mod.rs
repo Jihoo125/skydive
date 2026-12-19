@@ -1,0 +1,357 @@
+use crate::agent::{AgentStateSnapshot, TaskOrchestrator};
+use crate::ai::EndpointManager;
+use crate::error::AppResult;
+use crate::logging::DiagnosticLogger;
+use crate::models::{
+    AppSettings, DiagnosticLogEntry, EndpointConfig, EndpointExportBundle, EndpointTestResult,
+    EndpointUpsertRequest, TaskEventRecord, TaskSessionRecord,
+};
+use crate::perception::capture::{list_monitors, MonitorInfo};
+use crate::perception::ocr::available_ocr_languages;
+use crate::perception::windows_info::{list_visible_windows, WindowInfo};
+use crate::perception::{observe_desktop, DesktopObservation};
+use crate::safety::ApprovalDecision;
+use crate::storage::Database;
+use crate::voice::{SpeechSynthesisResult, TranscriptionResult, VoiceService};
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tokio_util::sync::CancellationToken;
+
+/// Shared application state injected into every Tauri command handler.
+pub struct AppState {
+    pub db: Database,
+    pub endpoints: EndpointManager,
+    pub orchestrator: TaskOrchestrator,
+    pub voice: VoiceService,
+    pub logger: DiagnosticLogger,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SystemDiagnostics {
+    pub app_version: String,
+    pub os: String,
+    pub arch: String,
+    pub monitor_count: usize,
+    pub ocr_languages: Vec<String>,
+    pub log_file_path: Option<String>,
+    pub endpoint_count: usize,
+}
+
+// ---- Settings ----
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
+    let mut settings = state.db.load_settings()?;
+    settings.voice.has_voice_api_key = state.voice.has_voice_api_key();
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut settings: AppSettings,
+) -> AppResult<AppSettings> {
+    let prev = state.db.load_settings().unwrap_or_default();
+    state.db.save_settings(&settings)?;
+    settings.voice.has_voice_api_key = state.voice.has_voice_api_key();
+
+    // Re-register global emergency stop shortcut if changed
+    if prev.shortcuts.global_stop_shortcut != settings.shortcuts.global_stop_shortcut {
+        let _ = register_global_shortcuts(&app, &settings);
+    }
+
+    state.logger.info("settings", "Application settings updated");
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn set_voice_api_key(state: State<'_, AppState>, api_key: String) -> AppResult<bool> {
+    state.voice.set_voice_api_key(&api_key)?;
+    state.logger.info("voice", "Updated voice API credential");
+    Ok(state.voice.has_voice_api_key())
+}
+
+// ---- Endpoints ----
+
+#[tauri::command]
+pub fn list_endpoints(state: State<'_, AppState>) -> AppResult<Vec<EndpointConfig>> {
+    state.endpoints.list_endpoints()
+}
+
+#[tauri::command]
+pub fn upsert_endpoint(
+    state: State<'_, AppState>,
+    request: EndpointUpsertRequest,
+) -> AppResult<EndpointConfig> {
+    state.endpoints.upsert_endpoint(request)
+}
+
+#[tauri::command]
+pub fn duplicate_endpoint(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<EndpointConfig> {
+    state.endpoints.duplicate_endpoint(&endpoint_id)
+}
+
+#[tauri::command]
+pub fn delete_endpoint(state: State<'_, AppState>, endpoint_id: String) -> AppResult<()> {
+    state.endpoints.delete_endpoint(&endpoint_id)
+}
+
+#[tauri::command]
+pub fn set_default_endpoint(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<EndpointConfig> {
+    state.endpoints.set_default_endpoint(&endpoint_id)
+}
+
+#[tauri::command]
+pub fn export_endpoints(state: State<'_, AppState>) -> AppResult<EndpointExportBundle> {
+    state.endpoints.export_endpoints()
+}
+
+#[tauri::command]
+pub fn import_endpoints(
+    state: State<'_, AppState>,
+    bundle_json: String,
+) -> AppResult<Vec<EndpointConfig>> {
+    state.endpoints.import_endpoints(&bundle_json)
+}
+
+#[tauri::command]
+pub async fn test_endpoint_connection(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<EndpointTestResult> {
+    let cancel = CancellationToken::new();
+    state
+        .endpoints
+        .test_connection(&endpoint_id, &cancel)
+        .await
+}
+
+#[tauri::command]
+pub async fn test_endpoint_vision(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<EndpointTestResult> {
+    let cancel = CancellationToken::new();
+    state.endpoints.test_vision(&endpoint_id, &cancel).await
+}
+
+// ---- Desktop Perception ----
+
+#[tauri::command]
+pub fn get_monitors() -> AppResult<Vec<MonitorInfo>> {
+    list_monitors()
+}
+
+#[tauri::command]
+pub fn get_visible_windows() -> AppResult<Vec<WindowInfo>> {
+    list_visible_windows()
+}
+
+#[tauri::command]
+pub async fn capture_desktop_preview(
+    state: State<'_, AppState>,
+    include_ocr: Option<bool>,
+) -> AppResult<DesktopObservation> {
+    let settings = state.db.load_settings()?;
+    observe_desktop(
+        settings.capture,
+        settings.observation,
+        None,
+        None,
+        include_ocr.unwrap_or(false),
+    )
+    .await
+}
+
+// ---- Agent Orchestration & Control ----
+
+#[tauri::command]
+pub fn get_agent_state(state: State<'_, AppState>) -> AgentStateSnapshot {
+    state.orchestrator.current_state()
+}
+
+#[tauri::command]
+pub async fn start_agent_task(
+    state: State<'_, AppState>,
+    instruction: String,
+    endpoint_id: Option<String>,
+) -> AppResult<String> {
+    state.orchestrator.start_task(instruction, endpoint_id)
+}
+
+#[tauri::command]
+pub fn stop_agent_task(state: State<'_, AppState>) -> AppResult<()> {
+    state.orchestrator.cancel_current_task();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn pause_agent_task(state: State<'_, AppState>) -> AppResult<()> {
+    state.orchestrator.pause()
+}
+
+#[tauri::command]
+pub fn resume_agent_task(state: State<'_, AppState>) -> AppResult<()> {
+    state.orchestrator.resume()
+}
+
+#[tauri::command]
+pub fn resolve_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: ApprovalDecision,
+) -> AppResult<()> {
+    state.orchestrator.submit_approval(&approval_id, decision)
+}
+
+#[tauri::command]
+pub fn reply_to_agent(state: State<'_, AppState>, reply: String) -> AppResult<()> {
+    state.orchestrator.submit_user_reply(reply)
+}
+
+// ---- Voice ----
+
+#[tauri::command]
+pub async fn transcribe_voice(
+    state: State<'_, AppState>,
+    audio_base64: String,
+    mime_type: String,
+) -> AppResult<TranscriptionResult> {
+    let settings = state.db.load_settings()?;
+    state
+        .voice
+        .transcribe_audio(&settings.voice, &audio_base64, &mime_type)
+        .await
+}
+
+#[tauri::command]
+pub async fn synthesize_voice(
+    state: State<'_, AppState>,
+    text: String,
+) -> AppResult<SpeechSynthesisResult> {
+    let settings = state.db.load_settings()?;
+    state.voice.synthesize_speech(&settings.voice, &text).await
+}
+
+#[tauri::command]
+pub fn interrupt_voice(state: State<'_, AppState>) -> AppResult<()> {
+    state.voice.interrupt();
+    Ok(())
+}
+
+// ---- History & Diagnostics ----
+
+#[tauri::command]
+pub fn list_task_sessions(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<TaskSessionRecord>> {
+    state.db.list_sessions(limit.unwrap_or(30))
+}
+
+#[tauri::command]
+pub fn list_session_events(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Vec<TaskEventRecord>> {
+    state.db.list_session_events(&session_id)
+}
+
+#[tauri::command]
+pub fn clear_task_history(state: State<'_, AppState>) -> AppResult<()> {
+    state.db.clear_history()?;
+    state.logger.info("privacy", "Task history cleared");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_diagnostic_logs(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+    level: Option<String>,
+) -> Vec<DiagnosticLogEntry> {
+    state
+        .logger
+        .list(limit.unwrap_or(200), level.as_deref())
+}
+
+#[tauri::command]
+pub fn clear_diagnostic_logs(state: State<'_, AppState>) {
+    state.logger.clear();
+}
+
+#[tauri::command]
+pub fn export_diagnostic_logs(state: State<'_, AppState>) -> String {
+    state.logger.export_text()
+}
+
+#[tauri::command]
+pub fn get_system_diagnostics(state: State<'_, AppState>) -> SystemDiagnostics {
+    let monitor_count = list_monitors().map(|m| m.len()).unwrap_or(0);
+    let endpoint_count = state.endpoints.list_endpoints().map(|e| e.len()).unwrap_or(0);
+    SystemDiagnostics {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        monitor_count,
+        ocr_languages: available_ocr_languages(),
+        log_file_path: state.logger.log_file_path(),
+        endpoint_count,
+    }
+}
+
+/// Registers configured global shortcuts (emergency stop & show/focus window).
+pub fn register_global_shortcuts(app: &AppHandle, settings: &AppSettings) -> AppResult<()> {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+
+    let stop_shortcut = settings.shortcuts.global_stop_shortcut.trim().to_string();
+    if !stop_shortcut.is_empty() {
+        let app_for_stop = app.clone();
+        if let Err(err) = gs.on_shortcut(stop_shortcut.as_str(), move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                if let Some(st) = app_for_stop.try_state::<AppState>() {
+                    st.orchestrator.cancel_current_task();
+                    st.voice.interrupt();
+                }
+            }
+        }) {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.logger.warn(
+                    "shortcuts",
+                    format!(
+                        "Could not register global stop shortcut '{}': {}",
+                        stop_shortcut, err
+                    ),
+                );
+            }
+        }
+    }
+
+    let toggle_shortcut = settings.shortcuts.toggle_window_shortcut.trim().to_string();
+    if !toggle_shortcut.is_empty() && toggle_shortcut != stop_shortcut {
+        let app_for_toggle = app.clone();
+        let _ = gs.on_shortcut(toggle_shortcut.as_str(), move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                if let Some(win) = app_for_toggle.get_webview_window("main") {
+                    if win.is_visible().unwrap_or(false) {
+                        let _ = win.set_focus();
+                    } else {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(())
+}

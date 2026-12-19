@@ -1,0 +1,576 @@
+pub mod chat_completions;
+pub mod client;
+pub mod parser;
+pub mod prompts;
+pub mod responses_api;
+
+use crate::ai::chat_completions::ChatCompletionsAdapter;
+use crate::ai::client::{build_endpoint_url, is_sensitive_header_name};
+use crate::ai::responses_api::ResponsesApiAdapter;
+use crate::error::{AppError, AppResult};
+use crate::logging::{redact_secrets, DiagnosticLogger};
+use crate::models::{
+    ApiProtocol, EndpointConfig, EndpointExportBundle, EndpointTestResult, EndpointUpsertRequest,
+};
+use crate::storage::credentials::CredentialStore;
+use crate::storage::Database;
+use async_trait::async_trait;
+use base64::Engine;
+use chrono::Utc;
+use image::{ImageBuffer, Rgba};
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiImage {
+    pub mime_type: String,
+    pub base64_data: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiMessage {
+    pub role: AiRole,
+    pub text: String,
+    pub images: Vec<AiImage>,
+}
+
+impl AiMessage {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: AiRole::System,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: AiRole::User,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn user_with_image(text: impl Into<String>, image: AiImage) -> Self {
+        Self {
+            role: AiRole::User,
+            text: text.into(),
+            images: vec![image],
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: AiRole::Assistant,
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiRequest {
+    pub messages: Vec<AiMessage>,
+    pub require_json: bool,
+    pub stream: bool,
+    pub max_output_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiUsage {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiResponse {
+    pub text: String,
+    pub model: Option<String>,
+    pub finish_reason: Option<String>,
+    pub usage: Option<AiUsage>,
+    pub tool_calls: Vec<AiToolCall>,
+}
+
+pub type DeltaCallback = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Extensible provider protocol adapter interface.
+#[async_trait]
+pub trait AiProviderAdapter: Send + Sync {
+    fn protocol(&self) -> ApiProtocol;
+    async fn complete(
+        &self,
+        endpoint: &EndpointConfig,
+        api_key: Option<&str>,
+        request: &AiRequest,
+        on_delta: Option<DeltaCallback>,
+        cancel: &CancellationToken,
+    ) -> AppResult<AiResponse>;
+}
+
+/// Manages configured custom AI endpoints, secure API keys, protocol dispatch,
+/// connection/vision diagnostics, and redacted import/export.
+#[derive(Clone)]
+pub struct EndpointManager {
+    db: Database,
+    credentials: Arc<dyn CredentialStore>,
+    adapters: Arc<HashMap<ApiProtocol, Arc<dyn AiProviderAdapter>>>,
+    logger: DiagnosticLogger,
+}
+
+impl EndpointManager {
+    pub fn new(
+        db: Database,
+        credentials: Arc<dyn CredentialStore>,
+        logger: DiagnosticLogger,
+    ) -> Self {
+        let http_client = reqwest::Client::builder()
+            .user_agent("OpenSkydive/0.1.0")
+            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("failed to build reqwest client");
+
+        let mut adapters: HashMap<ApiProtocol, Arc<dyn AiProviderAdapter>> = HashMap::new();
+        adapters.insert(
+            ApiProtocol::ChatCompletions,
+            Arc::new(ChatCompletionsAdapter::new(http_client.clone())),
+        );
+        adapters.insert(
+            ApiProtocol::Responses,
+            Arc::new(ResponsesApiAdapter::new(http_client)),
+        );
+
+        Self {
+            db,
+            credentials,
+            adapters: Arc::new(adapters),
+            logger,
+        }
+    }
+
+    fn cred_key(endpoint_id: &str) -> String {
+        format!("endpoint:{}", endpoint_id)
+    }
+
+    pub fn validate_endpoint(config: &EndpointConfig) -> AppResult<()> {
+        if config.display_name.trim().is_empty() {
+            return Err(AppError::Config("Display name is required".into()));
+        }
+        if config.model_id.trim().is_empty() {
+            return Err(AppError::Config("Model ID is required".into()));
+        }
+        build_endpoint_url(&config.base_url, &config.api_path)?;
+        if config.timeout_seconds == 0 || config.timeout_seconds > 600 {
+            return Err(AppError::Config(
+                "Request timeout must be between 1 and 600 seconds".into(),
+            ));
+        }
+        if config.max_retries > 5 {
+            return Err(AppError::Config("Max retries must be between 0 and 5".into()));
+        }
+        if let Some(temp) = config.temperature {
+            if !(0.0..=2.0).contains(&temp) {
+                return Err(AppError::Config(
+                    "Temperature must be between 0.0 and 2.0".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn hydrate_key_flag(&self, mut ep: EndpointConfig) -> EndpointConfig {
+        ep.has_api_key = self.credentials.has_secret(&Self::cred_key(&ep.id));
+        ep
+    }
+
+    pub fn list_endpoints(&self) -> AppResult<Vec<EndpointConfig>> {
+        let list = self.db.list_endpoints()?;
+        Ok(list.into_iter().map(|e| self.hydrate_key_flag(e)).collect())
+    }
+
+    pub fn get_endpoint(&self, id: &str) -> AppResult<EndpointConfig> {
+        let ep = self
+            .db
+            .get_endpoint(id)?
+            .ok_or_else(|| AppError::EndpointNotFound(id.to_string()))?;
+        Ok(self.hydrate_key_flag(ep))
+    }
+
+    pub fn get_default_endpoint(&self) -> AppResult<Option<EndpointConfig>> {
+        let list = self.list_endpoints()?;
+        Ok(list
+            .iter()
+            .find(|e| e.is_default)
+            .cloned()
+            .or_else(|| list.into_iter().next()))
+    }
+
+    pub fn upsert_endpoint(&self, req: EndpointUpsertRequest) -> AppResult<EndpointConfig> {
+        let mut config = req.config;
+        if config.id.trim().is_empty() {
+            config.id = uuid::Uuid::new_v4().to_string();
+        }
+        Self::validate_endpoint(&config)?;
+
+        let existing = self.db.get_endpoint(&config.id)?;
+        let now = Utc::now();
+        if let Some(prev) = existing {
+            config.created_at = prev.created_at;
+        } else {
+            config.created_at = now;
+            // Make the very first configured endpoint the default automatically.
+            if self.db.list_endpoints()?.is_empty() {
+                config.is_default = true;
+            }
+        }
+        config.updated_at = now;
+
+        self.db.upsert_endpoint(&config)?;
+
+        if let Some(secret) = req.api_key {
+            let key = Self::cred_key(&config.id);
+            if secret.trim().is_empty() {
+                self.credentials.delete_secret(&key)?;
+            } else {
+                self.credentials.set_secret(&key, secret.trim())?;
+            }
+        }
+
+        self.logger.info(
+            "endpoints",
+            format!(
+                "Saved endpoint '{}' (protocol={:?}, model={})",
+                config.display_name, config.protocol, config.model_id
+            ),
+        );
+
+        Ok(self.hydrate_key_flag(config))
+    }
+
+    pub fn duplicate_endpoint(&self, id: &str) -> AppResult<EndpointConfig> {
+        let source = self.get_endpoint(id)?;
+        let mut copy = source.clone();
+        copy.id = uuid::Uuid::new_v4().to_string();
+        copy.display_name = format!("{} (Copy)", source.display_name);
+        copy.is_default = false;
+        copy.created_at = Utc::now();
+        copy.updated_at = Utc::now();
+
+        self.db.upsert_endpoint(&copy)?;
+
+        // Copy stored secret securely inside CredentialStore without exposing it.
+        if let Some(secret) = self.credentials.get_secret(&Self::cred_key(&source.id))? {
+            self.credentials
+                .set_secret(&Self::cred_key(&copy.id), &secret)?;
+        }
+
+        self.logger.info(
+            "endpoints",
+            format!("Duplicated endpoint '{}' -> '{}'", source.display_name, copy.display_name),
+        );
+
+        Ok(self.hydrate_key_flag(copy))
+    }
+
+    pub fn delete_endpoint(&self, id: &str) -> AppResult<()> {
+        let _ = self.credentials.delete_secret(&Self::cred_key(id));
+        let deleted = self.db.delete_endpoint(id)?;
+        if !deleted {
+            return Err(AppError::EndpointNotFound(id.to_string()));
+        }
+        // Promote another endpoint to default if none is default.
+        let remaining = self.db.list_endpoints()?;
+        if !remaining.is_empty() && !remaining.iter().any(|e| e.is_default) {
+            let _ = self.db.set_default_endpoint(&remaining[0].id);
+        }
+        self.logger
+            .info("endpoints", format!("Deleted endpoint {}", id));
+        Ok(())
+    }
+
+    pub fn set_default_endpoint(&self, id: &str) -> AppResult<EndpointConfig> {
+        self.db.set_default_endpoint(id)?;
+        let ep = self.get_endpoint(id)?;
+        self.logger.info(
+            "endpoints",
+            format!("Set default endpoint to '{}'", ep.display_name),
+        );
+        Ok(ep)
+    }
+
+    /// Exports all endpoint configurations with ALL secrets and sensitive headers stripped.
+    pub fn export_endpoints(&self) -> AppResult<EndpointExportBundle> {
+        let mut endpoints = self.db.list_endpoints()?;
+        for ep in &mut endpoints {
+            ep.has_api_key = false;
+            ep.custom_headers
+                .retain(|k, _| !is_sensitive_header_name(k));
+        }
+        Ok(EndpointExportBundle {
+            schema_version: 1,
+            exported_at: Utc::now(),
+            note: "API keys and sensitive authentication headers are intentionally excluded from exports for security.".into(),
+            endpoints,
+        })
+    }
+
+    /// Imports endpoints from a previously exported JSON bundle.
+    pub fn import_endpoints(&self, json_str: &str) -> AppResult<Vec<EndpointConfig>> {
+        let bundle: EndpointExportBundle = serde_json::from_str(json_str).map_err(|e| {
+            AppError::Config(format!("Invalid endpoint export JSON: {}", e))
+        })?;
+
+        let mut imported = Vec::new();
+        for mut ep in bundle.endpoints {
+            ep.has_api_key = false;
+            ep.custom_headers
+                .retain(|k, _| !is_sensitive_header_name(k));
+            // Assign fresh ID on collision with existing endpoint to avoid silently overwriting secrets
+            if self.db.get_endpoint(&ep.id)?.is_some() {
+                ep.id = uuid::Uuid::new_v4().to_string();
+                ep.is_default = false;
+            }
+            Self::validate_endpoint(&ep)?;
+            self.db.upsert_endpoint(&ep)?;
+            imported.push(self.hydrate_key_flag(ep));
+        }
+
+        self.logger.info(
+            "endpoints",
+            format!("Imported {} endpoint configuration(s)", imported.len()),
+        );
+        Ok(imported)
+    }
+
+    pub async fn complete(
+        &self,
+        endpoint_id: Option<&str>,
+        request: &AiRequest,
+        on_delta: Option<DeltaCallback>,
+        cancel: &CancellationToken,
+    ) -> AppResult<AiResponse> {
+        let endpoint = match endpoint_id {
+            Some(id) => self.get_endpoint(id)?,
+            None => self.get_default_endpoint()?.ok_or_else(|| {
+                AppError::Config(
+                    "No AI endpoint is configured yet. Add an endpoint in Settings > Endpoints."
+                        .into(),
+                )
+            })?,
+        };
+
+        let api_key = self
+            .credentials
+            .get_secret(&Self::cred_key(&endpoint.id))?;
+        let adapter = self
+            .adapters
+            .get(&endpoint.protocol)
+            .ok_or_else(|| AppError::Config(format!("No adapter for {:?}", endpoint.protocol)))?;
+
+        adapter
+            .complete(&endpoint, api_key.as_deref(), request, on_delta, cancel)
+            .await
+    }
+
+    /// Tests connectivity, authentication, and response schema validity for an endpoint.
+    pub async fn test_connection(
+        &self,
+        endpoint_id: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<EndpointTestResult> {
+        let endpoint = self.get_endpoint(endpoint_id)?;
+        let start = Instant::now();
+        let req = AiRequest {
+            messages: vec![
+                AiMessage::system("Reply briefly with the single word OK."),
+                AiMessage::user("Connection check. Reply OK."),
+            ],
+            require_json: false,
+            stream: false,
+            max_output_tokens: Some(32),
+        };
+
+        match self.complete(Some(endpoint_id), &req, None, cancel).await {
+            Ok(resp) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                self.logger.info(
+                    "endpoints",
+                    format!(
+                        "Connection test succeeded for '{}' ({}ms)",
+                        endpoint.display_name, latency_ms
+                    ),
+                );
+                Ok(EndpointTestResult {
+                    ok: true,
+                    test_type: "connection".into(),
+                    endpoint_id: endpoint.id,
+                    protocol: endpoint.protocol,
+                    http_status: Some(200),
+                    latency_ms,
+                    model_reported: resp.model,
+                    response_preview: Some(resp.text.chars().take(200).collect()),
+                    error_message: None,
+                    detected_capabilities: Some(endpoint.capabilities),
+                })
+            }
+            Err(err) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let status = match &err {
+                    AppError::AiProvider { status, .. } => *status,
+                    _ => None,
+                };
+                let safe_err = redact_secrets(&err.to_string());
+                self.logger.warn(
+                    "endpoints",
+                    format!(
+                        "Connection test failed for '{}': {}",
+                        endpoint.display_name, safe_err
+                    ),
+                );
+                Ok(EndpointTestResult {
+                    ok: false,
+                    test_type: "connection".into(),
+                    endpoint_id: endpoint.id,
+                    protocol: endpoint.protocol,
+                    http_status: status,
+                    latency_ms,
+                    model_reported: None,
+                    response_preview: None,
+                    error_message: Some(safe_err),
+                    detected_capabilities: None,
+                })
+            }
+        }
+    }
+
+    /// Tests vision/image input capability by sending a synthetic 64x64 PNG probe image.
+    pub async fn test_vision(
+        &self,
+        endpoint_id: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<EndpointTestResult> {
+        let mut endpoint = self.get_endpoint(endpoint_id)?;
+        let api_key = self
+            .credentials
+            .get_secret(&Self::cred_key(&endpoint.id))?;
+        let adapter = self
+            .adapters
+            .get(&endpoint.protocol)
+            .ok_or_else(|| AppError::Config(format!("No adapter for {:?}", endpoint.protocol)))?;
+
+        // Force vision enabled for the probe so users can discover support even if currently unchecked.
+        endpoint.capabilities.supports_vision = true;
+
+        let probe_b64 = generate_vision_probe_png_base64()?;
+        let start = Instant::now();
+        let req = AiRequest {
+            messages: vec![
+                AiMessage::system("You are validating image input. Name the dominant background color in one short phrase."),
+                AiMessage::user_with_image(
+                    "What color is the background of this test image?",
+                    AiImage {
+                        mime_type: "image/png".into(),
+                        base64_data: probe_b64,
+                        detail: Some("low".into()),
+                    },
+                ),
+            ],
+            require_json: false,
+            stream: false,
+            max_output_tokens: Some(48),
+        };
+
+        match adapter
+            .complete(&endpoint, api_key.as_deref(), &req, None, cancel)
+            .await
+        {
+            Ok(resp) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let mut detected = endpoint.capabilities.clone();
+                detected.supports_vision = true;
+                self.logger.info(
+                    "endpoints",
+                    format!(
+                        "Vision test succeeded for '{}' ({}ms)",
+                        endpoint.display_name, latency_ms
+                    ),
+                );
+                Ok(EndpointTestResult {
+                    ok: true,
+                    test_type: "vision".into(),
+                    endpoint_id: endpoint.id,
+                    protocol: endpoint.protocol,
+                    http_status: Some(200),
+                    latency_ms,
+                    model_reported: resp.model,
+                    response_preview: Some(resp.text.chars().take(200).collect()),
+                    error_message: None,
+                    detected_capabilities: Some(detected),
+                })
+            }
+            Err(err) => {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                let status = match &err {
+                    AppError::AiProvider { status, .. } => *status,
+                    _ => None,
+                };
+                let mut detected = endpoint.capabilities.clone();
+                detected.supports_vision = false;
+                let safe_err = redact_secrets(&err.to_string());
+                self.logger.warn(
+                    "endpoints",
+                    format!(
+                        "Vision test failed for '{}': {}",
+                        endpoint.display_name, safe_err
+                    ),
+                );
+                Ok(EndpointTestResult {
+                    ok: false,
+                    test_type: "vision".into(),
+                    endpoint_id: endpoint.id,
+                    protocol: endpoint.protocol,
+                    http_status: status,
+                    latency_ms,
+                    model_reported: None,
+                    response_preview: None,
+                    error_message: Some(safe_err),
+                    detected_capabilities: Some(detected),
+                })
+            }
+        }
+    }
+}
+
+/// Generates a compact 64x64 PNG probe image (deep blue background with bright white square)
+/// encoded in base64 for vision capability testing.
+pub fn generate_vision_probe_png_base64() -> AppResult<String> {
+    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_fn(64, 64, |x, y| {
+        if (20..44).contains(&x) && (20..44).contains(&y) {
+            Rgba([255, 255, 255, 255])
+        } else {
+            Rgba([24, 114, 242, 255])
+        }
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    img.write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|e| AppError::Internal(format!("Failed to encode probe PNG: {}", e)))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+}

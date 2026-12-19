@@ -1,0 +1,388 @@
+import React, { useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  HelpCircle,
+  History,
+  Info,
+  ShieldAlert,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+import type {
+  AgentStateSnapshot,
+  ApprovalDecision,
+  TaskEventRecord,
+  TaskSessionRecord,
+} from "@/types";
+
+interface ActivityPanelProps {
+  agentState: AgentStateSnapshot;
+  events: TaskEventRecord[];
+  streamBuffer: string;
+  sessions: TaskSessionRecord[];
+  onApprove: (approvalId: string, decision: ApprovalDecision) => void;
+  onReplyToQuestion: (reply: string) => void;
+  onSelectHistorySession: (sessionId: string) => void;
+  selectedHistoryId: string | null;
+  historyEvents: TaskEventRecord[];
+}
+
+function formatTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function eventIcon(kind: string) {
+  switch (kind) {
+    case "completed":
+    case "approval_granted":
+      return <CheckCircle2 size={15} style={{ color: "var(--success)", flexShrink: 0, marginTop: 2 }} />;
+    case "warning":
+    case "approval_requested":
+      return <AlertTriangle size={15} style={{ color: "var(--warning)", flexShrink: 0, marginTop: 2 }} />;
+    case "error":
+    case "approval_denied":
+    case "cancelled":
+      return <XCircle size={15} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 2 }} />;
+    case "question":
+      return <HelpCircle size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />;
+    case "reasoning":
+      return <Sparkles size={15} style={{ color: "var(--purple)", flexShrink: 0, marginTop: 2 }} />;
+    default:
+      return <Info size={15} style={{ color: "var(--accent)", flexShrink: 0, marginTop: 2 }} />;
+  }
+}
+
+export const ActivityPanel: React.FC<ActivityPanelProps> = ({
+  agentState,
+  events,
+  streamBuffer,
+  sessions,
+  onApprove,
+  onReplyToQuestion,
+  onSelectHistorySession,
+  selectedHistoryId,
+  historyEvents,
+}) => {
+  const [tab, setTab] = useState<"live" | "history">("live");
+  const [denyReason, setDenyReason] = useState("");
+  const [replyText, setReplyText] = useState("");
+
+  const approval = agentState.pending_approval;
+  const question = agentState.pending_question;
+
+  const handleSendReply = (answer: string) => {
+    const trimmed = answer.trim();
+    if (!trimmed) return;
+    onReplyToQuestion(trimmed);
+    setReplyText("");
+  };
+
+  return (
+    <section className="panel" aria-label="Activity Panel">
+      <div className="panel-header">
+        <div className="panel-title">
+          <Activity size={15} style={{ color: "var(--accent)" }} />
+          <span>Activity &amp; Reasoning</span>
+        </div>
+        <div className="tabs-bar">
+          <button
+            type="button"
+            className={`tab-btn ${tab === "live" ? "active" : ""}`}
+            onClick={() => setTab("live")}
+          >
+            Live ({events.length})
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === "history" ? "active" : ""}`}
+            onClick={() => setTab("history")}
+          >
+            <History size={12} style={{ verticalAlign: "-1px", marginRight: 4 }} />
+            History ({sessions.length})
+          </button>
+        </div>
+      </div>
+
+      <div className="panel-body">
+        {tab === "live" ? (
+          <>
+            {/* Interactive Consequential Action Approval Gate */}
+            {approval && (
+              <div className="approval-card" role="alertdialog" aria-label="User approval required">
+                <div className="approval-title">
+                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <ShieldAlert size={16} />
+                    Confirmation Required Before Action
+                  </span>
+                  <span className="badge badge-danger">Risk: {approval.risk_level}</span>
+                </div>
+
+                <div style={{ fontWeight: 600 }}>{approval.action_label}</div>
+                {approval.window_title && (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    Active window: <strong>{approval.window_title}</strong>
+                    {approval.target_x !== null && approval.target_y !== null
+                      ? ` • Target (${approval.target_x}, ${approval.target_y})`
+                      : ""}
+                  </div>
+                )}
+
+                {approval.reasons.length > 0 && (
+                  <ul className="approval-reasons">
+                    {approval.reasons.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                )}
+
+                <input
+                  className="input"
+                  placeholder="Optional note if denying (helps agent choose another approach)…"
+                  value={denyReason}
+                  onChange={(e) => setDenyReason(e.target.value)}
+                />
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      onApprove(approval.id, { decision: "approve" });
+                      setDenyReason("");
+                    }}
+                  >
+                    Approve Action
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      onApprove(approval.id, { decision: "approve_and_pause" });
+                      setDenyReason("");
+                    }}
+                  >
+                    Approve &amp; Pause After
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-danger btn-sm"
+                    onClick={() => {
+                      onApprove(approval.id, {
+                        decision: "deny",
+                        reason: denyReason.trim() || "Denied by user",
+                      });
+                      setDenyReason("");
+                    }}
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Interactive Clarification Prompt */}
+            {question && (
+              <div className="question-card" role="dialog" aria-label="Agent clarification request">
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, color: "var(--accent-hover)" }}>
+                  <HelpCircle size={16} />
+                  <span>Open Skydive needs clarification</span>
+                </div>
+                <div>{question.question}</div>
+                {question.options.length > 0 && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {question.options.map((opt) => (
+                      <button
+                        key={opt}
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => handleSendReply(opt)}
+                      >
+                        {opt}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="input"
+                    placeholder="Type your reply…"
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") handleSendReply(replyText);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleSendReply(replyText)}
+                  >
+                    Reply
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Current Reasoning & Structured Plan */}
+            {(agentState.reasoning_summary || streamBuffer || agentState.plan_steps.length > 0) && (
+              <div className="reasoning-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <span style={{ fontWeight: 600, fontSize: 12.5 }}>Current AI Reasoning</span>
+                  {agentState.model_id && (
+                    <span className="badge badge-neutral">{agentState.model_id}</span>
+                  )}
+                </div>
+
+                {agentState.reasoning_summary && (
+                  <div style={{ fontSize: 13 }}>{agentState.reasoning_summary}</div>
+                )}
+
+                {agentState.plan_steps.length > 0 && (
+                  <ol className="plan-list">
+                    {agentState.plan_steps.map((step, i) => (
+                      <li key={i}>{step}</li>
+                    ))}
+                  </ol>
+                )}
+
+                {agentState.status === "thinking" && streamBuffer && (
+                  <div className="stream-box" aria-label="Streaming model response">
+                    {streamBuffer}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Final Answer / Error Card */}
+            {agentState.final_message && agentState.status === "completed" && (
+              <div className="event-item kind-completed">
+                <CheckCircle2 size={16} style={{ color: "var(--success)", flexShrink: 0, marginTop: 2 }} />
+                <div className="event-content">
+                  <div className="event-title">Task Result</div>
+                  <div className="event-detail" style={{ color: "var(--text-primary)" }}>
+                    {agentState.final_message}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {agentState.error_message && agentState.status === "error" && (
+              <div className="event-item kind-error">
+                <XCircle size={16} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 2 }} />
+                <div className="event-content">
+                  <div className="event-title">Execution Stopped</div>
+                  <div className="event-detail" style={{ color: "var(--text-primary)" }}>
+                    {agentState.error_message}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Timeline */}
+            {events.length === 0 ? (
+              <div
+                style={{
+                  textAlign: "center",
+                  padding: "28px 16px",
+                  color: "var(--text-muted)",
+                }}
+              >
+                <Clock size={26} style={{ opacity: 0.5, marginBottom: 6 }} />
+                <div>No actions yet. Enter an instruction above or press the mic to begin.</div>
+              </div>
+            ) : (
+              <div className="event-list">
+                {events.map((ev) => (
+                  <div key={ev.id} className={`event-item kind-${ev.kind}`}>
+                    {eventIcon(ev.kind)}
+                    <div className="event-content">
+                      <div className="event-head">
+                        <span className="event-title">{ev.title}</span>
+                        <span className="event-time">{formatTime(ev.timestamp)}</span>
+                      </div>
+                      <div className="event-detail">{ev.detail}</div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {sessions.length === 0 ? (
+              <div style={{ color: "var(--text-muted)", textAlign: "center", padding: 24 }}>
+                No past task sessions recorded.
+              </div>
+            ) : (
+              sessions.map((s) => (
+                <div key={s.id} className="section-card" style={{ padding: 10, gap: 6 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{
+                        textAlign: "left",
+                        fontWeight: 600,
+                        padding: 0,
+                        border: "none",
+                        cursor: "pointer",
+                        flex: 1,
+                      }}
+                      onClick={() => onSelectHistorySession(s.id)}
+                    >
+                      {s.instruction}
+                    </button>
+                    <span
+                      className={`badge ${
+                        s.status === "completed"
+                          ? "badge-success"
+                          : s.status === "error" || s.status === "cancelled"
+                          ? "badge-danger"
+                          : "badge-neutral"
+                      }`}
+                    >
+                      {s.status} ({s.step_count} steps)
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    {s.model_id ?? "Unknown model"} • {new Date(s.created_at).toLocaleString()}
+                  </div>
+                  {s.summary && (
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{s.summary}</div>
+                  )}
+                  {selectedHistoryId === s.id && historyEvents.length > 0 && (
+                    <div className="event-list" style={{ marginTop: 6 }}>
+                      {historyEvents.map((ev) => (
+                        <div key={ev.id} className="event-item">
+                          {eventIcon(ev.kind)}
+                          <div className="event-content">
+                            <div className="event-head">
+                              <span className="event-title">{ev.title}</span>
+                              <span className="event-time">{formatTime(ev.timestamp)}</span>
+                            </div>
+                            <div className="event-detail">{ev.detail}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};

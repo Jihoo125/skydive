@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="48" y1="56" x2="208" y2="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="96" y1="128" x2="170" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="52" stroke="rgba(255,255,255,0.22)" stroke-width="4"/>
+  <!-- Stylized canopy / wing arc -->
+  <path d="M52 108C68 62 110 48 128 48C146 48 188 62 204 108C184 96 158 92 128 92C98 92 72 96 52 108Z" fill="url(#wing)"/>
+  <!-- Suspension lines -->
+  <path d="M74 102L122 154M182 102L134 154M128 94V146" stroke="rgba(255,255,255,0.65)" stroke-width="5" stroke-linecap="round"/>
+  <!-- Precision cursor / dive chevron -->
+  <path d="M128 134L164 202L128 184L92 202L128 134Z" fill="url(#accent)" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+  <!-- Focus ring dot -->
+  <circle cx="128" cy="116" r="7" fill="#FFFFFF"/>
+</svg>

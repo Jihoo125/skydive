@@ -1,0 +1,490 @@
+use crate::error::{AppError, AppResult};
+use crate::models::CaptureSettings;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+use serde::{Deserialize, Serialize};
+use std::io::Cursor;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub work_x: i32,
+    pub work_y: i32,
+    pub work_width: u32,
+    pub work_height: u32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapturedFrame {
+    pub monitor_id: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub encoded_width: u32,
+    pub encoded_height: u32,
+    pub mime_type: String,
+    pub base64_data: String,
+    pub byte_size: usize,
+    pub perceptual_hash: String,
+    pub captured_at: DateTime<Utc>,
+}
+
+/// Transient capture holding encoded frame plus resized BGRA pixels for native OCR.
+pub struct CapturedFrameBundle {
+    pub frame: CapturedFrame,
+    pub ocr_bgra: Vec<u8>,
+    pub ocr_width: u32,
+    pub ocr_height: u32,
+}
+
+/// Maps coordinates in the encoded screenshot back to physical virtual desktop coordinates.
+pub fn map_image_to_desktop(frame: &CapturedFrame, img_x: i32, img_y: i32) -> (i32, i32) {
+    if frame.encoded_width == 0 || frame.encoded_height == 0 {
+        return (frame.origin_x + img_x, frame.origin_y + img_y);
+    }
+    let scale_x = frame.physical_width as f64 / frame.encoded_width as f64;
+    let scale_y = frame.physical_height as f64 / frame.encoded_height as f64;
+    let dx = frame.origin_x + (img_x as f64 * scale_x).round() as i32;
+    let dy = frame.origin_y + (img_y as f64 * scale_y).round() as i32;
+    (dx, dy)
+}
+
+/// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale thumbnail for fast change detection.
+pub fn compute_dhash(img: &DynamicImage) -> String {
+    let gray = img
+        .resize_exact(9, 8, image::imageops::FilterType::Triangle)
+        .to_luma8();
+    let mut bits: u64 = 0;
+    let mut bit_idx = 0;
+    for y in 0..8 {
+        for x in 0..8 {
+            let left = gray.get_pixel(x, y)[0];
+            let right = gray.get_pixel(x + 1, y)[0];
+            if left > right {
+                bits |= 1u64 << bit_idx;
+            }
+            bit_idx += 1;
+        }
+    }
+    format!("{:016x}", bits)
+}
+
+/// Returns the Hamming distance (0..=64) between two hex dHash values.
+pub fn dhash_distance(a: &str, b: &str) -> u32 {
+    let Ok(va) = u64::from_str_radix(a, 16) else {
+        return 64;
+    };
+    let Ok(vb) = u64::from_str_radix(b, 16) else {
+        return 64;
+    };
+    (va ^ vb).count_ones()
+}
+
+/// Encodes an RGBA image buffer with configurable max dimension and JPEG/PNG compression.
+pub fn encode_rgba_capture(
+    rgba_pixels: Vec<u8>,
+    physical_width: u32,
+    physical_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    monitor_id: String,
+    settings: &CaptureSettings,
+    max_dim_override: Option<u32>,
+) -> AppResult<CapturedFrameBundle> {
+    let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_raw(physical_width, physical_height, rgba_pixels).ok_or_else(|| {
+            AppError::Perception("Invalid RGBA buffer size for captured frame".into())
+        })?;
+
+    let dynamic = DynamicImage::ImageRgba8(img_buf);
+    let max_dim = max_dim_override
+        .map(|m| m.min(settings.max_image_dimension.max(320)))
+        .unwrap_or_else(|| settings.max_image_dimension.max(320));
+
+    let resized = if physical_width > max_dim || physical_height > max_dim {
+        dynamic.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dynamic
+    };
+
+    let encoded_width = resized.width();
+    let encoded_height = resized.height();
+    let perceptual_hash = compute_dhash(&resized);
+
+    // Prepare BGRA bytes at the resized resolution for fast native OCR
+    let resized_rgba = resized.to_rgba8();
+    let mut ocr_bgra = Vec::with_capacity((encoded_width * encoded_height * 4) as usize);
+    for px in resized_rgba.pixels() {
+        ocr_bgra.push(px[2]); // B
+        ocr_bgra.push(px[1]); // G
+        ocr_bgra.push(px[0]); // R
+        ocr_bgra.push(px[3]); // A
+    }
+
+    let use_png = settings.image_format.eq_ignore_ascii_case("png");
+    let mut encoded_bytes = Cursor::new(Vec::new());
+    let mime_type = if use_png {
+        resized
+            .write_to(&mut encoded_bytes, ImageFormat::Png)
+            .map_err(|e| AppError::Perception(format!("PNG encoding failed: {}", e)))?;
+        "image/png".to_string()
+    } else {
+        let rgb = resized.to_rgb8();
+        let quality = settings.jpeg_quality.clamp(35, 98);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded_bytes, quality);
+        encoder
+            .encode_image(&rgb)
+            .map_err(|e| AppError::Perception(format!("JPEG encoding failed: {}", e)))?;
+        "image/jpeg".to_string()
+    };
+
+    let raw = encoded_bytes.into_inner();
+    let byte_size = raw.len();
+    let base64_data = base64::engine::general_purpose::STANDARD.encode(&raw);
+
+    Ok(CapturedFrameBundle {
+        frame: CapturedFrame {
+            monitor_id,
+            origin_x,
+            origin_y,
+            physical_width,
+            physical_height,
+            encoded_width,
+            encoded_height,
+            mime_type,
+            base64_data,
+            byte_size,
+            perceptual_hash,
+            captured_at: Utc::now(),
+        },
+        ocr_bgra,
+        ocr_width: encoded_width,
+        ocr_height: encoded_height,
+    })
+}
+
+#[cfg(windows)]
+pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    unsafe extern "system" fn enum_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let monitors = &mut *(data.0 as *mut Vec<MonitorInfo>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmonitor, &mut info.monitorInfo as *mut _ as *mut _).as_bool() {
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            let scale_factor = (dpi_x as f64 / 96.0).max(0.5);
+
+            let rc = info.monitorInfo.rcMonitor;
+            let work = info.monitorInfo.rcWork;
+            let is_primary = (info.monitorInfo.dwFlags & 1) != 0;
+
+            let name_len = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let device_name = String::from_utf16_lossy(&info.szDevice[..name_len]);
+            let idx = monitors.len() + 1;
+
+            monitors.push(MonitorInfo {
+                id: format!("monitor-{}", idx),
+                name: if is_primary {
+                    format!("Display {} (Primary) [{}]", idx, device_name)
+                } else {
+                    format!("Display {} [{}]", idx, device_name)
+                },
+                x: rc.left,
+                y: rc.top,
+                width: (rc.right - rc.left).max(0) as u32,
+                height: (rc.bottom - rc.top).max(0) as u32,
+                work_x: work.left,
+                work_y: work.top,
+                work_width: (work.right - work.left).max(0) as u32,
+                work_height: (work.bottom - work.top).max(0) as u32,
+                scale_factor,
+                is_primary,
+            });
+        }
+        BOOL(1)
+    }
+
+    let mut monitors: Vec<MonitorInfo> = Vec::new();
+    unsafe {
+        let ok = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_proc),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
+        if !ok.as_bool() && monitors.is_empty() {
+            return Err(AppError::Perception("EnumDisplayMonitors failed".into()));
+        }
+    }
+    Ok(monitors)
+}
+
+#[cfg(not(windows))]
+pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
+    Ok(vec![MonitorInfo {
+        id: "monitor-1".into(),
+        name: "Primary Display".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        work_x: 0,
+        work_y: 0,
+        work_width: 1920,
+        work_height: 1040,
+        scale_factor: 1.0,
+        is_primary: true,
+    }])
+}
+
+#[cfg(windows)]
+pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+        DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Perception(
+            "Capture region width and height must be > 0".into(),
+        ));
+    }
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return Err(AppError::Perception("GetDC(desktop) failed".into()));
+        }
+
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err(AppError::Perception("CreateCompatibleDC failed".into()));
+        }
+
+        let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err(AppError::Perception("CreateCompatibleBitmap failed".into()));
+        }
+
+        let old_obj = SelectObject(mem_dc, bitmap);
+        let blt_res = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        );
+
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [Default::default(); 1],
+        };
+
+        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+        let scanlines = if blt_res.is_ok() {
+            GetDIBits(
+                mem_dc,
+                bitmap,
+                0,
+                height,
+                Some(bgra.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
+        // Always clean up GDI handles
+        SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(bitmap);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+
+        if blt_res.is_err() || scanlines == 0 {
+            return Err(AppError::Perception(
+                "Win32 BitBlt/GetDIBits screen capture failed".into(),
+            ));
+        }
+
+        // Convert BGRA -> RGBA (forcing opaque alpha 255 for captured desktop surface)
+        for chunk in bgra.chunks_exact_mut(4) {
+            chunk.swap(0, 2);
+            chunk[3] = 255;
+        }
+        Ok(bgra)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_desktop_region_rgba(_x: i32, _y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
+    Ok(vec![24u8; (width as usize) * (height as usize) * 4])
+}
+
+/// Captures the configured monitor (or entire virtual screen) and returns an encoded frame bundle.
+pub fn capture_screen(
+    settings: &CaptureSettings,
+    max_dim_override: Option<u32>,
+) -> AppResult<(CapturedFrameBundle, Vec<MonitorInfo>)> {
+    let monitors = list_monitors()?;
+    if monitors.is_empty() {
+        return Err(AppError::Perception("No display monitors detected".into()));
+    }
+
+    let (monitor_id, x, y, width, height) = if settings.capture_all_monitors {
+        let min_x = monitors.iter().map(|m| m.x).min().unwrap_or(0);
+        let min_y = monitors.iter().map(|m| m.y).min().unwrap_or(0);
+        let max_x = monitors
+            .iter()
+            .map(|m| m.x + m.width as i32)
+            .max()
+            .unwrap_or(1920);
+        let max_y = monitors
+            .iter()
+            .map(|m| m.y + m.height as i32)
+            .max()
+            .unwrap_or(1080);
+        (
+            "virtual-desktop".to_string(),
+            min_x,
+            min_y,
+            (max_x - min_x).max(1) as u32,
+            (max_y - min_y).max(1) as u32,
+        )
+    } else {
+        let chosen = settings
+            .target_monitor_id
+            .as_deref()
+            .and_then(|id| monitors.iter().find(|m| m.id == id))
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .unwrap_or(&monitors[0]);
+        (
+            chosen.id.clone(),
+            chosen.x,
+            chosen.y,
+            chosen.width,
+            chosen.height,
+        )
+    };
+
+    let rgba = capture_desktop_region_rgba(x, y, width, height)?;
+    let bundle = encode_rgba_capture(
+        rgba,
+        width,
+        height,
+        x,
+        y,
+        monitor_id,
+        settings,
+        max_dim_override,
+    )?;
+    Ok((bundle, monitors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_scaled_multi_monitor_coordinates() {
+        let frame = CapturedFrame {
+            monitor_id: "monitor-2".into(),
+            origin_x: 1920,
+            origin_y: 0,
+            physical_width: 2560,
+            physical_height: 1440,
+            encoded_width: 1280,
+            encoded_height: 720,
+            mime_type: "image/jpeg".into(),
+            base64_data: String::new(),
+            byte_size: 0,
+            perceptual_hash: "0000000000000000".into(),
+            captured_at: Utc::now(),
+        };
+        let (dx, dy) = map_image_to_desktop(&frame, 640, 360);
+        assert_eq!((dx, dy), (1920 + 1280, 720));
+    }
+
+    #[test]
+    fn dhash_detects_identical_vs_changed_images() {
+        let img_a = DynamicImage::ImageRgba8(ImageBuffer::from_fn(64, 64, |x, _| {
+            if x < 32 {
+                Rgba([20, 20, 20, 255])
+            } else {
+                Rgba([240, 240, 240, 255])
+            }
+        }));
+        let img_b = DynamicImage::ImageRgba8(ImageBuffer::from_fn(64, 64, |x, _| {
+            if x < 32 {
+                Rgba([240, 240, 240, 255])
+            } else {
+                Rgba([20, 20, 20, 255])
+            }
+        }));
+        let ha = compute_dhash(&img_a);
+        let hb = compute_dhash(&img_b);
+        assert_eq!(dhash_distance(&ha, &ha), 0);
+        assert!(dhash_distance(&ha, &hb) > 4);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_screen_capture_returns_valid_frame() {
+        let settings = CaptureSettings {
+            max_image_dimension: 640,
+            jpeg_quality: 70,
+            ..CaptureSettings::default()
+        };
+        let (bundle, monitors) = capture_screen(&settings, None).unwrap();
+        assert!(!monitors.is_empty());
+        assert!(bundle.frame.physical_width > 0);
+        assert!(bundle.frame.encoded_width <= 640);
+        assert!(!bundle.frame.base64_data.is_empty());
+    }
+}

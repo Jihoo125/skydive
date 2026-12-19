@@ -1,0 +1,429 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Supported wire protocols for AI providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    ChatCompletions,
+    Responses,
+}
+
+impl Default for ApiProtocol {
+    fn default() -> Self {
+        Self::ChatCompletions
+    }
+}
+
+/// Capability profile for an endpoint's configured model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCapabilities {
+    pub supports_vision: bool,
+    pub image_max_dimension: Option<u32>,
+    pub image_max_bytes: Option<u64>,
+    pub supports_structured_json: bool,
+    pub supports_streaming: bool,
+    pub supports_tool_calling: bool,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        Self {
+            supports_vision: true,
+            image_max_dimension: Some(1536),
+            image_max_bytes: Some(2 * 1024 * 1024),
+            supports_structured_json: true,
+            supports_streaming: true,
+            supports_tool_calling: false,
+            context_window: Some(128_000),
+            max_output_tokens: Some(4096),
+        }
+    }
+}
+
+/// Configuration for a single custom or standard AI endpoint.
+/// API keys are NEVER stored in this struct or serialized to disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EndpointConfig {
+    pub id: String,
+    pub provider_name: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub api_path: String,
+    pub model_id: String,
+    pub protocol: ApiProtocol,
+    pub auth_header_name: String,
+    pub auth_prefix: String,
+    pub custom_headers: HashMap<String, String>,
+    pub timeout_seconds: u64,
+    pub max_retries: u32,
+    pub temperature: Option<f32>,
+    pub custom_params: serde_json::Value,
+    pub capabilities: ModelCapabilities,
+    pub is_default: bool,
+    /// Computed runtime flag indicating whether a credential exists in secure OS storage.
+    #[serde(default)]
+    pub has_api_key: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for EndpointConfig {
+    fn default() -> Self {
+        let now = Utc::now();
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider_name: "openai-compatible".to_string(),
+            display_name: "Custom Endpoint".to_string(),
+            base_url: String::new(),
+            api_path: "/chat/completions".to_string(),
+            model_id: String::new(),
+            protocol: ApiProtocol::ChatCompletions,
+            auth_header_name: "Authorization".to_string(),
+            auth_prefix: "Bearer ".to_string(),
+            custom_headers: HashMap::new(),
+            timeout_seconds: 60,
+            max_retries: 2,
+            temperature: Some(0.2),
+            custom_params: serde_json::json!({}),
+            capabilities: ModelCapabilities::default(),
+            is_default: false,
+            has_api_key: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+/// Payload for creating or updating an endpoint (optionally updating the stored secret).
+#[derive(Debug, Clone, Deserialize)]
+pub struct EndpointUpsertRequest {
+    pub config: EndpointConfig,
+    /// `Some("")` removes the stored key, `Some("sk-...")` saves it securely, `None` leaves existing key untouched.
+    pub api_key: Option<String>,
+}
+
+/// Portable endpoint export container (strictly redacted of all secrets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointExportBundle {
+    pub schema_version: u32,
+    pub exported_at: DateTime<Utc>,
+    pub note: String,
+    pub endpoints: Vec<EndpointConfig>,
+}
+
+/// Result of testing an endpoint connection or vision capability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndpointTestResult {
+    pub ok: bool,
+    pub test_type: String,
+    pub endpoint_id: String,
+    pub protocol: ApiProtocol,
+    pub http_status: Option<u16>,
+    pub latency_ms: u64,
+    pub model_reported: Option<String>,
+    pub response_preview: Option<String>,
+    pub error_message: Option<String>,
+    pub detected_capabilities: Option<ModelCapabilities>,
+}
+
+/// Observation permissions (read-only sensing).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ObservationPermissions {
+    pub allow_screen_capture: bool,
+    pub allow_uia_inspection: bool,
+    pub allow_ocr: bool,
+    pub redact_password_fields: bool,
+    pub blocked_window_patterns: Vec<String>,
+}
+
+impl Default for ObservationPermissions {
+    fn default() -> Self {
+        Self {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blocked_window_patterns: vec![
+                "1Password".to_string(),
+                "Bitwarden".to_string(),
+                "KeePass".to_string(),
+                "LastPass".to_string(),
+            ],
+        }
+    }
+}
+
+/// Execution permissions (mutating desktop actions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExecutionPermissions {
+    pub allow_mouse_control: bool,
+    pub allow_keyboard_input: bool,
+    pub allow_app_switching: bool,
+    pub allow_app_launch: bool,
+    pub allow_shell_commands: bool,
+    pub require_confirmation_for_consequential: bool,
+    pub require_confirmation_for_all_actions: bool,
+    pub require_confirmation_for_sensitive_windows: bool,
+    pub require_confirmation_for_form_submit: bool,
+    pub require_confirmation_for_file_deletion: bool,
+}
+
+impl Default for ExecutionPermissions {
+    fn default() -> Self {
+        Self {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+        }
+    }
+}
+
+/// Screen capture & perception tuning settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureSettings {
+    pub target_monitor_id: Option<String>,
+    pub capture_all_monitors: bool,
+    pub max_image_dimension: u32,
+    pub jpeg_quality: u8,
+    pub image_format: String,
+    pub min_capture_interval_ms: u64,
+    pub max_uia_elements: usize,
+    pub uia_max_depth: usize,
+    pub ocr_language: Option<String>,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            target_monitor_id: None,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg".to_string(),
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: None,
+        }
+    }
+}
+
+/// Keyboard shortcut settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutSettings {
+    pub global_stop_shortcut: String,
+    pub push_to_talk_shortcut: String,
+    pub toggle_window_shortcut: String,
+}
+
+impl Default for ShortcutSettings {
+    fn default() -> Self {
+        Self {
+            global_stop_shortcut: "Ctrl+Shift+X".to_string(),
+            push_to_talk_shortcut: "Ctrl+Shift+Space".to_string(),
+            toggle_window_shortcut: "Ctrl+Shift+K".to_string(),
+        }
+    }
+}
+
+/// Voice input/output settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    pub stt_provider: String, // "browser_speech" | "custom_endpoint"
+    pub stt_base_url: String,
+    pub stt_api_path: String,
+    pub stt_model: String,
+    pub stt_language: String,
+    pub tts_enabled: bool,
+    pub tts_provider: String, // "windows_speech" | "custom_endpoint"
+    pub tts_base_url: String,
+    pub tts_api_path: String,
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub tts_rate: f32,
+    pub microphone_device_id: Option<String>,
+    pub input_mode: String, // "push_to_talk" | "vad"
+    pub vad_threshold: f32,
+    pub vad_silence_ms: u64,
+    #[serde(default)]
+    pub has_voice_api_key: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            stt_provider: "browser_speech".to_string(),
+            stt_base_url: String::new(),
+            stt_api_path: "/audio/transcriptions".to_string(),
+            stt_model: String::new(),
+            stt_language: "en-US".to_string(),
+            tts_enabled: false,
+            tts_provider: "windows_speech".to_string(),
+            tts_base_url: String::new(),
+            tts_api_path: "/audio/speech".to_string(),
+            tts_model: String::new(),
+            tts_voice: String::new(),
+            tts_rate: 1.0,
+            microphone_device_id: None,
+            input_mode: "push_to_talk".to_string(),
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+        }
+    }
+}
+
+/// Appearance and visual overlay settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme: String, // "dark" | "light" | "system"
+    pub compact_mode: bool,
+    pub show_desktop_overlay: bool,
+    pub highlight_ui_elements: bool,
+    pub show_cursor_annotations: bool,
+    pub reduce_motion: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Privacy & telemetry settings (zero telemetry by default).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrivacySettings {
+    pub save_task_history: bool,
+    pub store_screenshots_in_history: bool,
+    pub log_level: String,
+    pub max_history_sessions: usize,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            log_level: "info".to_string(),
+            max_history_sessions: 100,
+        }
+    }
+}
+
+/// Agent orchestration behavior settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    pub max_steps_per_task: u32,
+    pub action_settle_delay_ms: u64,
+    pub smooth_cursor_movement: bool,
+    pub prefer_uia_over_coordinates: bool,
+    pub stream_responses: bool,
+    pub auto_hide_window_during_capture: bool,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        Self {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+        }
+    }
+}
+
+/// Complete application settings persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub observation: ObservationPermissions,
+    pub execution: ExecutionPermissions,
+    pub capture: CaptureSettings,
+    pub shortcuts: ShortcutSettings,
+    pub voice: VoiceSettings,
+    pub appearance: AppearanceSettings,
+    pub privacy: PrivacySettings,
+    pub agent: AgentSettings,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            observation: ObservationPermissions::default(),
+            execution: ExecutionPermissions::default(),
+            capture: CaptureSettings::default(),
+            shortcuts: ShortcutSettings::default(),
+            voice: VoiceSettings::default(),
+            appearance: AppearanceSettings::default(),
+            privacy: PrivacySettings::default(),
+            agent: AgentSettings::default(),
+        }
+    }
+}
+
+/// A persisted task session summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSessionRecord {
+    pub id: String,
+    pub instruction: String,
+    pub endpoint_id: Option<String>,
+    pub model_id: Option<String>,
+    pub status: String,
+    pub summary: Option<String>,
+    pub step_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A single step or event within a task session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskEventRecord {
+    pub id: String,
+    pub session_id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub risk_level: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// In-memory & exported diagnostic log entry (strictly redacted).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticLogEntry {
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub module: String,
+    pub message: String,
+}
