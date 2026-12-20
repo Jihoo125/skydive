@@ -897,6 +897,10 @@ pub fn probe_platform_tools() -> Vec<PlatformToolStatus> {
         };
         let ocr = find_first_on_path(&["tesseract"]);
         let keyring = find_first_on_path(&["secret-tool"]);
+        let has_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let keyring_ready = keyring.is_some() && has_dbus;
 
         vec![
             PlatformToolStatus {
@@ -976,14 +980,15 @@ pub fn probe_platform_tools() -> Vec<PlatformToolStatus> {
                 },
             },
             PlatformToolStatus {
-                name: keyring
-                    .clone()
-                    .map(|k| format!("{} (Secret Service)", k))
-                    .unwrap_or_else(|| "Encrypted 0600 Store (fallback)".into()),
+                name: if keyring_ready {
+                    "secret-tool (Freedesktop Secret Service)".into()
+                } else {
+                    "Freedesktop Secret Service (unavailable)".into()
+                },
                 role: "Secret Storage".into(),
-                available: true,
-                install_hint: if keyring.is_none() {
-                    Some("Optional: sudo apt install libsecret-tools for GNOME Keyring / KWallet".into())
+                available: keyring_ready,
+                install_hint: if !keyring_ready {
+                    Some("Required for API keys: sudo apt install libsecret-tools gnome-keyring (with D-Bus session)".into())
                 } else {
                     None
                 },

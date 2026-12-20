@@ -1,6 +1,6 @@
 [package]
 name = "open-skydive"
-version = "0.3.6"
+version = "0.3.7"
 description = "Independent open-source AI desktop agent for Windows & Linux (GUI + CLI) with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
@@ -39,7 +39,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-sha2 = "0.10"
+aes-gcm = "0.10"
+rand = "0.8"
+zeroize = "1"
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"

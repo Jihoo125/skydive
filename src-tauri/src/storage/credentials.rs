@@ -1,6 +1,11 @@
 use crate::error::{AppError, AppResult};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use zeroize::Zeroizing;
 
 /// Abstract secure credential storage backend.
 /// Secrets are keyed by logical ID (e.g. `endpoint:<uuid>` or `voice:api_key`).
@@ -17,7 +22,7 @@ pub trait CredentialStore: Send + Sync {
     }
 }
 
-/// In-memory credential store used in isolated automated tests.
+/// In-memory credential store used strictly in isolated automated unit/integration tests.
 #[derive(Default, Clone)]
 pub struct MemoryCredentialStore {
     inner: Arc<RwLock<HashMap<String, String>>>,
@@ -58,6 +63,34 @@ impl CredentialStore for MemoryCredentialStore {
             .map_err(|_| AppError::Credential("Lock poisoned".into()))?;
         map.remove(key);
         Ok(())
+    }
+}
+
+/// Fail-closed credential store returned when no OS-backed secure secret storage is available.
+/// Never silently writes secrets to plaintext or unauthenticated/weakly-keyed files.
+pub struct UnavailableCredentialStore {
+    reason: String,
+}
+
+impl UnavailableCredentialStore {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+impl CredentialStore for UnavailableCredentialStore {
+    fn set_secret(&self, _key: &str, _secret: &str) -> AppResult<()> {
+        Err(AppError::Credential(self.reason.clone()))
+    }
+
+    fn get_secret(&self, _key: &str) -> AppResult<Option<String>> {
+        Err(AppError::Credential(self.reason.clone()))
+    }
+
+    fn delete_secret(&self, _key: &str) -> AppResult<()> {
+        Err(AppError::Credential(self.reason.clone()))
     }
 }
 
@@ -250,90 +283,174 @@ pub mod dpapi {
     }
 }
 
-/// Owner-only encrypted file credential store used on Linux when no Freedesktop Secret Service
-/// (GNOME Keyring / KWallet) daemon is available (e.g., headless servers, minimal WMs, or WSL2).
-pub struct EncryptedFileCredentialStore {
+/// Supplies a genuinely OS-protected 256-bit master key for authenticated file encryption.
+/// Implementations MUST fail closed when secure key storage is unavailable.
+pub trait MasterKeyProvider: Send + Sync {
+    fn load_or_create_key(&self) -> AppResult<Zeroizing<[u8; 32]>>;
+    fn load_existing_key(&self) -> AppResult<Option<Zeroizing<[u8; 32]>>>;
+}
+
+/// Windows DPAPI-sealed 256-bit master key provider (`CryptProtectData` / `CryptUnprotectData`).
+#[cfg(windows)]
+pub struct DpapiMasterKeyProvider {
+    key_blob_path: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl DpapiMasterKeyProvider {
+    pub fn new(key_blob_path: std::path::PathBuf) -> Self {
+        Self { key_blob_path }
+    }
+}
+
+#[cfg(windows)]
+impl MasterKeyProvider for DpapiMasterKeyProvider {
+    fn load_existing_key(&self) -> AppResult<Option<Zeroizing<[u8; 32]>>> {
+        if !self.key_blob_path.exists() {
+            return Ok(None);
+        }
+        let sealed = std::fs::read(&self.key_blob_path)
+            .map_err(|e| AppError::Credential(format!("Failed reading DPAPI key blob: {}", e)))?;
+        let raw = Zeroizing::new(dpapi::unprotect(&sealed)?);
+        if raw.len() != 32 {
+            return Err(AppError::Credential(
+                "DPAPI-protected master key has invalid length".into(),
+            ));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        Ok(Some(key))
+    }
+
+    fn load_or_create_key(&self) -> AppResult<Zeroizing<[u8; 32]>> {
+        if let Some(existing) = self.load_existing_key()? {
+            return Ok(existing);
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *key);
+        let sealed = dpapi::protect(&*key)?;
+        if let Some(parent) = self.key_blob_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.key_blob_path, sealed)?;
+        Ok(key)
+    }
+}
+
+/// Standard AES-256-GCM authenticated encrypted credential file store.
+/// Every write generates a fresh 96-bit CSPRNG nonce (`OsRng`) and binds the format header as AAD.
+/// Requires a genuinely protected 256-bit key from a `MasterKeyProvider` and fails closed on
+/// missing keys, corrupted headers, or GCM authentication tag mismatches.
+pub struct AeadEncryptedFileCredentialStore {
     file_path: std::path::PathBuf,
-    machine_salt: Vec<u8>,
+    key_provider: Arc<dyn MasterKeyProvider>,
     lock: std::sync::Mutex<()>,
 }
 
-impl EncryptedFileCredentialStore {
-    pub fn new(file_path: std::path::PathBuf, salt: impl AsRef<[u8]>) -> Self {
+const AEAD_MAGIC: &[u8; 4] = b"OSK2";
+const AEAD_AAD: &[u8] = b"OpenSkydive:CredStore:AES-256-GCM:v2";
+const AEAD_NONCE_LEN: usize = 12;
+
+impl AeadEncryptedFileCredentialStore {
+    pub fn new(file_path: std::path::PathBuf, key_provider: Arc<dyn MasterKeyProvider>) -> Self {
         Self {
             file_path,
-            machine_salt: salt.as_ref().to_vec(),
+            key_provider,
             lock: std::sync::Mutex::new(()),
         }
     }
 
-    fn xor_stream(&self, data: &[u8], nonce: &[u8; 16]) -> Vec<u8> {
-        use sha2::{Digest, Sha256};
-        let mut out = Vec::with_capacity(data.len());
-        let mut counter: u32 = 0;
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let mut hasher = Sha256::new();
-            hasher.update(b"OpenSkydiveCredStoreV1");
-            hasher.update(&self.machine_salt);
-            hasher.update(nonce);
-            hasher.update(counter.to_le_bytes());
-            let block = hasher.finalize();
-            let take = (data.len() - offset).min(block.len());
-            for i in 0..take {
-                out.push(data[offset + i] ^ block[i]);
-            }
-            offset += take;
-            counter = counter.wrapping_add(1);
-        }
-        out
-    }
-
     fn load_map(&self) -> AppResult<HashMap<String, String>> {
         if !self.file_path.exists() {
+            // Still probe key provider on read so unavailable key storage fails closed consistently
+            let _ = self.key_provider.load_existing_key()?;
             return Ok(HashMap::new());
         }
+
+        let key_bytes = self.key_provider.load_existing_key()?.ok_or_else(|| {
+            AppError::Credential(
+                "Encrypted credential file exists, but no protected master key is available in OS key storage.".into(),
+            )
+        })?;
+
         let raw = std::fs::read(&self.file_path)
             .map_err(|e| AppError::Credential(format!("Failed reading credential file: {}", e)))?;
-        if raw.len() < 20 || &raw[..4] != b"OSK1" {
-            return Ok(HashMap::new());
+
+        // Minimum: 4-byte magic + 12-byte nonce + 16-byte GCM tag
+        if raw.len() < AEAD_MAGIC.len() + AEAD_NONCE_LEN + 16 || &raw[..4] != AEAD_MAGIC {
+            return Err(AppError::Credential(
+                "Credential store file header is invalid or uses an unsupported legacy format."
+                    .into(),
+            ));
         }
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&raw[4..20]);
-        let plain = self.xor_stream(&raw[20..], &nonce);
-        serde_json::from_slice(&plain).map_err(|_| {
-            AppError::Credential("Stored local credential file could not be decrypted".into())
+
+        let nonce = Nonce::from_slice(&raw[4..4 + AEAD_NONCE_LEN]);
+        let ciphertext = &raw[4 + AEAD_NONCE_LEN..];
+
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key_bytes));
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: ciphertext,
+                        aad: AEAD_AAD,
+                    },
+                )
+                .map_err(|_| {
+                    AppError::Credential(
+                        "Failed to authenticate/decrypt credential store (wrong key or tampered data)."
+                            .into(),
+                    )
+                })?,
+        );
+
+        serde_json::from_slice(&plaintext).map_err(|_| {
+            AppError::Credential("Decrypted credential store payload is malformed JSON".into())
         })
     }
 
     fn save_map(&self, map: &HashMap<String, String>) -> AppResult<()> {
+        let key_bytes = self.key_provider.load_or_create_key()?;
+
         if let Some(parent) = self.file_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_vec(map)?;
-        let nonce_uuid = uuid::Uuid::new_v4();
-        let nonce = *nonce_uuid.as_bytes();
-        let cipher = self.xor_stream(&json, &nonce);
 
-        let mut blob = Vec::with_capacity(20 + cipher.len());
-        blob.extend_from_slice(b"OSK1");
-        blob.extend_from_slice(&nonce);
-        blob.extend_from_slice(&cipher);
+        let plaintext = Zeroizing::new(serde_json::to_vec(map)?);
+        let mut nonce_bytes = [0u8; AEAD_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
 
-        std::fs::write(&self.file_path, &blob)?;
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&*key_bytes));
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: AEAD_AAD,
+                },
+            )
+            .map_err(|_| AppError::Credential("AES-256-GCM encryption failed".into()))?;
+
+        let mut blob = Vec::with_capacity(AEAD_MAGIC.len() + AEAD_NONCE_LEN + ciphertext.len());
+        blob.extend_from_slice(AEAD_MAGIC);
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+
+        let tmp_path = self.file_path.with_extension("enc.tmp");
+        std::fs::write(&tmp_path, &blob)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &self.file_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp_path, &self.file_path)?;
         Ok(())
     }
 }
 
-impl CredentialStore for EncryptedFileCredentialStore {
+impl CredentialStore for AeadEncryptedFileCredentialStore {
     fn set_secret(&self, key: &str, secret: &str) -> AppResult<()> {
         let _guard = self
             .lock
@@ -363,46 +480,50 @@ impl CredentialStore for EncryptedFileCredentialStore {
             .lock()
             .map_err(|_| AppError::Credential("Credential lock poisoned".into()))?;
         let mut map = self.load_map()?;
-        map.remove(key);
-        self.save_map(&map)
+        if map.remove(key).is_some() {
+            self.save_map(&map)?;
+        }
+        Ok(())
     }
 }
 
-/// Linux credential store using Freedesktop Secret Service (`secret-tool`) when available,
-/// falling back automatically to an owner-only (`0600`) encrypted local store.
+/// Linux OS-keyring credential store backed strictly by Freedesktop Secret Service
+/// (`secret-tool` / GNOME Keyring / KWallet).
+/// Fails closed if no active Secret Service keyring is available — never silently falls back
+/// to an unprotected or machine-id-keyed local file.
 #[cfg(target_os = "linux")]
 pub struct LinuxCredentialStore {
     namespace: String,
-    fallback: EncryptedFileCredentialStore,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxCredentialStore {
     pub fn new(namespace: impl Into<String>) -> Self {
-        let data_dir = crate::cli::default_app_data_dir();
-        let machine_id = std::fs::read_to_string("/etc/machine-id")
-            .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
-            .unwrap_or_else(|_| std::env::var("USER").unwrap_or_else(|_| "linux-user".into()));
-        let salt = format!(
-            "{}:{}",
-            machine_id.trim(),
-            std::env::var("USER").unwrap_or_default()
-        );
         Self {
             namespace: namespace.into(),
-            fallback: EncryptedFileCredentialStore::new(data_dir.join(".credentials.enc"), salt),
         }
     }
 
-    fn has_secret_tool() -> bool {
-        if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
-            return false;
+    fn ensure_secret_service() -> AppResult<()> {
+        let has_dbus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if !has_dbus {
+            return Err(AppError::Credential(
+                "Linux Secret Service unavailable: DBUS_SESSION_BUS_ADDRESS is not set. Refusing to store secrets without a secure OS keyring (install and start gnome-keyring or kwallet with libsecret-tools).".into(),
+            ));
         }
-        std::process::Command::new("secret-tool")
+        let ok = std::process::Command::new("secret-tool")
             .arg("--version")
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if !ok {
+            return Err(AppError::Credential(
+                "Linux Secret Service CLI ('secret-tool') not found. Refusing to fall back to unprotected local storage. Install it via: sudo apt install libsecret-tools gnome-keyring".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -412,67 +533,109 @@ impl CredentialStore for LinuxCredentialStore {
         if secret.is_empty() {
             return self.delete_secret(key);
         }
-        if Self::has_secret_tool() {
-            use std::io::Write;
-            use std::process::{Command, Stdio};
-            if let Ok(mut child) = Command::new("secret-tool")
-                .args([
-                    "store",
-                    &format!("--label=Open Skydive ({})", key),
-                    "application",
-                    &self.namespace,
-                    "account",
-                    key,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(secret.as_bytes());
-                }
-                if let Ok(status) = child.wait() {
-                    if status.success() {
-                        let _ = self.fallback.delete_secret(key);
-                        return Ok(());
-                    }
-                }
-            }
+        Self::ensure_secret_service()?;
+
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("secret-tool")
+            .args([
+                "store",
+                &format!("--label=Open Skydive ({})", key),
+                "application",
+                &self.namespace,
+                "account",
+                key,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed launching 'secret-tool' for Linux Secret Service: {}",
+                    e
+                ))
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(secret.as_bytes()).map_err(|e| {
+                AppError::Credential(format!("Failed piping secret to 'secret-tool': {}", e))
+            })?;
         }
-        self.fallback.set_secret(key, secret)
+
+        let output = child.wait_with_output().map_err(|e| {
+            AppError::Credential(format!("Failed waiting for 'secret-tool': {}", e))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(AppError::Credential(format!(
+                "Linux Secret Service refused to store secret (is your desktop keyring unlocked?): {}",
+                if stderr.is_empty() { "unknown error".into() } else { stderr }
+            )));
+        }
+        Ok(())
     }
 
     fn get_secret(&self, key: &str) -> AppResult<Option<String>> {
-        if Self::has_secret_tool() {
-            if let Ok(out) = std::process::Command::new("secret-tool")
-                .args(["lookup", "application", &self.namespace, "account", key])
-                .output()
-            {
-                if out.status.success() {
-                    let val = String::from_utf8_lossy(&out.stdout)
-                        .trim_end_matches(['\r', '\n'])
-                        .to_string();
-                    if !val.is_empty() {
-                        return Ok(Some(val));
-                    }
-                }
+        Self::ensure_secret_service()?;
+        let out = std::process::Command::new("secret-tool")
+            .args(["lookup", "application", &self.namespace, "account", key])
+            .output()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed querying Linux Secret Service ('secret-tool'): {}",
+                    e
+                ))
+            })?;
+
+        if out.status.success() {
+            let val = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if val.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(val))
+            }
+        } else {
+            // secret-tool exits 1 with empty stderr when key is simply not found; non-empty stderr signals keyring error
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                Ok(None)
+            } else {
+                Err(AppError::Credential(format!(
+                    "Linux Secret Service lookup failed: {}",
+                    stderr
+                )))
             }
         }
-        self.fallback.get_secret(key)
     }
 
     fn delete_secret(&self, key: &str) -> AppResult<()> {
-        if Self::has_secret_tool() {
-            let _ = std::process::Command::new("secret-tool")
-                .args(["clear", "application", &self.namespace, "account", key])
-                .output();
+        Self::ensure_secret_service()?;
+        let out = std::process::Command::new("secret-tool")
+            .args(["clear", "application", &self.namespace, "account", key])
+            .output()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed clearing secret in Linux Secret Service: {}",
+                    e
+                ))
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if !stderr.is_empty() {
+                return Err(AppError::Credential(format!(
+                    "Linux Secret Service clear failed: {}",
+                    stderr
+                )));
+            }
         }
-        self.fallback.delete_secret(key)
+        Ok(())
     }
 }
 
-/// Creates the default platform credential store.
+/// Creates the default platform credential store. Fails closed if the OS has no secure store.
 pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     #[cfg(windows)]
     {
@@ -484,13 +647,37 @@ pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        Arc::new(MemoryCredentialStore::new())
+        Arc::new(UnavailableCredentialStore::new(
+            "No OS-backed secure credential storage is configured for this platform.",
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestStaticKeyProvider([u8; 32]);
+
+    impl MasterKeyProvider for TestStaticKeyProvider {
+        fn load_or_create_key(&self) -> AppResult<Zeroizing<[u8; 32]>> {
+            Ok(Zeroizing::new(self.0))
+        }
+        fn load_existing_key(&self) -> AppResult<Option<Zeroizing<[u8; 32]>>> {
+            Ok(Some(Zeroizing::new(self.0)))
+        }
+    }
+
+    struct FailingKeyProvider;
+
+    impl MasterKeyProvider for FailingKeyProvider {
+        fn load_or_create_key(&self) -> AppResult<Zeroizing<[u8; 32]>> {
+            Err(AppError::Credential("OS keyring unavailable".into()))
+        }
+        fn load_existing_key(&self) -> AppResult<Option<Zeroizing<[u8; 32]>>> {
+            Err(AppError::Credential("OS keyring unavailable".into()))
+        }
+    }
 
     #[test]
     fn memory_credential_store_crud() {
@@ -534,30 +721,85 @@ mod tests {
         assert_eq!(decrypted, secret);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn encrypted_file_credential_store_persists_without_plaintext() {
+    fn windows_dpapi_master_key_provider_protects_aead_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("master.dpapi");
+        let cred_path = dir.path().join("creds.enc");
+        let provider = Arc::new(DpapiMasterKeyProvider::new(key_path.clone()));
+        let store = AeadEncryptedFileCredentialStore::new(cred_path.clone(), provider.clone());
+
+        store.set_secret("ep:dpapi", "sk-dpapi-aead-999").unwrap();
+        assert!(key_path.exists());
+        assert_eq!(
+            store.get_secret("ep:dpapi").unwrap().as_deref(),
+            Some("sk-dpapi-aead-999")
+        );
+
+        let store2 = AeadEncryptedFileCredentialStore::new(cred_path, provider);
+        assert_eq!(
+            store2.get_secret("ep:dpapi").unwrap().as_deref(),
+            Some("sk-dpapi-aead-999")
+        );
+    }
+
+    #[test]
+    fn aead_encrypted_file_store_roundtrip_fresh_nonces_and_tamper_detection() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".credentials.enc");
-        let store = EncryptedFileCredentialStore::new(path.clone(), b"test-machine-salt");
-        let secret = "sk-linux-fallback-secret-999888";
+        let key_a = Arc::new(TestStaticKeyProvider([0x42u8; 32]));
+        let store = AeadEncryptedFileCredentialStore::new(path.clone(), key_a.clone());
+        let secret = "sk-aead-authenticated-secret-999888";
 
         store.set_secret("endpoint:ep1", secret).unwrap();
+        let first_blob = std::fs::read(&path).unwrap();
+        assert_eq!(&first_blob[..4], b"OSK2");
+        assert!(!String::from_utf8_lossy(&first_blob).contains("sk-aead-authenticated"));
         assert_eq!(
             store.get_secret("endpoint:ep1").unwrap().as_deref(),
             Some(secret)
         );
 
-        // On-disk file MUST NOT contain plaintext secret!
-        let disk_bytes = std::fs::read(&path).unwrap();
-        assert!(!String::from_utf8_lossy(&disk_bytes).contains("sk-linux-fallback"));
+        // Writing again produces a distinct fresh 96-bit nonce
+        store.set_secret("endpoint:ep1", secret).unwrap();
+        let second_blob = std::fs::read(&path).unwrap();
+        assert_ne!(&first_blob[4..16], &second_blob[4..16]);
 
-        // Re-opening from disk with same salt decrypts cleanly
-        let store2 = EncryptedFileCredentialStore::new(path, b"test-machine-salt");
-        assert_eq!(
-            store2.get_secret("endpoint:ep1").unwrap().as_deref(),
-            Some(secret)
+        // Wrong key MUST fail authentication
+        let wrong_key = Arc::new(TestStaticKeyProvider([0x99u8; 32]));
+        let wrong_store = AeadEncryptedFileCredentialStore::new(path.clone(), wrong_key);
+        assert!(wrong_store.get_secret("endpoint:ep1").is_err());
+
+        // Flipping 1 bit in ciphertext MUST fail GCM tag authentication
+        let mut tampered = second_blob.clone();
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0x01;
+        std::fs::write(&path, &tampered).unwrap();
+        assert!(store.get_secret("endpoint:ep1").is_err());
+
+        // Restore valid ciphertext and verify delete works cleanly
+        std::fs::write(&path, &second_blob).unwrap();
+        store.delete_secret("endpoint:ep1").unwrap();
+        assert_eq!(store.get_secret("endpoint:ep1").unwrap(), None);
+    }
+
+    #[test]
+    fn credential_stores_fail_closed_when_secure_key_storage_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.enc");
+        let store = AeadEncryptedFileCredentialStore::new(
+            path.clone(),
+            Arc::new(FailingKeyProvider),
         );
-        store2.delete_secret("endpoint:ep1").unwrap();
-        assert_eq!(store2.get_secret("endpoint:ep1").unwrap(), None);
+
+        assert!(store.set_secret("endpoint:ep1", "sk-secret").is_err());
+        assert!(store.get_secret("endpoint:ep1").is_err());
+        assert!(!path.exists(), "must never write fallback file when key storage fails");
+
+        let unavail = UnavailableCredentialStore::new("No OS keyring");
+        assert!(unavail.set_secret("k", "v").is_err());
+        assert!(unavail.get_secret("k").is_err());
+        assert!(unavail.delete_secret("k").is_err());
     }
 }
