@@ -4,6 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows & Linux x64](https://img.shields.io/badge/Platform-Windows%20%26%20Linux%20x64-0078D6.svg)](#installation)
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/HvtgTzGvCg)
 
 Open Skydive lets you observe, understand, and control your Windows desktop using natural-language text or voice instructions, powered by **any compatible AI model and custom API endpoint you choose** — cloud or 100% local — with zero vendor lock-in.
 
@@ -147,6 +148,14 @@ Full setup instructions live in [docs/BUILDING.md](docs/BUILDING.md).
 
 ---
 
+## Community
+
+Join the Open Skydive Discord server for release updates, setup help, and feature discussion:
+
+- **[Join the Open Skydive Discord](https://discord.gg/HvtgTzGvCg)**
+
+---
+
 ## Documentation
 
 - [Architecture Overview](docs/ARCHITECTURE.md)
@@ -165,3 +174,4 @@ Open Skydive is released under the [MIT License](LICENSE).
 
 - **Maintainer:** Jihoo Lee ([jihoo.lee@jihoo125.it.kr](mailto:jihoo.lee@jihoo125.it.kr))
 - **Repository:** https://github.com/Jihoo125/skydive
+- **Discord:** https://discord.gg/HvtgTzGvCg
