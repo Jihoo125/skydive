@@ -46,6 +46,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
 }) => {
   const [hoveredEl, setHoveredEl] = useState<UiElementNode | null>(null);
   const [selectedEl, setSelectedEl] = useState<UiElementNode | null>(null);
+  const [pickedCoord, setPickedCoord] = useState<{ x: number; y: number } | null>(null);
   const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
 
   const shot = observation?.screenshot ?? null;
@@ -58,6 +59,32 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
     ? "__all__"
     : settings.capture.target_monitor_id ?? "";
   const activeInspectEl = selectedEl ?? hoveredEl;
+
+  const handlePreviewClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!shot) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    // Account for object-fit: contain letterboxing inside the preview stage
+    const imgAspect = shot.physical_width / Math.max(1, shot.physical_height);
+    const boxAspect = rect.width / rect.height;
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (boxAspect > imgAspect) {
+      renderW = rect.height * imgAspect;
+      offsetX = (rect.width - renderW) / 2;
+    } else {
+      renderH = rect.width / imgAspect;
+      offsetY = (rect.height - renderH) / 2;
+    }
+    const relX = (e.clientX - rect.left - offsetX) / renderW;
+    const relY = (e.clientY - rect.top - offsetY) / renderH;
+    if (relX < 0 || relX > 1 || relY < 0 || relY > 1) return;
+    const desktopX = Math.round(shot.origin_x + relX * shot.physical_width);
+    const desktopY = Math.round(shot.origin_y + relY * shot.physical_height);
+    setPickedCoord({ x: desktopX, y: desktopY });
+  };
 
   // Project physical desktop coords into viewBox [0..physical_width, 0..physical_height]
   const vbWidth = shot?.physical_width ?? 1920;
@@ -147,6 +174,9 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                 className={`preview-img ${privacyBlur ? "privacy-blur-img" : ""}`}
                 src={`data:${shot.mime_type};base64,${shot.base64_data}`}
                 alt="Latest observed desktop frame"
+                style={{ cursor: "crosshair" }}
+                onClick={handlePreviewClick}
+                title="Click anywhere on the preview to pick desktop coordinates"
               />
               {privacyBlur && (
                 <div className="preview-privacy-banner">
@@ -220,6 +250,14 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                     );
                   })}
 
+                {/* User-picked coordinate pin */}
+                {pickedCoord && (
+                  <g transform={`translate(${pickedCoord.x - originX}, ${pickedCoord.y - originY})`}>
+                    <circle r={24} fill="rgba(245,158,11,0.22)" stroke="#f59e0b" strokeWidth={4} />
+                    <circle r={6} fill="#f59e0b" stroke="#ffffff" strokeWidth={2} />
+                  </g>
+                )}
+
                 {/* Active Interaction Target Reticle */}
                 {settings.appearance.show_cursor_annotations &&
                   overlayState?.target_x !== null &&
@@ -253,6 +291,47 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
             </div>
           )}
         </div>
+
+        {pickedCoord && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: "var(--warning-soft)",
+              border: "1px solid var(--warning)",
+              fontSize: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <span>
+              Picked desktop coordinate: <strong>({pickedCoord.x}, {pickedCoord.y})</strong>
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              {onInsertElementIntoPrompt && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() =>
+                    onInsertElementIntoPrompt(`at desktop coordinates (${pickedCoord.x}, ${pickedCoord.y})`)
+                  }
+                >
+                  Insert Coords
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setPickedCoord(null)}
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Metadata Strip */}
         <div className="preview-toolbar">

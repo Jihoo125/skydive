@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Bookmark, Play, Plus, Save, Trash2, X, Zap } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { Bookmark, Copy, Download, Play, Plus, Save, Trash2, Upload, X, Zap } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import type { WorkflowRecord } from "@/types";
 
@@ -41,8 +41,55 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
   const [draft, setDraft] = useState<WorkflowRecord>(emptyWorkflow());
   const [editing, setEditing] = useState(false);
   const [filter, setFilter] = useState("");
+  const importRef = useRef<HTMLInputElement | null>(null);
 
   if (!open) return null;
+
+  const handleExport = async () => {
+    try {
+      const json = await api.exportWorkflowsJson();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "open-skydive-workflows.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify("Exported saved workflows JSON.", "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported = await api.importWorkflowsJson(text);
+      await onRefresh();
+      onNotify(`Imported ${imported.length} workflow(s).`, "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const handleDuplicate = async (wf: WorkflowRecord) => {
+    try {
+      await api.upsertWorkflow({
+        ...wf,
+        id: "",
+        name: `${wf.name} (Copy)`,
+        run_count: 0,
+      });
+      await onRefresh();
+      onNotify(`Duplicated "${wf.name}".`, "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
 
   const filtered = workflows.filter((w) => {
     const q = filter.trim().toLowerCase();
@@ -108,16 +155,35 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                setDraft(emptyWorkflow());
-                setEditing(true);
-              }}
-            >
-              <Plus size={14} /> New Workflow
-            </button>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-sm" onClick={() => void handleExport()}>
+                <Download size={13} /> Export
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => importRef.current?.click()}
+              >
+                <Upload size={13} /> Import
+              </button>
+              <input
+                ref={importRef}
+                type="file"
+                accept="application/json,.json"
+                style={{ display: "none" }}
+                onChange={(e) => void handleImport(e)}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setDraft(emptyWorkflow());
+                  setEditing(true);
+                }}
+              >
+                <Plus size={14} /> New Workflow
+              </button>
+            </div>
           </div>
 
           {editing && (
@@ -246,6 +312,14 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
                     }}
                   >
                     Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => void handleDuplicate(wf)}
+                    title="Duplicate workflow"
+                  >
+                    <Copy size={12} />
                   </button>
                   <button
                     type="button"

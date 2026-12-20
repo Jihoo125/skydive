@@ -216,6 +216,59 @@ pub fn delete_workflow(state: State<'_, AppState>, workflow_id: String) -> AppRe
 }
 
 #[tauri::command]
+pub fn export_workflows_json(state: State<'_, AppState>) -> AppResult<String> {
+    let workflows = state.db.list_workflows()?;
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "workflows": workflows
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+#[tauri::command]
+pub fn import_workflows_json(
+    state: State<'_, AppState>,
+    bundle_json: String,
+) -> AppResult<Vec<WorkflowRecord>> {
+    let val: serde_json::Value = serde_json::from_str(&bundle_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid workflows JSON: {}", e)))?;
+    let arr = val
+        .get("workflows")
+        .or(Some(&val))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| AppError::InvalidInput("JSON must contain a 'workflows' array".into()))?;
+
+    let existing_ids: std::collections::HashSet<String> = state
+        .db
+        .list_workflows()?
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+
+    let mut imported = Vec::new();
+    let now = Utc::now();
+    for item in arr {
+        let mut wf: WorkflowRecord = serde_json::from_value(item.clone())
+            .map_err(|e| AppError::InvalidInput(format!("Invalid workflow item: {}", e)))?;
+        if wf.name.trim().is_empty() || wf.instruction.trim().is_empty() {
+            continue;
+        }
+        if wf.id.trim().is_empty() || existing_ids.contains(&wf.id) {
+            wf.id = uuid::Uuid::new_v4().to_string();
+        }
+        wf.updated_at = now;
+        state.db.upsert_workflow(&wf)?;
+        imported.push(wf);
+    }
+    state.logger.info(
+        "workflows",
+        format!("Imported {} workflow(s)", imported.len()),
+    );
+    Ok(imported)
+}
+
+#[tauri::command]
 pub async fn run_workflow(
     state: State<'_, AppState>,
     workflow_id: String,
@@ -466,6 +519,11 @@ pub fn reply_to_agent(
     state
         .orchestrator
         .submit_user_reply(reply, is_sensitive.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn inject_user_guidance(state: State<'_, AppState>, message: String) -> AppResult<()> {
+    state.orchestrator.inject_user_guidance(message)
 }
 
 // ---- Voice ----

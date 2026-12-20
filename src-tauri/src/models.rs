@@ -359,6 +359,7 @@ pub struct AgentSettings {
     pub prefer_uia_over_coordinates: bool,
     pub stream_responses: bool,
     pub auto_hide_window_during_capture: bool,
+    pub dry_run_mode: bool,
 }
 
 impl Default for AgentSettings {
@@ -370,6 +371,7 @@ impl Default for AgentSettings {
             prefer_uia_over_coordinates: true,
             stream_responses: true,
             auto_hide_window_during_capture: false,
+            dry_run_mode: false,
         }
     }
 }

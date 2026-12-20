@@ -1659,6 +1659,121 @@ async fn test_semver_comparison_and_followup_context_carryover() {
     assert!(reqs[1].body.contains("Installed neofetch successfully."));
 }
 
+#[tokio::test]
+async fn test_dry_run_mode_and_live_mid_run_user_guidance() {
+    // Turn 0 proposes a click + clipboard_read (slowed briefly so we can inject live guidance before Turn 1)
+    let (base_url, recorded) = spawn_mock_server(|_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Simulating click and clipboard read",
+                "plan_steps": ["Click button", "Read clipboard"],
+                "goal_status": "in_progress",
+                "actions": [
+                    { "type": "click", "x": 100, "y": 100, "button": "left", "description": "Click Target" },
+                    { "type": "clipboard_read", "description": "Inspect clipboard" }
+                ]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "dryrun-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Followed user guidance and finished dry-run",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Dry-run complete.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "dryrun-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.agent.dry_run_mode = true;
+    settings.agent.action_settle_delay_ms = 180;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "DryRun Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "dryrun-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Notepad"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+    orch.attach_sink(sink.clone());
+
+    let sid = orch
+        .start_task("Test dry run".into(), Some(ep.id))
+        .unwrap();
+
+    // Wait for step 1 to execute and enter settle delay, then inject live user guidance before step 2!
+    for _ in 0..40 {
+        if recorded.lock().unwrap().len() >= 1 {
+            let _ = orch.inject_user_guidance("Click the second tab instead".into());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed);
+
+    // Dry-run mode MUST NOT execute any real action on InteractionBackend!
+    assert!(
+        mock_inter.take_executed().is_empty(),
+        "Dry-run mode must never invoke InteractionBackend::execute"
+    );
+
+    // Events must show [DRY RUN] simulation entries
+    let events = db.list_session_events(&sid).unwrap();
+    assert!(events.iter().any(|e| e.detail.contains("[DRY RUN]")));
+
+    // Step 2 request must contain the injected live user guidance
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.len() >= 2);
+    assert!(reqs[1].body.contains("LIVE USER GUIDANCE"));
+    assert!(reqs[1].body.contains("Click the second tab instead"));
+}
+
+
 
 
 

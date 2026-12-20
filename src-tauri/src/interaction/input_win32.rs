@@ -589,6 +589,53 @@ pub fn write_clipboard_text(_text: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Reads UTF-16 text currently stored on the Windows system clipboard (empty string if non-text).
+#[cfg(windows)]
+pub fn read_clipboard_text() -> AppResult<String> {
+    use windows::Win32::Foundation::{HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return Ok(String::new());
+        }
+        OpenClipboard(HWND::default())
+            .map_err(|e| AppError::Interaction(format!("OpenClipboard failed: {}", e.message())))?;
+
+        let res = (|| -> AppResult<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).map_err(|e| {
+                AppError::Interaction(format!("GetClipboardData failed: {}", e.message()))
+            })?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return Ok(String::new());
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 65_536 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hglobal);
+            Ok(text)
+        })();
+
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_clipboard_text() -> AppResult<String> {
+    Ok(String::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

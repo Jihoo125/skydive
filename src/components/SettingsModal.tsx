@@ -497,6 +497,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                   />
                 </div>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Dry-Run / Simulation Mode</span>
+                    <span className="toggle-hint">Observe desktop, plan with AI, and validate safety gates without moving your mouse or sending keystrokes.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.agent.dry_run_mode)}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          dry_run_mode: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </div>
               </div>
             )}
 

@@ -130,6 +130,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     prefer_uia_over_coordinates: true,
     stream_responses: true,
     auto_hide_window_during_capture: false,
+    dry_run_mode: false,
   },
 };
 
@@ -153,6 +154,17 @@ export const App: React.FC = () => {
   const [monitors, setMonitors] = useState<import("@/types").MonitorInfo[]>([]);
   const [continueContext, setContinueContext] = useState(false);
   const [miniReplyText, setMiniReplyText] = useState("");
+  const [startDelaySec, setStartDelaySec] = useState(0);
+  const [countdownRemaining, setCountdownRemaining] = useState<number | null>(null);
+  const countdownTimerRef = useRef<number | null>(null);
+
+  const cancelCountdown = useCallback(() => {
+    if (countdownTimerRef.current !== null) {
+      window.clearInterval(countdownTimerRef.current);
+      countdownTimerRef.current = null;
+    }
+    setCountdownRemaining(null);
+  }, []);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
@@ -306,10 +318,11 @@ export const App: React.FC = () => {
 
     return () => {
       mounted = false;
+      cancelCountdown();
       unlisteners.forEach((fn) => fn());
       voiceCtrlRef.current?.interrupt();
     };
-  }, [refreshEndpoints, refreshSessions, refreshWorkflows, toggleMiniMode]);
+  }, [refreshEndpoints, refreshSessions, refreshWorkflows, toggleMiniMode, cancelCountdown]);
 
   // Apply Dark / Light / System theme
   const resolvedTheme = useMemo(() => {
@@ -380,9 +393,7 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleStartTask = async () => {
-    const prompt = instruction.trim();
-    if (!prompt) return;
+  const launchTaskImmediate = async (prompt: string) => {
     setEvents([]);
     setStreamBuffer("");
     try {
@@ -394,7 +405,41 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStartTask = async () => {
+    const prompt = instruction.trim();
+    if (!prompt) return;
+    if (startDelaySec <= 0) {
+      await launchTaskImmediate(prompt);
+      return;
+    }
+    cancelCountdown();
+    let remaining = startDelaySec;
+    setCountdownRemaining(remaining);
+    countdownTimerRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining <= 0) {
+        cancelCountdown();
+        void launchTaskImmediate(prompt);
+      } else {
+        setCountdownRemaining(remaining);
+      }
+    }, 1000);
+  };
+
+  const handleInjectGuidance = async () => {
+    const msg = instruction.trim();
+    if (!msg) return;
+    try {
+      await api.injectUserGuidance(msg);
+      setInstruction("");
+      notify("Sent live guidance to running agent.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
   const handleStopTask = async () => {
+    cancelCountdown();
     voiceCtrlRef.current?.interrupt();
     try {
       await api.stopAgentTask();
@@ -658,6 +703,7 @@ export const App: React.FC = () => {
           instruction={instruction}
           onInstructionChange={setInstruction}
           onSubmit={() => void handleStartTask()}
+          onInjectGuidance={() => void handleInjectGuidance()}
           onStop={() => void handleStopTask()}
           onPause={() => void handlePauseTask()}
           onResume={() => void handleResumeTask()}
@@ -668,6 +714,16 @@ export const App: React.FC = () => {
           miniMode={miniMode}
           continueContext={continueContext}
           onContinueContextChange={setContinueContext}
+          startDelaySec={startDelaySec}
+          onStartDelayChange={setStartDelaySec}
+          countdownRemaining={countdownRemaining}
+          onCancelCountdown={cancelCountdown}
+          onToggleDryRun={(enabled) =>
+            void handleSaveSettings({
+              ...settings,
+              agent: { ...settings.agent, dry_run_mode: enabled },
+            })
+          }
           onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
           onOpenWorkflows={() => setWorkflowsOpen(true)}
           voiceState={voiceState}

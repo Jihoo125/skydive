@@ -37,7 +37,8 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Encrypted Credential Vault**: Store desktop/`sudo`/app passwords in Windows Credential Manager with match hints; when the agent requests a credential, click **Fill from Vault** to inject it inside Rust without ever displaying or logging the secret.
   - **Windows System Tray & Always-on-Top Mini Command Bar**: Collapse Open Skydive into a sleek floating Skydive-style command pill or control it directly from the Windows system tray.
   - **Live Telemetry & Markdown Reports**: Real-time token usage, elapsed time, UIA vs. coordinate action breakdown, blurred-region counters, and 1-click **Export Markdown Report**.
-  - **Win32 Clipboard Paste Action**: Fast native clipboard copy/paste for multi-line code and text entry.
+  - **Win32 Clipboard Read & Write Actions**: Fast native clipboard copy/paste and secret-redacted clipboard reading for multi-line code and text workflows.
+  - **Dry-Run Mode, Live Mid-Run Guidance & Start Delay (v0.2.2)**: Simulate AI plans safely without OS input, steer a running agent mid-task with live nudges without restarting, pick exact coordinates directly on the preview screenshot, export/import workflows as JSON, and launch tasks with an optional 3s/5s/10s countdown timer.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

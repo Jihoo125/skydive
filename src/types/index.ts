@@ -149,6 +149,7 @@ export interface AgentSettings {
   prefer_uia_over_coordinates: boolean;
   stream_responses: boolean;
   auto_hide_window_during_capture: boolean;
+  dry_run_mode?: boolean;
 }
 
 export interface AppSettings {

@@ -74,6 +74,9 @@ pub enum ResolvedAction {
         paste_immediately: bool,
         label: String,
     },
+    ClipboardRead {
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -113,6 +116,7 @@ impl ResolvedAction {
             | ResolvedAction::Scroll { label, .. }
             | ResolvedAction::TypeText { label, .. }
             | ResolvedAction::ClipboardWrite { label, .. }
+            | ResolvedAction::ClipboardRead { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -267,6 +271,7 @@ pub fn resolve_proposed_action(
             paste_immediately: *paste_immediately,
             label,
         }),
+        ProposedAction::ClipboardRead { .. } => Ok(ResolvedAction::ClipboardRead { label }),
         ProposedAction::KeyPress { key, .. } => {
             if input_win32::parse_virtual_key(key).is_none() {
                 return Err(AppError::InvalidInput(format!("Unsupported key '{}'", key)));
@@ -522,6 +527,24 @@ impl InteractionBackend for Win32InteractionBackend {
                         format!("Copied and pasted {} character(s)", text.chars().count())
                     } else {
                         format!("Copied {} character(s) to clipboard", text.chars().count())
+                    },
+                    target_point: None,
+                })
+            }
+            ResolvedAction::ClipboardRead { .. } => {
+                let text = tokio::task::spawn_blocking(input_win32::read_clipboard_text)
+                    .await
+                    .map_err(|e| AppError::Interaction(e.to_string()))??;
+                let safe_preview: String = crate::logging::redact_secrets(&text)
+                    .chars()
+                    .take(1500)
+                    .collect();
+                Ok(ActionExecutionReport {
+                    method: "win32_clipboard_read".into(),
+                    detail: if safe_preview.is_empty() {
+                        "Clipboard is empty".into()
+                    } else {
+                        format!("Clipboard text: {}", safe_preview)
                     },
                     target_point: None,
                 })

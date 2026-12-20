@@ -207,7 +207,12 @@ pub fn assess_action(
     let target_summary = action.label().to_string();
 
     // Read-only / non-mutating actions
-    if matches!(action, ResolvedAction::Wait { .. } | ResolvedAction::AskUser { .. }) {
+    if matches!(
+        action,
+        ResolvedAction::Wait { .. }
+            | ResolvedAction::AskUser { .. }
+            | ResolvedAction::ClipboardRead { .. }
+    ) {
         return SafetyAssessment {
             risk_level: RiskLevel::ReadOnly,
             permitted: true,
@@ -278,7 +283,9 @@ pub fn assess_action(
                 }
             }
         }
-        ResolvedAction::Wait { .. } | ResolvedAction::AskUser { .. } => {}
+        ResolvedAction::Wait { .. }
+        | ResolvedAction::AskUser { .. }
+        | ResolvedAction::ClipboardRead { .. } => {}
     }
 
     if !permitted {

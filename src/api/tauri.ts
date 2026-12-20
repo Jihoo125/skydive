@@ -68,6 +68,9 @@ export const api = {
     invoke<WorkflowRecord>("upsert_workflow", { workflow }),
   deleteWorkflow: (workflowId: string) =>
     invoke<void>("delete_workflow", { workflowId }),
+  exportWorkflowsJson: () => invoke<string>("export_workflows_json"),
+  importWorkflowsJson: (bundleJson: string) =>
+    invoke<WorkflowRecord[]>("import_workflows_json", { bundleJson }),
   runWorkflow: (workflowId: string, endpointOverride: string | null) =>
     invoke<string>("run_workflow", { workflowId, endpointOverride }),
 
@@ -107,6 +110,8 @@ export const api = {
     invoke<void>("resolve_approval", { approvalId, decision }),
   replyToAgent: (reply: string, isSensitive = false) =>
     invoke<void>("reply_to_agent", { reply, isSensitive }),
+  injectUserGuidance: (message: string) =>
+    invoke<void>("inject_user_guidance", { message }),
 
   // Voice
   transcribeVoice: (audioBase64: string, mimeType: string) =>

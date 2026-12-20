@@ -84,7 +84,7 @@ describe("Open Skydive Frontend", () => {
 
     const input = screen.getByLabelText("Desktop agent instruction");
     fireEvent.change(input, { target: { value: "Open Notepad and type hello" } });
-    fireEvent.click(screen.getByRole("button", { name: /run/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Run$/i }));
 
     await waitFor(() => {
       expect(mockedInvoke).toHaveBeenCalledWith("start_agent_task", {
@@ -484,5 +484,151 @@ describe("Open Skydive Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /e7 Edit: Search Box/i }));
     fireEvent.click(screen.getByRole("button", { name: /Reference in Prompt/i }));
     expect(onInsert).toHaveBeenCalledWith('element e7 (Edit "Search Box" at 250,70)');
+  });
+
+  it("toggles Dry-Run simulation mode and supports live mid-run Guide nudge", async () => {
+    render(<App />);
+    const dryBtn = await screen.findByRole("button", {
+      name: /toggle dry-run simulation mode/i,
+    });
+    fireEvent.click(dryBtn);
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "save_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            agent: expect.objectContaining({ dry_run_mode: true }),
+          }),
+        })
+      );
+    });
+
+    // Also verify CommandBar shows Guide button while running
+    const { CommandBar } = await import("@/components/CommandBar");
+    const onGuide = vi.fn();
+    render(
+      <CommandBar
+        instruction="Click the second tab"
+        onInstructionChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onInjectGuidance={onGuide}
+        onStop={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        agentState={{
+          session_id: "run-1",
+          status: "observing",
+          instruction: "Open Chrome",
+          endpoint_id: "ep-1",
+          model_id: "m",
+          step_number: 2,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: "Observing",
+          final_message: null,
+          pending_approval: null,
+          pending_question: null,
+          error_message: null,
+          paused: false,
+        }}
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+            dry_run_mode: true,
+          },
+        }}
+        hasEndpoint={true}
+        workflows={[]}
+        onRunWorkflow={vi.fn()}
+        onOpenWorkflows={vi.fn()}
+        voiceState="idle"
+        voiceLevel={0}
+        interimTranscript=""
+        onVoiceStart={vi.fn()}
+        onVoiceStop={vi.fn()}
+        onVoiceInterrupt={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Guide$/i }));
+    expect(onGuide).toHaveBeenCalledTimes(1);
   });
 });

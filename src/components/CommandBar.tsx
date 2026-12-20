@@ -1,11 +1,14 @@
 import React from "react";
 import {
+  Compass,
+  FlaskConical,
   Mic,
   MicOff,
   Pause,
   Play,
   Send,
   Square,
+  Timer,
   VolumeX,
   Sparkles,
   Loader2,
@@ -18,6 +21,7 @@ interface CommandBarProps {
   instruction: string;
   onInstructionChange: (val: string) => void;
   onSubmit: () => void;
+  onInjectGuidance?: () => void;
   onStop: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -28,6 +32,11 @@ interface CommandBarProps {
   miniMode?: boolean;
   continueContext?: boolean;
   onContinueContextChange?: (val: boolean) => void;
+  startDelaySec?: number;
+  onStartDelayChange?: (sec: number) => void;
+  countdownRemaining?: number | null;
+  onCancelCountdown?: () => void;
+  onToggleDryRun?: (enabled: boolean) => void;
   onRunWorkflow: (wf: WorkflowRecord) => void;
   onOpenWorkflows: () => void;
   voiceState: VoiceState;
@@ -81,6 +90,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   instruction,
   onInstructionChange,
   onSubmit,
+  onInjectGuidance,
   onStop,
   onPause,
   onResume,
@@ -91,6 +101,11 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   miniMode = false,
   continueContext = false,
   onContinueContextChange,
+  startDelaySec = 0,
+  onStartDelayChange,
+  countdownRemaining = null,
+  onCancelCountdown,
+  onToggleDryRun,
   onRunWorkflow,
   onOpenWorkflows,
   voiceState,
@@ -109,7 +124,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!isRunning && instruction.trim()) {
+      if (isRunning && onInjectGuidance && instruction.trim()) {
+        onInjectGuidance();
+      } else if (!isRunning && instruction.trim()) {
         onSubmit();
       }
     }
@@ -126,7 +143,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           className="command-textarea"
           rows={miniMode ? 1 : 2}
           placeholder={
-            hasEndpoint
+            isRunning
+              ? "Send a live steering nudge to the running agent… (Enter to guide without stopping)"
+              : hasEndpoint
               ? "Tell Open Skydive what to do on your Windows desktop… (Enter to run, Shift+Enter for new line)"
               : "Configure an AI endpoint in Settings to get started, or draft your instruction here…"
           }
@@ -196,6 +215,17 @@ export const CommandBar: React.FC<CommandBarProps> = ({
 
           {isRunning ? (
             <>
+              {onInjectGuidance && instruction.trim() && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={onInjectGuidance}
+                  title="Send live mid-run guidance to the agent without restarting"
+                >
+                  <Compass size={15} />
+                  <span>Guide</span>
+                </button>
+              )}
               {agentState.paused ? (
                 <button type="button" className="btn btn-primary" onClick={onResume}>
                   <Play size={15} />
@@ -217,17 +247,44 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                 <span>Stop</span>
               </button>
             </>
-          ) : (
+          ) : countdownRemaining !== null ? (
             <button
               type="button"
-              className="btn btn-primary"
-              onClick={onSubmit}
-              disabled={!instruction.trim() || !hasEndpoint}
-              title={hasEndpoint ? "Run instruction" : "Add an AI endpoint in Settings first"}
+              className="btn btn-warning"
+              onClick={onCancelCountdown}
+              title="Cancel delayed launch"
             >
-              <Send size={15} />
-              <span>Run</span>
+              <Timer size={15} />
+              <span>Starting in {countdownRemaining}s (Cancel)</span>
             </button>
+          ) : (
+            <>
+              {!miniMode && onStartDelayChange && (
+                <select
+                  className="select"
+                  aria-label="Start delay"
+                  style={{ width: "auto", padding: "7px 8px", fontSize: 12 }}
+                  value={startDelaySec}
+                  onChange={(e) => onStartDelayChange(Number(e.target.value))}
+                  title="Optional countdown before starting so you can focus another app"
+                >
+                  <option value={0}>Now</option>
+                  <option value={3}>3s delay</option>
+                  <option value={5}>5s delay</option>
+                  <option value={10}>10s delay</option>
+                </select>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={onSubmit}
+                disabled={!instruction.trim() || !hasEndpoint}
+                title={hasEndpoint ? "Run instruction" : "Add an AI endpoint in Settings first"}
+              >
+                <Send size={15} />
+                <span>{settings.agent.dry_run_mode ? "Simulate" : "Run"}</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -268,6 +325,18 @@ export const CommandBar: React.FC<CommandBarProps> = ({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {onToggleDryRun && (
+            <button
+              type="button"
+              className={`btn btn-sm ${settings.agent.dry_run_mode ? "btn-warning" : ""}`}
+              onClick={() => onToggleDryRun(!settings.agent.dry_run_mode)}
+              title="Simulate AI planning and safety checks without moving mouse or typing"
+              aria-label="Toggle dry-run simulation mode"
+            >
+              <FlaskConical size={12} />
+              <span>{settings.agent.dry_run_mode ? "Dry-Run ON" : "Dry-Run"}</span>
+            </button>
+          )}
           {!isRunning && agentState.session_id && onContinueContextChange && (
             <label
               style={{

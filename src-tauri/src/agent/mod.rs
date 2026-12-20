@@ -3,7 +3,8 @@ use crate::ai::prompts::{build_observation_user_prompt, AGENT_SYSTEM_PROMPT};
 use crate::ai::{AiImage, AiMessage, AiRequest, DeltaCallback, EndpointManager};
 use crate::error::{AppError, AppResult};
 use crate::interaction::{
-    resolve_proposed_action, InteractionBackend, ResolvedAction, Win32InteractionBackend,
+    resolve_proposed_action, ActionExecutionReport, InteractionBackend, ResolvedAction,
+    Win32InteractionBackend,
 };
 use crate::logging::DiagnosticLogger;
 use crate::models::{
@@ -270,6 +271,7 @@ struct ActiveRunControl {
     cancel: CancellationToken,
     pause: PauseController,
     pending_question_tx: Option<oneshot::Sender<UserReplyInput>>,
+    guidance_queue: Arc<Mutex<Vec<String>>>,
 }
 
 /// Coordinates the full observe -> plan -> validate -> approve -> execute -> observe loop.
@@ -480,6 +482,41 @@ impl TaskOrchestrator {
         Ok(())
     }
 
+    /// Injects live mid-run steering guidance into the active agent loop without restarting the task.
+    pub fn inject_user_guidance(&self, message: String) -> AppResult<()> {
+        let trimmed = message.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("Guidance message cannot be empty".into()));
+        }
+        let session_id = {
+            let active = self.active_run.lock().unwrap();
+            let Some(ctrl) = active.as_ref() else {
+                return Err(AppError::InvalidInput(
+                    "No active task is running to receive guidance".into(),
+                ));
+            };
+            ctrl.guidance_queue.lock().unwrap().push(trimmed.clone());
+            self.current_state().session_id
+        };
+        if let Some(sid) = session_id {
+            let save_hist = self
+                .db
+                .load_settings()
+                .map(|s| s.privacy.save_task_history)
+                .unwrap_or(true);
+            self.record_event(
+                &sid,
+                "user_guidance",
+                "Live user guidance",
+                &trimmed,
+                Some(RiskLevel::ReadOnly),
+                save_hist,
+            );
+        }
+        self.logger.info("agent", "Received live mid-run user guidance");
+        Ok(())
+    }
+
     /// Starts a desktop task in a background Tokio task and returns the new session ID.
     /// When `continue_context` is true, carries over the previous session's instruction and summary.
     pub fn start_task(
@@ -542,6 +579,7 @@ impl TaskOrchestrator {
         let session_id = uuid::Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
         let pause = PauseController::new();
+        let guidance_queue = Arc::new(Mutex::new(Vec::new()));
 
         {
             let mut active = self.active_run.lock().unwrap();
@@ -549,6 +587,7 @@ impl TaskOrchestrator {
                 cancel: cancel.clone(),
                 pause: pause.clone(),
                 pending_question_tx: None,
+                guidance_queue,
             });
         }
 
@@ -848,6 +887,21 @@ impl TaskOrchestrator {
                         Some(RiskLevel::High),
                         save_history,
                     );
+                }
+
+                // Drain any live mid-run guidance messages queued by the user
+                let queued_guidance: Vec<String> = {
+                    let active = self.active_run.lock().unwrap();
+                    active
+                        .as_ref()
+                        .map(|c| {
+                            let mut q = c.guidance_queue.lock().unwrap();
+                            std::mem::take(&mut *q)
+                        })
+                        .unwrap_or_default()
+                };
+                for g in queued_guidance {
+                    action_history.push(format!("LIVE USER GUIDANCE (HIGH PRIORITY): {}", g));
                 }
 
                 let history_text = action_history.join("\n");
@@ -1297,21 +1351,33 @@ impl TaskOrchestrator {
                         }
                     }
 
-                    // 5. Execute permitted & approved action
+                    // 5. Execute permitted & approved action (or simulate safely in Dry-Run Mode)
+                    let dry_run = settings.agent.dry_run_mode;
                     self.update_state(|s| {
                         s.status = AgentStatus::Executing;
-                        s.current_action = Some(safe_action_label.clone());
+                        s.current_action = Some(if dry_run {
+                            format!("[DRY RUN] {}", safe_action_label)
+                        } else {
+                            safe_action_label.clone()
+                        });
                     });
 
-                    let report = self
-                        .interaction
-                        .execute(
-                            &resolved,
-                            settings.agent.smooth_cursor_movement,
-                            settings.agent.prefer_uia_over_coordinates,
-                            &cancel,
-                        )
-                        .await?;
+                    let report = if dry_run {
+                        ActionExecutionReport {
+                            method: "dry_run_simulation".into(),
+                            detail: format!("[DRY RUN] Simulated without OS input: {}", safe_action_label),
+                            target_point: resolved.target_point(),
+                        }
+                    } else {
+                        self.interaction
+                            .execute(
+                                &resolved,
+                                settings.agent.smooth_cursor_movement,
+                                settings.agent.prefer_uia_over_coordinates,
+                                &cancel,
+                            )
+                            .await?
+                    };
 
                     let is_uia = report.method.starts_with("uia_");
                     self.update_state(|s| {

@@ -77,6 +77,10 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    ClipboardRead {
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -208,6 +212,13 @@ impl ProposedAction {
                     "Copy to clipboard and paste".into()
                 } else {
                     "Copy text to clipboard".into()
+                }
+            }
+            ProposedAction::ClipboardRead { description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    "Read text from clipboard".into()
                 }
             }
             ProposedAction::KeyPress { key, description } => {
