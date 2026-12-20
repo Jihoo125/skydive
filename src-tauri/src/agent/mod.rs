@@ -1,5 +1,5 @@
 use crate::ai::parser::{parse_agent_plan, AgentPlanResponse, GoalStatus, ProposedAction};
-use crate::ai::prompts::{build_observation_user_prompt, AGENT_SYSTEM_PROMPT};
+use crate::ai::prompts::{build_agent_system_prompt, build_observation_user_prompt};
 use crate::ai::{AiImage, AiMessage, AiRequest, DeltaCallback, EndpointManager};
 use crate::error::{AppError, AppResult};
 use crate::interaction::{
@@ -1111,7 +1111,7 @@ impl TaskOrchestrator {
                 };
 
                 let ai_req = AiRequest {
-                    messages: vec![AiMessage::system(AGENT_SYSTEM_PROMPT), user_msg],
+                    messages: vec![AiMessage::system(build_agent_system_prompt()), user_msg],
                     require_json: endpoint.capabilities.supports_structured_json,
                     stream: settings.agent.stream_responses && endpoint.capabilities.supports_streaming,
                     max_output_tokens: endpoint.capabilities.max_output_tokens,
@@ -1222,7 +1222,7 @@ impl TaskOrchestrator {
                         // Attempt one structured JSON repair pass
                         let repair_req = AiRequest {
                             messages: vec![
-                                AiMessage::system(AGENT_SYSTEM_PROMPT),
+                                AiMessage::system(build_agent_system_prompt()),
                                 AiMessage::user(format!(
                                     "Your previous response could not be parsed as the required JSON schema ({}). Convert your response into ONLY valid JSON matching the schema.\nPrevious response:\n{}",
                                     parse_err,

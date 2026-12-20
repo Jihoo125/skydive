@@ -41,6 +41,35 @@ Respond strictly with a single valid JSON object matching this schema:
 }
 All coordinates x, y must be in the coordinate space specified in the observation metadata (image pixels of the attached screenshot, or physical desktop coordinates when no image is attached)."#;
 
+/// Builds an OS-aware system prompt tailored for the target desktop platform (`"windows"` or `"linux"`).
+pub fn build_agent_system_prompt_for_os(os: &str) -> String {
+    if os.eq_ignore_ascii_case("linux") {
+        let mut prompt = AGENT_SYSTEM_PROMPT
+            .replace(
+                "operating on Windows 10/11.",
+                "operating on a Linux desktop (X11/Wayland).",
+            )
+            .replace("Read current Windows clipboard text", "Read current Linux clipboard text")
+            .replace("C:\\\\Users\\\\Me\\\\Documents\\\\README.md", "/home/user/Documents/README.md")
+            .replace("C:\\\\Users\\\\Me\\\\Documents", "/home/user/Documents")
+            .replace("C:\\\\Users\\\\Me\\\\Projects", "/home/user/projects")
+            .replace("chrome.exe", "firefox")
+            .replace("notepad.exe", "gedit")
+            .replace("Open Notepad", "Open text editor");
+        prompt.push_str(
+            "\nLINUX PLATFORM NOTES:\n- Prefer visual coordinates (screenshot + OCR lines) when UI Automation trees are empty on Linux.\n- Use `open_url` (powered by xdg-open) for web pages, `window_action` / `focus_window` for window management, and standard Linux shortcuts (Ctrl+C, Ctrl+V, Ctrl+L, Super).\n",
+        );
+        prompt
+    } else {
+        AGENT_SYSTEM_PROMPT.to_string()
+    }
+}
+
+/// Returns the system prompt for the current compiled desktop OS.
+pub fn build_agent_system_prompt() -> String {
+    build_agent_system_prompt_for_os(std::env::consts::OS)
+}
+
 /// Formats desktop observation context with explicit untrusted-data boundaries.
 pub fn build_observation_user_prompt(
     instruction: &str,
@@ -89,4 +118,22 @@ pub fn build_observation_user_prompt(
     prompt.push_str(observation_text);
     prompt.push_str("\n</untrusted_screen_observation>\n\nReturn the next JSON action plan.");
     prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapts_system_prompt_for_linux_vs_windows() {
+        let win = build_agent_system_prompt_for_os("windows");
+        assert!(win.contains("Windows 10/11"));
+        assert!(win.contains("notepad.exe"));
+
+        let linux = build_agent_system_prompt_for_os("linux");
+        assert!(linux.contains("Linux desktop (X11/Wayland)"));
+        assert!(linux.contains("/home/user/Documents"));
+        assert!(linux.contains("xdg-open"));
+        assert!(!linux.contains("notepad.exe"));
+    }
 }

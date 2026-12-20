@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Brain,
+  CheckCircle2,
   Copy,
   Cpu,
   Download,
@@ -14,6 +16,7 @@ import {
   RefreshCw,
   Shield,
   Sliders,
+  Terminal,
   Trash2,
   Upload,
   Volume2,
@@ -83,7 +86,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [customInstructionsInput, setCustomInstructionsInput] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updatingCliPath, setUpdatingCliPath] = useState(false);
   const settingsImportRef = useRef<HTMLInputElement | null>(null);
+
+  const handleToggleCliPath = async (install: boolean) => {
+    setUpdatingCliPath(true);
+    try {
+      const nextStatus = install
+        ? await api.installCliPath()
+        : await api.uninstallCliPath();
+      setDiag((prev) => (prev ? { ...prev, cli_path: nextStatus } : prev));
+      onNotify(
+        install
+          ? `Added '${nextStatus.cli_dir}' to your user PATH. Open a new terminal to run 'skydive'.`
+          : `Removed '${nextStatus.cli_dir}' from your user PATH.`,
+        "success"
+      );
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      setUpdatingCliPath(false);
+    }
+  };
 
   const handleCheckUpdates = async () => {
     setCheckingUpdate(true);
@@ -136,7 +160,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setVoiceKeyInput("");
       setDraft({ ...draft, voice: { ...draft.voice, has_voice_api_key: hasKey } });
       onNotify(
-        hasKey ? "Voice API key stored in Windows Credential Manager." : "Voice API key cleared.",
+        hasKey ? "Voice API key stored in OS Credential Store." : "Voice API key cleared.",
         "success"
       );
     } catch (err) {
@@ -1461,12 +1485,113 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                     <div className="section-card" style={{ padding: 10 }}>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Windows OCR Packs</div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Local OCR Packs</div>
                       <div style={{ fontWeight: 600 }}>
                         {diag.ocr_languages.length > 0
                           ? diag.ocr_languages.join(", ")
                           : "None detected"}
                       </div>
+                    </div>
+                  </div>
+                )}
+
+                {diag?.cli_path && (
+                  <div
+                    className="section-card"
+                    style={{
+                      padding: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+                        <Terminal size={14} />
+                        <span>CLI (`skydive`) &amp; PATH Integration</span>
+                        <span
+                          className={`pill ${diag.cli_path.on_path ? "pill-success" : "pill-warning"}`}
+                          style={{ fontSize: 11 }}
+                        >
+                          {diag.cli_path.on_path ? "On PATH" : "Not on PATH"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>
+                        {diag.cli_path.cli_dir}
+                        {!diag.cli_path.cli_binary_exists && " (skydive binary not built alongside dev binary)"}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {!diag.cli_path.on_path ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={updatingCliPath}
+                          onClick={() => void handleToggleCliPath(true)}
+                        >
+                          <Terminal size={12} />{" "}
+                          {updatingCliPath ? "Updating…" : "Add skydive to PATH"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={updatingCliPath}
+                          onClick={() => void handleToggleCliPath(false)}
+                        >
+                          {updatingCliPath ? "Updating…" : "Remove from PATH"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {diag?.platform_tools && diag.platform_tools.length > 0 && (
+                  <div className="section-card" style={{ padding: 12 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 8 }}>
+                      Desktop Backend Readiness ({diag.os})
+                    </div>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 8 }}>
+                      {diag.platform_tools.map((tool) => (
+                        <div
+                          key={`${tool.role}-${tool.name}`}
+                          style={{
+                            border: "1px solid var(--border-subtle)",
+                            borderRadius: 8,
+                            padding: "8px 10px",
+                            background: "var(--bg-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
+                              {tool.role}
+                            </span>
+                            {tool.available ? (
+                              <CheckCircle2 size={13} style={{ color: "var(--success)" }} />
+                            ) : (
+                              <AlertTriangle size={13} style={{ color: "var(--warning)" }} />
+                            )}
+                          </div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>{tool.name}</div>
+                          {tool.install_hint && (
+                            <div
+                              style={{
+                                fontSize: 11,
+                                color: "var(--text-secondary)",
+                                fontFamily: "var(--font-mono)",
+                                marginTop: 2,
+                              }}
+                            >
+                              {tool.install_hint}
+                            </div>
+                          )}
+                        </div>
+                      ))}
                     </div>
                   </div>
                 )}

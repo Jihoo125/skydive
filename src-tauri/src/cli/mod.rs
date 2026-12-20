@@ -2,7 +2,9 @@ use crate::agent::{AgentEventSink, AgentStateSnapshot, StreamDeltaPayload, TaskO
 use crate::ai::EndpointManager;
 use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
-use crate::models::{MemoryItemRecord, TaskEventRecord};
+use crate::models::{
+    ApiProtocol, EndpointConfig, EndpointUpsertRequest, MemoryItemRecord, TaskEventRecord,
+};
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
 use crate::perception::{observe_desktop, DesktopObservation};
@@ -11,21 +13,69 @@ use crate::storage::credentials::default_credential_store;
 use crate::storage::Database;
 use crate::vault::CredentialVault;
 use chrono::Utc;
-use std::io::{self, BufRead, Write};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformToolStatus {
+    pub name: String,
+    pub role: String,
+    pub available: bool,
+    pub install_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CliPathStatus {
+    pub cli_dir: String,
+    pub cli_binary: String,
+    pub cli_binary_exists: bool,
+    pub on_path: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Help,
     Version,
-    Doctor,
+    Doctor {
+        as_json: bool,
+    },
     EndpointsList,
+    EndpointsAdd {
+        name: String,
+        base_url: String,
+        model_id: String,
+        protocol: ApiProtocol,
+        api_key: Option<String>,
+        api_key_env: Option<String>,
+        set_default: bool,
+        supports_vision: bool,
+    },
+    EndpointsDefault {
+        endpoint_id: String,
+    },
+    EndpointsDelete {
+        endpoint_id: String,
+    },
     EndpointsTest {
         endpoint_id: Option<String>,
     },
     WorkflowsList,
+    WorkflowsRun {
+        name_or_id: String,
+        vars: HashMap<String, String>,
+        endpoint_id: Option<String>,
+        dry_run: bool,
+        max_steps: Option<u32>,
+        as_json: bool,
+    },
+    History {
+        limit: usize,
+        as_json: bool,
+    },
     MemoryList,
     MemoryAdd {
         category: String,
@@ -40,6 +90,7 @@ pub enum CliCommand {
         endpoint_id: Option<String>,
         dry_run: bool,
         max_steps: Option<u32>,
+        as_json: bool,
     },
     PathInstall {
         dir: Option<String>,
@@ -59,33 +110,92 @@ USAGE:
   skydive <COMMAND> [OPTIONS]
 
 COMMANDS:
-  run "<instruction>"          Run a desktop task interactively in your terminal
-      --endpoint <id>          Use a specific configured AI endpoint ID
-      --dry-run                Simulate planning & safety gates without OS input
-      --max-steps <n>          Override max steps for this run
-  observe [--ocr] [--json]     Inspect active window, monitors, UI elements, and optional OCR
-  endpoints list               List configured AI endpoints (secrets are never printed)
-  endpoints test [id]          Test connectivity to default or specified endpoint
-  workflows list               List saved SQLite workflows
-  memory list                  List saved local SQLite agent memory facts
-  memory add "<fact>"          Save a new local agent memory fact
-      --category <name>        Optional category (default: Preferences)
-  doctor                       Print OS, monitors, database path, and desktop backend diagnostics
-  path install [--dir <path>]  Add Open Skydive CLI directory to your user PATH
-  path uninstall [--dir <p>]   Remove Open Skydive CLI directory from your user PATH
-  path status [--dir <path>]   Check whether Open Skydive CLI directory is on PATH
+  run "<instruction>"              Run a desktop task interactively (use "-" to read stdin)
+      --endpoint <id>              Use a specific configured AI endpoint ID
+      --dry-run                    Simulate planning & safety gates without OS input
+      --max-steps <n>              Override max steps for this run
+      --json                       Print machine-readable JSON run summary on completion
+  observe [--ocr] [--json]         Inspect active window, monitors, UI elements, and optional OCR
+  endpoints list                   List configured AI endpoints (secrets are never printed)
+  endpoints add                    Add a new AI endpoint from the terminal (key stored securely)
+      --name <label>               Display name (required)
+      --url <base_url>             Base URL, e.g. https://api.openai.com/v1 (required)
+      --model <model_id>           Model ID, e.g. gpt-4o or llama3.2-vision (required)
+      --protocol <proto>           chat | responses | anthropic | gemini (default: chat)
+      --api-key-env <VAR>          Read secret from environment variable (recommended)
+      --api-key <secret>           Provide API key directly
+      --default                    Set this endpoint as default
+      --no-vision                  Mark model as text/UIA/OCR-only (no image upload)
+  endpoints default <id>           Set an existing endpoint as default
+  endpoints delete <id>            Delete an endpoint and wipe its OS credential
+  endpoints test [id]              Test connectivity to default or specified endpoint
+  workflows list                   List saved SQLite workflows
+  workflows run <name|id>          Run a saved workflow with optional {{var}} substitution
+      --var key=value              Provide template variable (repeatable)
+      --endpoint <id>              Override endpoint for this run
+      --dry-run                    Simulate without OS input
+      --max-steps <n>              Override max steps
+      --json                       Print machine-readable JSON result
+  history [--limit <n>] [--json]   List recent local SQLite task sessions
+  memory list                      List saved local SQLite agent memory facts
+  memory add "<fact>"              Save a new local agent memory fact
+      --category <name>            Optional category (default: Preferences)
+  doctor [--json]                  Print OS, monitors, backend tool readiness, and PATH status
+  path install [--dir <path>]      Add Open Skydive CLI directory to your user PATH
+  path uninstall [--dir <path>]    Remove Open Skydive CLI directory from your user PATH
+  path status [--dir <path>]       Check whether Open Skydive CLI directory is on PATH
 
 FLAGS:
-  -h, --help                   Show this help message
-  -V, --version                Show version information
+  -h, --help                       Show this help message
+  -V, --version                    Show version information
 
 EXAMPLES:
   skydive doctor
-  skydive endpoints list
+  skydive endpoints add --name "OpenAI" --url https://api.openai.com/v1 --model gpt-4o --api-key-env OPENAI_API_KEY --default
+  skydive endpoints test
   skydive observe --ocr
-  skydive run "Summarize the active window"
-  skydive run "Open Chrome and search for Rust docs" --dry-run
+  skydive run "Summarize the active window" --json
+  skydive workflows run "Research Topic" --var topic="Rust Tauri 2" --dry-run
+  skydive history --limit 10
   skydive path install"#
+}
+
+fn parse_protocol_flag(raw: &str) -> Result<ApiProtocol, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "chat" | "chat_completions" | "openai" => Ok(ApiProtocol::ChatCompletions),
+        "responses" | "responses_api" => Ok(ApiProtocol::Responses),
+        "anthropic" | "claude" | "anthropic_messages" => Ok(ApiProtocol::AnthropicMessages),
+        "gemini" | "google" | "gemini_generate_content" => Ok(ApiProtocol::GeminiGenerateContent),
+        other => Err(format!(
+            "Unsupported --protocol '{}'. Use chat, responses, anthropic, or gemini.",
+            other
+        )),
+    }
+}
+
+/// Replaces `{{var_name}}` placeholders in a workflow template.
+/// Returns `(rendered_text, missing_variable_names)`.
+pub fn substitute_workflow_vars(
+    template: &str,
+    vars: &HashMap<String, String>,
+) -> (String, Vec<String>) {
+    let re = regex::Regex::new(r"\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}").expect("valid var regex");
+    let mut missing = Vec::new();
+    let mut seen_missing = HashSet::new();
+
+    let rendered = re.replace_all(template, |caps: &regex::Captures| {
+        let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        if let Some(val) = vars.get(key) {
+            val.clone()
+        } else {
+            if seen_missing.insert(key.to_string()) {
+                missing.push(key.to_string());
+            }
+            caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+        }
+    });
+
+    (rendered.into_owned(), missing)
 }
 
 /// Parses command-line arguments (excluding argv[0]) into a structured `CliCommand`.
@@ -98,7 +208,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     match first {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
-        "doctor" => Ok(CliCommand::Doctor),
+        "doctor" => {
+            let mut as_json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other => return Err(format!("Unknown doctor option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::Doctor { as_json })
+        }
         "endpoints" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
             match sub {
@@ -106,8 +225,108 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 "test" => Ok(CliCommand::EndpointsTest {
                     endpoint_id: args.get(2).cloned(),
                 }),
+                "default" | "use" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive endpoints default <endpoint_id>".to_string())?;
+                    Ok(CliCommand::EndpointsDefault { endpoint_id: id })
+                }
+                "delete" | "rm" | "remove" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive endpoints delete <endpoint_id>".to_string())?;
+                    Ok(CliCommand::EndpointsDelete { endpoint_id: id })
+                }
+                "add" => {
+                    let mut name = String::new();
+                    let mut base_url = String::new();
+                    let mut model_id = String::new();
+                    let mut protocol = ApiProtocol::ChatCompletions;
+                    let mut api_key = None;
+                    let mut api_key_env = None;
+                    let mut set_default = false;
+                    let mut supports_vision = true;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--name" => {
+                                name = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--name requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--url" | "--base-url" => {
+                                base_url = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--url requires a base URL".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--model" => {
+                                model_id = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--model requires a model ID".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--protocol" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--protocol requires a value".to_string())?;
+                                protocol = parse_protocol_flag(raw)?;
+                                i += 2;
+                            }
+                            "--api-key" => {
+                                api_key = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--api-key requires a value".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--api-key-env" => {
+                                api_key_env = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--api-key-env requires an env var name".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--default" => {
+                                set_default = true;
+                                i += 1;
+                            }
+                            "--no-vision" => {
+                                supports_vision = false;
+                                i += 1;
+                            }
+                            other => return Err(format!("Unknown 'endpoints add' option '{}'", other)),
+                        }
+                    }
+                    if name.trim().is_empty()
+                        || base_url.trim().is_empty()
+                        || model_id.trim().is_empty()
+                    {
+                        return Err(
+                            "Usage: skydive endpoints add --name <label> --url <base_url> --model <model_id> [--protocol chat|responses|anthropic|gemini] [--api-key-env VAR] [--default]".into()
+                        );
+                    }
+                    Ok(CliCommand::EndpointsAdd {
+                        name: name.trim().to_string(),
+                        base_url: base_url.trim().to_string(),
+                        model_id: model_id.trim().to_string(),
+                        protocol,
+                        api_key,
+                        api_key_env,
+                        set_default,
+                        supports_vision,
+                    })
+                }
                 other => Err(format!(
-                    "Unknown 'endpoints' subcommand '{}'. Use 'list' or 'test [id]'.",
+                    "Unknown 'endpoints' subcommand '{}'. Use 'list', 'add', 'default <id>', 'delete <id>', or 'test [id]'.",
                     other
                 )),
             }
@@ -116,11 +335,107 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
             match sub {
                 "list" | "ls" => Ok(CliCommand::WorkflowsList),
+                "run" => {
+                    let mut name_parts = Vec::new();
+                    let mut vars = HashMap::new();
+                    let mut endpoint_id = None;
+                    let mut dry_run = false;
+                    let mut max_steps = None;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--var" | "-v" => {
+                                let pair = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--var requires key=value".to_string())?;
+                                let Some((k, v)) = pair.split_once('=') else {
+                                    return Err(format!(
+                                        "Invalid --var '{}'. Expected key=value.",
+                                        pair
+                                    ));
+                                };
+                                vars.insert(k.trim().to_string(), v.to_string());
+                                i += 2;
+                            }
+                            "--endpoint" | "-e" => {
+                                endpoint_id = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--endpoint requires an endpoint ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--dry-run" => {
+                                dry_run = true;
+                                i += 1;
+                            }
+                            "--max-steps" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--max-steps requires a number".to_string())?;
+                                let n: u32 = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --max-steps value '{}'", val))?;
+                                max_steps = Some(n.clamp(1, 100));
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => {
+                                name_parts.push(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    let name_or_id = name_parts.join(" ").trim().to_string();
+                    if name_or_id.is_empty() {
+                        return Err(
+                            "Usage: skydive workflows run <name-or-id> [--var key=value] [--dry-run]"
+                                .into(),
+                        );
+                    }
+                    Ok(CliCommand::WorkflowsRun {
+                        name_or_id,
+                        vars,
+                        endpoint_id,
+                        dry_run,
+                        max_steps,
+                        as_json,
+                    })
+                }
                 other => Err(format!(
-                    "Unknown 'workflows' subcommand '{}'. Use 'list'.",
+                    "Unknown 'workflows' subcommand '{}'. Use 'list' or 'run <name-or-id>'.",
                     other
                 )),
             }
+        }
+        "history" => {
+            let mut limit = 15usize;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" | "-n" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--limit requires a positive number".to_string())?;
+                        limit = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("Invalid --limit '{}'", val))?
+                            .clamp(1, 200);
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("Unknown history option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::History { limit, as_json })
         }
         "memory" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
@@ -173,6 +488,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut endpoint_id = None;
             let mut dry_run = false;
             let mut max_steps = None;
+            let mut as_json = false;
             let mut prompt_parts = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -186,6 +502,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     }
                     "--dry-run" => {
                         dry_run = true;
+                        i += 1;
+                    }
+                    "--json" => {
+                        as_json = true;
                         i += 1;
                     }
                     "--max-steps" => {
@@ -206,13 +526,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             let instruction = prompt_parts.join(" ").trim().to_string();
             if instruction.is_empty() {
-                return Err("Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>]".into());
+                return Err(
+                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--json]"
+                        .into(),
+                );
             }
             Ok(CliCommand::Run {
                 instruction,
                 endpoint_id,
                 dry_run,
                 max_steps,
+                as_json,
             })
         }
         "path" => {
@@ -274,8 +598,194 @@ pub fn default_app_data_dir() -> PathBuf {
     std::env::temp_dir().join("OpenSkydive")
 }
 
+/// Checks if any binary name in `candidates` exists on the current `PATH`.
+#[cfg(target_os = "linux")]
+fn find_first_on_path(candidates: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for &bin in candidates {
+            let full = dir.join(bin);
+            if full.is_file() {
+                return Some(bin.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Probes native OS / Linux desktop automation backend availability for Diagnostics & `skydive doctor`.
+pub fn probe_platform_tools() -> Vec<PlatformToolStatus> {
+    #[cfg(windows)]
+    {
+        let ocr_langs = crate::perception::ocr::available_ocr_languages();
+        vec![
+            PlatformToolStatus {
+                name: "Win32 GDI BitBlt".into(),
+                role: "Screen Capture".into(),
+                available: true,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "Win32 SendInput".into(),
+                role: "Desktop Input".into(),
+                available: true,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "Windows UI Automation".into(),
+                role: "Semantic UI Tree".into(),
+                available: true,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "WinRT Local OCR".into(),
+                role: "Local OCR".into(),
+                available: !ocr_langs.is_empty(),
+                install_hint: if ocr_langs.is_empty() {
+                    Some("Install a Windows Language Pack in Settings -> Time & Language".into())
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: "Windows Credential Manager".into(),
+                role: "Secret Storage".into(),
+                available: true,
+                install_hint: None,
+            },
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var("WAYLAND_DISPLAY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        let cap = if wayland {
+            find_first_on_path(&["grim", "maim", "scrot", "gnome-screenshot", "spectacle", "import"])
+        } else {
+            find_first_on_path(&["maim", "scrot", "import", "gnome-screenshot", "spectacle", "grim"])
+        };
+        let mon = find_first_on_path(&["xrandr", "wlr-randr"]);
+        let inp = if wayland {
+            find_first_on_path(&["ydotool", "wtype", "xdotool"])
+        } else {
+            find_first_on_path(&["xdotool", "ydotool", "wtype"])
+        };
+        let win = find_first_on_path(&["wmctrl", "xdotool"]);
+        let clip = if wayland {
+            find_first_on_path(&["wl-copy", "xclip", "xsel"])
+        } else {
+            find_first_on_path(&["xclip", "xsel", "wl-copy"])
+        };
+        let ocr = find_first_on_path(&["tesseract"]);
+        let keyring = find_first_on_path(&["secret-tool"]);
+
+        vec![
+            PlatformToolStatus {
+                name: cap.clone().unwrap_or_else(|| if wayland { "grim" } else { "scrot / maim" }.into()),
+                role: "Screen Capture".into(),
+                available: cap.is_some(),
+                install_hint: if cap.is_none() {
+                    Some(if wayland {
+                        "sudo apt install grim".into()
+                    } else {
+                        "sudo apt install scrot".into()
+                    })
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: mon.clone().unwrap_or_else(|| if wayland { "wlr-randr" } else { "xrandr" }.into()),
+                role: "Multi-Monitor".into(),
+                available: mon.is_some(),
+                install_hint: if mon.is_none() {
+                    Some(if wayland {
+                        "sudo apt install wlr-randr".into()
+                    } else {
+                        "sudo apt install x11-xserver-utils".into()
+                    })
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: inp.clone().unwrap_or_else(|| if wayland { "ydotool / wtype" } else { "xdotool" }.into()),
+                role: "Desktop Input".into(),
+                available: inp.is_some(),
+                install_hint: if inp.is_none() {
+                    Some(if wayland {
+                        "sudo apt install ydotool wtype".into()
+                    } else {
+                        "sudo apt install xdotool".into()
+                    })
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: win.clone().unwrap_or_else(|| "wmctrl".into()),
+                role: "Window Control".into(),
+                available: win.is_some(),
+                install_hint: if win.is_none() {
+                    Some("sudo apt install wmctrl".into())
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: clip.clone().unwrap_or_else(|| if wayland { "wl-clipboard" } else { "xclip" }.into()),
+                role: "Clipboard".into(),
+                available: clip.is_some(),
+                install_hint: if clip.is_none() {
+                    Some(if wayland {
+                        "sudo apt install wl-clipboard".into()
+                    } else {
+                        "sudo apt install xclip".into()
+                    })
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: ocr.clone().unwrap_or_else(|| "tesseract".into()),
+                role: "Local OCR".into(),
+                available: ocr.is_some(),
+                install_hint: if ocr.is_none() {
+                    Some("sudo apt install tesseract-ocr".into())
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: keyring
+                    .clone()
+                    .map(|k| format!("{} (Secret Service)", k))
+                    .unwrap_or_else(|| "Encrypted 0600 Store (fallback)".into()),
+                role: "Secret Storage".into(),
+                available: true,
+                install_hint: if keyring.is_none() {
+                    Some("Optional: sudo apt install libsecret-tools for GNOME Keyring / KWallet".into())
+                } else {
+                    None
+                },
+            },
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
 /// Pure helper that adds a directory to a delimited PATH string cleanly without duplicates.
-pub fn add_dir_to_path_string(current_path: &str, dir: &str, sep: char, case_insensitive: bool) -> (String, bool) {
+pub fn add_dir_to_path_string(
+    current_path: &str,
+    dir: &str,
+    sep: char,
+    case_insensitive: bool,
+) -> (String, bool) {
     let norm = |s: &str| -> String {
         let trimmed = s.trim().trim_end_matches(['\\', '/']);
         if case_insensitive {
@@ -351,45 +861,39 @@ fn resolve_target_cli_dir(explicit: Option<&str>) -> AppResult<PathBuf> {
 }
 
 #[cfg(windows)]
-fn update_user_path_windows(dir: &Path, install: bool) -> AppResult<bool> {
-    use windows::core::{PCWSTR, w};
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+fn read_windows_user_path() -> String {
+    use windows::core::w;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
-    };
-
-    let dir_str = dir.to_string_lossy().to_string();
 
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(
+        if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!("Environment"),
             0,
-            KEY_READ | KEY_WRITE,
+            KEY_READ,
             &mut hkey,
         )
-        .ok()
-        .map_err(|e| AppError::Internal(format!("Failed opening HKCU\\Environment: {}", e)))?;
-
-        let current_path = (|| -> String {
-            let mut val_type = REG_VALUE_TYPE(0);
-            let mut byte_len: u32 = 0;
-            let status = RegQueryValueExW(
-                hkey,
-                w!("Path"),
-                None,
-                Some(&mut val_type),
-                None,
-                Some(&mut byte_len),
-            );
-            if status.is_err() || byte_len == 0 {
-                return String::new();
-            }
+        .is_err()
+        {
+            return String::new();
+        }
+        let mut val_type = REG_VALUE_TYPE(0);
+        let mut byte_len: u32 = 0;
+        let result = if RegQueryValueExW(
+            hkey,
+            w!("Path"),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+        .is_ok()
+            && byte_len > 0
+        {
             let mut buf = vec![0u16; (byte_len as usize / 2) + 1];
             let mut read_len = byte_len;
             if RegQueryValueExW(
@@ -407,40 +911,73 @@ fn update_user_path_windows(dir: &Path, install: bool) -> AppResult<bool> {
             } else {
                 String::new()
             }
-        })();
-
-        let (updated, changed) = if install {
-            add_dir_to_path_string(&current_path, &dir_str, ';', true)
         } else {
-            remove_dir_from_path_string(&current_path, &dir_str, ';', true)
+            String::new()
         };
+        let _ = RegCloseKey(hkey);
+        result
+    }
+}
 
-        if changed {
-            let wide: Vec<u16> = updated.encode_utf16().chain(std::iter::once(0)).collect();
-            let byte_slice =
-                std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-            RegSetValueExW(hkey, w!("Path"), 0, REG_EXPAND_SZ, Some(byte_slice))
-                .ok()
-                .map_err(|e| AppError::Internal(format!("Failed updating User PATH: {}", e)))?;
-        }
+#[cfg(windows)]
+fn update_user_path_windows(dir: &Path, install: bool) -> AppResult<bool> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+        REG_EXPAND_SZ,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    };
 
+    let dir_str = dir.to_string_lossy().to_string();
+    let current_path = read_windows_user_path();
+
+    let (updated, changed) = if install {
+        add_dir_to_path_string(&current_path, &dir_str, ';', true)
+    } else {
+        remove_dir_from_path_string(&current_path, &dir_str, ';', true)
+    };
+
+    if !changed {
+        return Ok(false);
+    }
+
+    unsafe {
+        let mut hkey = HKEY::default();
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            0,
+            KEY_READ | KEY_WRITE,
+            &mut hkey,
+        )
+        .ok()
+        .map_err(|e| AppError::Internal(format!("Failed opening HKCU\\Environment: {}", e)))?;
+
+        let wide: Vec<u16> = updated.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_slice = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+        let write_res = RegSetValueExW(hkey, w!("Path"), 0, REG_EXPAND_SZ, Some(byte_slice));
         let _ = RegCloseKey(hkey);
 
-        if changed {
-            let env_w: Vec<u16> = "Environment\0".encode_utf16().collect();
-            let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                WPARAM(0),
-                LPARAM(PCWSTR(env_w.as_ptr()).0 as isize),
-                SMTO_ABORTIFHUNG,
-                3000,
-                None,
-            );
-        }
+        write_res
+            .ok()
+            .map_err(|e| AppError::Internal(format!("Failed updating User PATH: {}", e)))?;
 
-        Ok(changed)
+        let env_w: Vec<u16> = "Environment\0".encode_utf16().collect();
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(PCWSTR(env_w.as_ptr()).0 as isize),
+            SMTO_ABORTIFHUNG,
+            3000,
+            None,
+        );
     }
+
+    Ok(true)
 }
 
 #[cfg(not(windows))]
@@ -463,10 +1000,20 @@ fn update_user_path_unix(dir: &Path, install: bool) -> AppResult<bool> {
             continue;
         }
         let existing = std::fs::read_to_string(&rc_path).unwrap_or_default();
-        let cleaned = if let (Some(s), Some(e)) = (existing.find(marker_start), existing.find(marker_end)) {
+        let cleaned = if let (Some(s), Some(e)) =
+            (existing.find(marker_start), existing.find(marker_end))
+        {
             let after_end = &existing[e + marker_end.len()..];
             let after_nl = after_end.strip_prefix('\n').unwrap_or(after_end);
-            format!("{}{}", existing[..s].trim_end_matches('\n'), if after_nl.is_empty() { String::new() } else { format!("\n{}", after_nl) })
+            format!(
+                "{}{}",
+                existing[..s].trim_end_matches('\n'),
+                if after_nl.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n{}", after_nl)
+                }
+            )
         } else {
             existing.clone()
         };
@@ -489,19 +1036,89 @@ fn update_user_path_unix(dir: &Path, install: bool) -> AppResult<bool> {
     Ok(any_changed)
 }
 
-fn check_dir_on_current_path(dir: &Path) -> bool {
-    let current = std::env::var("PATH").unwrap_or_default();
+fn check_dir_on_configured_path(dir: &Path) -> bool {
+    let dir_str = dir.to_string_lossy().to_string();
     let sep = if cfg!(windows) { ';' } else { ':' };
-    let (_, would_add) = add_dir_to_path_string(&current, &dir.to_string_lossy(), sep, cfg!(windows));
-    !would_add
+
+    // 1. Check active process PATH (covers /usr/bin on Linux & System PATH MSI installs on Windows)
+    let env_path = std::env::var("PATH").unwrap_or_default();
+    let (_, would_add_env) = add_dir_to_path_string(&env_path, &dir_str, sep, cfg!(windows));
+    if !would_add_env {
+        return true;
+    }
+
+    // 2. Check persisted User PATH so GUI toggle updates immediately without restart
+    #[cfg(windows)]
+    {
+        let reg_path = read_windows_user_path();
+        let (_, would_add_reg) = add_dir_to_path_string(&reg_path, &dir_str, ';', true);
+        !would_add_reg
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let needle = format!("export PATH=\"{}:$PATH\"", dir_str);
+            for rc_name in [".bashrc", ".zshrc", ".profile"] {
+                let rc_path = PathBuf::from(&home).join(rc_name);
+                if let Ok(content) = std::fs::read_to_string(&rc_path) {
+                    if content.contains(&needle) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
-struct TerminalEventSink;
+/// Inspects sibling `skydive` CLI binary location and PATH registration status.
+pub fn get_cli_path_status(explicit_dir: Option<&str>) -> AppResult<CliPathStatus> {
+    let dir = resolve_target_cli_dir(explicit_dir)?;
+    let bin_name = if cfg!(windows) {
+        "skydive.exe"
+    } else {
+        "skydive"
+    };
+    let bin_path = dir.join(bin_name);
+    Ok(CliPathStatus {
+        cli_dir: dir.to_string_lossy().to_string(),
+        cli_binary: bin_path.to_string_lossy().to_string(),
+        cli_binary_exists: bin_path.is_file(),
+        on_path: check_dir_on_configured_path(&dir),
+    })
+}
+
+/// Adds Open Skydive CLI directory to the current user's PATH and returns updated status.
+pub fn install_cli_to_path(explicit_dir: Option<&str>) -> AppResult<(CliPathStatus, bool)> {
+    let dir = resolve_target_cli_dir(explicit_dir)?;
+    #[cfg(windows)]
+    let changed = update_user_path_windows(&dir, true)?;
+    #[cfg(not(windows))]
+    let changed = update_user_path_unix(&dir, true)?;
+    Ok((get_cli_path_status(explicit_dir)?, changed))
+}
+
+/// Removes Open Skydive CLI directory from the current user's PATH and returns updated status.
+pub fn uninstall_cli_from_path(explicit_dir: Option<&str>) -> AppResult<(CliPathStatus, bool)> {
+    let dir = resolve_target_cli_dir(explicit_dir)?;
+    #[cfg(windows)]
+    let changed = update_user_path_windows(&dir, false)?;
+    #[cfg(not(windows))]
+    let changed = update_user_path_unix(&dir, false)?;
+    Ok((get_cli_path_status(explicit_dir)?, changed))
+}
+
+struct TerminalEventSink {
+    quiet: bool,
+}
 
 impl AgentEventSink for TerminalEventSink {
     fn emit_state(&self, _state: &AgentStateSnapshot) {}
     fn emit_stream(&self, _delta: &StreamDeltaPayload) {}
     fn emit_event(&self, event: &TaskEventRecord) {
+        if self.quiet {
+            return;
+        }
         let tag = event.kind.to_ascii_uppercase();
         println!("[{}] {} — {}", tag, event.title, event.detail);
     }
@@ -527,6 +1144,162 @@ pub async fn run_cli(cmd: CliCommand) -> i32 {
     }
 }
 
+async fn execute_interactive_task(
+    db: &Database,
+    endpoints: &EndpointManager,
+    vault: CredentialVault,
+    logger: DiagnosticLogger,
+    instruction: String,
+    endpoint_id: Option<String>,
+    dry_run: bool,
+    max_steps: Option<u32>,
+    as_json: bool,
+) -> AppResult<i32> {
+    let resolved_instruction = if instruction == "-" {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "No instruction provided on stdin".into(),
+            ));
+        }
+        trimmed
+    } else {
+        instruction
+    };
+
+    let original_settings = db.load_settings()?;
+    let mut effective_settings = original_settings.clone();
+    if dry_run {
+        effective_settings.agent.dry_run_mode = true;
+    }
+    if let Some(ms) = max_steps {
+        effective_settings.agent.max_steps_per_task = ms;
+    }
+    if dry_run || max_steps.is_some() {
+        db.save_settings(&effective_settings)?;
+    }
+
+    let orchestrator = TaskOrchestrator::new(db.clone(), endpoints.clone(), logger);
+    orchestrator.attach_vault(vault);
+    orchestrator.attach_sink(Arc::new(TerminalEventSink { quiet: as_json }));
+
+    let orch_ctrlc = orchestrator.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\n[Ctrl+C] Stopping Open Skydive immediately...");
+            orch_ctrlc.cancel_current_task();
+        }
+    });
+
+    if !as_json {
+        println!(
+            "Open Skydive CLI v{} — Starting task{}...",
+            env!("CARGO_PKG_VERSION"),
+            if dry_run { " [DRY RUN]" } else { "" }
+        );
+    }
+
+    let session_id = orchestrator.start_task(resolved_instruction.clone(), endpoint_id)?;
+
+    let mut handled_approval_id = String::new();
+    let mut handled_question_id = String::new();
+
+    let (exit_code, final_state) = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let st = orchestrator.current_state();
+
+        if let Some(appr) = st.pending_approval.clone() {
+            if appr.id != handled_approval_id {
+                handled_approval_id = appr.id.clone();
+                eprintln!("\n=== CONFIRMATION REQUIRED (Risk: {:?}) ===", appr.risk_level);
+                eprintln!("Action: {}", appr.action_label);
+                for r in &appr.reasons {
+                    eprintln!("  - {}", r);
+                }
+                let prompt = if appr.can_trust_window_for_session {
+                    "Approve? [a]pprove / [t]rust window for session / [d]eny: "
+                } else {
+                    "Approve? [a]pprove / [d]eny: "
+                };
+                let answer = read_line_prompt_stderr(prompt);
+                let dec = match answer.trim().to_ascii_lowercase().as_str() {
+                    "a" | "y" | "yes" | "approve" => ApprovalDecision::Approve,
+                    "t" | "trust" if appr.can_trust_window_for_session => {
+                        ApprovalDecision::ApproveForSession
+                    }
+                    _ => ApprovalDecision::Deny {
+                        reason: Some("Denied in CLI".into()),
+                    },
+                };
+                let _ = orchestrator.submit_approval(&appr.id, dec);
+            }
+        }
+
+        if let Some(q) = st.pending_question.clone() {
+            if q.id != handled_question_id {
+                handled_question_id = q.id.clone();
+                eprintln!("\n=== AGENT QUESTION ===");
+                eprintln!("{}", q.question);
+                if !q.options.is_empty() {
+                    eprintln!("Options: {}", q.options.join(" | "));
+                }
+                let reply = read_line_prompt_stderr("Your reply: ");
+                let _ = orchestrator.submit_user_reply(reply, q.is_sensitive);
+            }
+        }
+
+        match st.status {
+            crate::agent::AgentStatus::Completed => break (0, st),
+            crate::agent::AgentStatus::Cancelled => break (130, st),
+            crate::agent::AgentStatus::Error => break (1, st),
+            _ => {}
+        }
+    };
+
+    if dry_run || max_steps.is_some() {
+        let _ = db.save_settings(&original_settings);
+    }
+
+    if as_json {
+        let summary = serde_json::json!({
+            "session_id": session_id,
+            "instruction": resolved_instruction,
+            "status": final_state.status,
+            "dry_run": dry_run,
+            "steps": final_state.step_number,
+            "model_id": final_state.model_id,
+            "final_message": final_state.final_message,
+            "error_message": final_state.error_message,
+            "metrics": final_state.metrics,
+        });
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        match final_state.status {
+            crate::agent::AgentStatus::Completed => {
+                if let Some(msg) = final_state.final_message {
+                    println!("\nResult:\n{}", msg);
+                }
+            }
+            crate::agent::AgentStatus::Cancelled => {
+                println!("\nTask cancelled.");
+            }
+            crate::agent::AgentStatus::Error => {
+                eprintln!(
+                    "\nTask failed: {}",
+                    final_state
+                        .error_message
+                        .unwrap_or_else(|| "Unknown error".into())
+                );
+            }
+            _ => {}
+        }
+    }
+
+    Ok(exit_code)
+}
+
 async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
     match cmd {
         CliCommand::Help => {
@@ -538,36 +1311,42 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             return Ok(0);
         }
         CliCommand::PathInstall { dir } => {
-            let target = resolve_target_cli_dir(dir.as_deref())?;
-            #[cfg(windows)]
-            let changed = update_user_path_windows(&target, true)?;
-            #[cfg(not(windows))]
-            let changed = update_user_path_unix(&target, true)?;
+            let (status, changed) = install_cli_to_path(dir.as_deref())?;
             if changed {
-                println!("Added '{}' to your user PATH. Open a new terminal to use 'skydive'.", target.display());
+                println!(
+                    "Added '{}' to your user PATH. Open a new terminal to use 'skydive'.",
+                    status.cli_dir
+                );
             } else {
-                println!("'{}' is already configured on your user PATH.", target.display());
+                println!("'{}' is already configured on your user PATH.", status.cli_dir);
             }
             return Ok(0);
         }
         CliCommand::PathUninstall { dir } => {
-            let target = resolve_target_cli_dir(dir.as_deref())?;
-            #[cfg(windows)]
-            let changed = update_user_path_windows(&target, false)?;
-            #[cfg(not(windows))]
-            let changed = update_user_path_unix(&target, false)?;
+            let (status, changed) = uninstall_cli_from_path(dir.as_deref())?;
             if changed {
-                println!("Removed '{}' from your user PATH.", target.display());
+                println!("Removed '{}' from your user PATH.", status.cli_dir);
             } else {
-                println!("'{}' was not present on your user PATH.", target.display());
+                println!("'{}' was not present on your user PATH.", status.cli_dir);
             }
             return Ok(0);
         }
         CliCommand::PathStatus { dir } => {
-            let target = resolve_target_cli_dir(dir.as_deref())?;
-            let on_path = check_dir_on_current_path(&target);
-            println!("CLI Directory : {}", target.display());
-            println!("In Active PATH: {}", if on_path { "yes" } else { "no" });
+            let status = get_cli_path_status(dir.as_deref())?;
+            println!("CLI Directory : {}", status.cli_dir);
+            println!(
+                "CLI Binary    : {} ({})",
+                status.cli_binary,
+                if status.cli_binary_exists {
+                    "found"
+                } else {
+                    "missing"
+                }
+            );
+            println!(
+                "On PATH       : {}",
+                if status.on_path { "yes" } else { "no" }
+            );
             return Ok(0);
         }
         _ => {}
@@ -583,40 +1362,93 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
     let vault = CredentialVault::new(db.clone(), creds, logger.clone());
 
     match cmd {
-        CliCommand::Doctor => {
+        CliCommand::Doctor { as_json } => {
             let monitors = list_monitors().unwrap_or_default();
             let eps = endpoints.list_endpoints().unwrap_or_default();
             let ocr_langs = crate::perception::ocr::available_ocr_languages();
-            let cli_dir = resolve_target_cli_dir(None).ok();
+            let path_status = get_cli_path_status(None).ok();
+            let tools = probe_platform_tools();
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "database": db_path.display().to_string(),
+                    "monitors": monitors,
+                    "ocr_languages": ocr_langs,
+                    "endpoint_count": eps.len(),
+                    "cli_path": path_status,
+                    "platform_tools": tools,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+
             println!("Open Skydive Diagnostics");
             println!("  Version     : {}", env!("CARGO_PKG_VERSION"));
-            println!("  Platform    : {} / {}", std::env::consts::OS, std::env::consts::ARCH);
+            println!(
+                "  Platform    : {} / {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
             println!("  Database    : {}", db_path.display());
             println!("  Monitors    : {}", monitors.len());
             for m in &monitors {
-                println!("    - {} ({}x{} at {},{} scale {:.0}%)", m.name, m.width, m.height, m.x, m.y, m.scale_factor * 100.0);
+                println!(
+                    "    - {} ({}x{} at {},{} scale {:.0}%)",
+                    m.name,
+                    m.width,
+                    m.height,
+                    m.x,
+                    m.y,
+                    m.scale_factor * 100.0
+                );
             }
-            println!("  OCR Packs   : {}", if ocr_langs.is_empty() { "none detected".into() } else { ocr_langs.join(", ") });
+            println!(
+                "  OCR Packs   : {}",
+                if ocr_langs.is_empty() {
+                    "none detected".into()
+                } else {
+                    ocr_langs.join(", ")
+                }
+            );
             println!("  Endpoints   : {}", eps.len());
-            if let Some(d) = cli_dir {
+            if let Some(st) = path_status {
                 println!(
                     "  CLI on PATH : {} ({})",
-                    if check_dir_on_current_path(&d) { "yes" } else { "no" },
-                    d.display()
+                    if st.on_path { "yes" } else { "no" },
+                    st.cli_dir
                 );
             }
             #[cfg(target_os = "linux")]
             {
                 let display = std::env::var("DISPLAY").ok();
                 let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-                println!("  Display Env : DISPLAY={:?}, WAYLAND_DISPLAY={:?}", display, wayland);
+                println!(
+                    "  Display Env : DISPLAY={:?}, WAYLAND_DISPLAY={:?}",
+                    display, wayland
+                );
+            }
+            if !tools.is_empty() {
+                println!("  Desktop Backends:");
+                for t in &tools {
+                    let badge = if t.available { "OK " } else { "MISS" };
+                    if let Some(hint) = &t.install_hint {
+                        println!("    [{}] {:<16} {} — {}", badge, t.role, t.name, hint);
+                    } else {
+                        println!("    [{}] {:<16} {}", badge, t.role, t.name);
+                    }
+                }
             }
             Ok(0)
         }
         CliCommand::EndpointsList => {
             let eps = endpoints.list_endpoints()?;
             if eps.is_empty() {
-                println!("No AI endpoints configured yet. Launch Open Skydive GUI (Settings -> AI Endpoints) to add one.");
+                println!(
+                    "No AI endpoints configured yet. Add one via 'skydive endpoints add --name ... --url ... --model ...' or Open Skydive GUI."
+                );
                 return Ok(0);
             }
             for ep in eps {
@@ -632,14 +1464,83 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::EndpointsAdd {
+            name,
+            base_url,
+            model_id,
+            protocol,
+            api_key,
+            api_key_env,
+            set_default,
+            supports_vision,
+        } => {
+            let secret = if let Some(var_name) = api_key_env {
+                let val = std::env::var(&var_name).map_err(|_| {
+                    AppError::Config(format!(
+                        "Environment variable '{}' is not set",
+                        var_name
+                    ))
+                })?;
+                Some(val)
+            } else {
+                api_key
+            };
+
+            let mut cfg = EndpointConfig::default();
+            cfg.display_name = name;
+            cfg.base_url = base_url;
+            cfg.model_id = model_id;
+            cfg.protocol = protocol;
+            cfg.api_path = match protocol {
+                ApiProtocol::ChatCompletions => "/chat/completions".into(),
+                ApiProtocol::Responses => "/responses".into(),
+                ApiProtocol::AnthropicMessages => "/messages".into(),
+                ApiProtocol::GeminiGenerateContent => "/models".into(),
+            };
+            cfg.provider_name = match protocol {
+                ApiProtocol::AnthropicMessages => "anthropic".into(),
+                ApiProtocol::GeminiGenerateContent => "gemini".into(),
+                _ => "openai-compatible".into(),
+            };
+            cfg.capabilities.supports_vision = supports_vision;
+            cfg.is_default = set_default;
+
+            let saved = endpoints.upsert_endpoint(EndpointUpsertRequest {
+                config: cfg,
+                api_key: secret,
+            })?;
+            println!(
+                "Saved endpoint '{}' (id={}, model={}, protocol={:?}, key={}, default={})",
+                saved.display_name,
+                saved.id,
+                saved.model_id,
+                saved.protocol,
+                if saved.has_api_key { "stored" } else { "none" },
+                saved.is_default
+            );
+            Ok(0)
+        }
+        CliCommand::EndpointsDefault { endpoint_id } => {
+            let ep = endpoints.set_default_endpoint(&endpoint_id)?;
+            println!("Default endpoint set to '{}' ({})", ep.display_name, ep.id);
+            Ok(0)
+        }
+        CliCommand::EndpointsDelete { endpoint_id } => {
+            endpoints.delete_endpoint(&endpoint_id)?;
+            println!("Deleted endpoint '{}' and removed any stored OS credential.", endpoint_id);
+            Ok(0)
+        }
         CliCommand::EndpointsTest { endpoint_id } => {
             let ep = match endpoint_id.as_deref() {
                 Some(id) => endpoints.get_endpoint(id)?,
-                None => endpoints.get_default_endpoint()?.ok_or_else(|| {
-                    AppError::Config("No AI endpoint configured yet.".into())
-                })?,
+                None => endpoints
+                    .get_default_endpoint()?
+                    .ok_or_else(|| AppError::Config("No AI endpoint configured yet.".into()))?,
             };
-            println!("Testing endpoint '{}' ({})...", ep.display_name, ep.model_id);
+            println!(
+                "Testing endpoint '{}' ({})...",
+                ep.display_name, ep.model_id
+            );
             let res = endpoints
                 .test_connection(&ep.id, &CancellationToken::new())
                 .await?;
@@ -667,12 +1568,90 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             for wf in wfs {
                 println!(
-                    "{} [{}] {} ({} runs) — {}",
+                    "{} [{}] {} (id={}, {} runs) — {}",
                     if wf.pinned { "*" } else { " " },
                     wf.category,
                     wf.name,
+                    wf.id,
                     wf.run_count,
                     wf.instruction
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::WorkflowsRun {
+            name_or_id,
+            vars,
+            endpoint_id,
+            dry_run,
+            max_steps,
+            as_json,
+        } => {
+            let wfs = db.list_workflows()?;
+            let needle = name_or_id.to_ascii_lowercase();
+            let wf = wfs
+                .into_iter()
+                .find(|w| {
+                    w.id.eq_ignore_ascii_case(&name_or_id)
+                        || w.name.to_ascii_lowercase() == needle
+                })
+                .ok_or_else(|| {
+                    AppError::InvalidInput(format!(
+                        "No saved workflow found matching '{}'. Run 'skydive workflows list' to see available workflows.",
+                        name_or_id
+                    ))
+                })?;
+
+            let (rendered, missing) = substitute_workflow_vars(&wf.instruction, &vars);
+            if !missing.is_empty() {
+                let flags = missing
+                    .iter()
+                    .map(|k| format!("--var {}=<value>", k))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Err(AppError::InvalidInput(format!(
+                    "Workflow '{}' requires template variables: {}. Example: skydive workflows run \"{}\" {}",
+                    wf.name,
+                    missing.join(", "),
+                    wf.name,
+                    flags
+                )));
+            }
+
+            let _ = db.increment_workflow_run(&wf.id);
+            let effective_ep = endpoint_id.or(wf.endpoint_id);
+            execute_interactive_task(
+                &db,
+                &endpoints,
+                vault,
+                logger,
+                rendered,
+                effective_ep,
+                dry_run,
+                max_steps,
+                as_json,
+            )
+            .await
+        }
+        CliCommand::History { limit, as_json } => {
+            let sessions = db.list_sessions(limit)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&sessions)?);
+                return Ok(0);
+            }
+            if sessions.is_empty() {
+                println!("No local task history recorded yet.");
+                return Ok(0);
+            }
+            for s in sessions {
+                let preview: String = s.instruction.chars().take(72).collect();
+                println!(
+                    "{} | {:<10} | steps={:<2} | {} | {}",
+                    s.created_at.format("%Y-%m-%d %H:%M"),
+                    s.status,
+                    s.step_count,
+                    s.model_id.as_deref().unwrap_or("-"),
+                    preview
                 );
             }
             Ok(0)
@@ -742,7 +1721,10 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 if let Some(ocr) = &obs.ocr {
                     println!("OCR Available   : {} ({} lines)", ocr.available, ocr.lines.len());
                     if !ocr.full_text.is_empty() {
-                        println!("--- OCR Preview ---\n{}", ocr.full_text.chars().take(600).collect::<String>());
+                        println!(
+                            "--- OCR Preview ---\n{}",
+                            ocr.full_text.chars().take(600).collect::<String>()
+                        );
                     }
                 }
             }
@@ -753,121 +1735,28 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             endpoint_id,
             dry_run,
             max_steps,
+            as_json,
         } => {
-            let original_settings = db.load_settings()?;
-            let mut effective_settings = original_settings.clone();
-            if dry_run {
-                effective_settings.agent.dry_run_mode = true;
-            }
-            if let Some(ms) = max_steps {
-                effective_settings.agent.max_steps_per_task = ms;
-            }
-            if dry_run || max_steps.is_some() {
-                db.save_settings(&effective_settings)?;
-            }
-
-            let orchestrator = TaskOrchestrator::new(db.clone(), endpoints.clone(), logger);
-            orchestrator.attach_vault(vault);
-            orchestrator.attach_sink(Arc::new(TerminalEventSink));
-
-            let orch_ctrlc = orchestrator.clone();
-            tokio::spawn(async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    eprintln!("\n[Ctrl+C] Stopping Open Skydive immediately...");
-                    orch_ctrlc.cancel_current_task();
-                }
-            });
-
-            println!(
-                "Open Skydive CLI v{} — Starting task{}...",
-                env!("CARGO_PKG_VERSION"),
-                if dry_run { " [DRY RUN]" } else { "" }
-            );
-            let _sid = orchestrator.start_task(instruction, endpoint_id)?;
-
-            // Interactive poll loop handling Terminal Approvals & Clarification Prompts cleanly
-            let mut handled_approval_id = String::new();
-            let mut handled_question_id = String::new();
-
-            let exit_code = loop {
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                let st = orchestrator.current_state();
-
-                if let Some(appr) = st.pending_approval {
-                    if appr.id != handled_approval_id {
-                        handled_approval_id = appr.id.clone();
-                        println!("\n=== CONFIRMATION REQUIRED (Risk: {:?}) ===", appr.risk_level);
-                        println!("Action: {}", appr.action_label);
-                        for r in &appr.reasons {
-                            println!("  - {}", r);
-                        }
-                        let prompt = if appr.can_trust_window_for_session {
-                            "Approve? [a]pprove / [t]rust window for session / [d]eny: "
-                        } else {
-                            "Approve? [a]pprove / [d]eny: "
-                        };
-                        let answer = read_line_prompt(prompt);
-                        let dec = match answer.trim().to_ascii_lowercase().as_str() {
-                            "a" | "y" | "yes" | "approve" => ApprovalDecision::Approve,
-                            "t" | "trust" if appr.can_trust_window_for_session => {
-                                ApprovalDecision::ApproveForSession
-                            }
-                            _ => ApprovalDecision::Deny {
-                                reason: Some("Denied in CLI".into()),
-                            },
-                        };
-                        let _ = orchestrator.submit_approval(&appr.id, dec);
-                    }
-                }
-
-                if let Some(q) = st.pending_question {
-                    if q.id != handled_question_id {
-                        handled_question_id = q.id.clone();
-                        println!("\n=== AGENT QUESTION ===");
-                        println!("{}", q.question);
-                        if !q.options.is_empty() {
-                            println!("Options: {}", q.options.join(" | "));
-                        }
-                        let reply = read_line_prompt("Your reply: ");
-                        let _ = orchestrator.submit_user_reply(reply, q.is_sensitive);
-                    }
-                }
-
-                match st.status {
-                    crate::agent::AgentStatus::Completed => {
-                        if let Some(msg) = st.final_message {
-                            println!("\nResult:\n{}", msg);
-                        }
-                        break 0;
-                    }
-                    crate::agent::AgentStatus::Cancelled => {
-                        println!("\nTask cancelled.");
-                        break 130;
-                    }
-                    crate::agent::AgentStatus::Error => {
-                        eprintln!(
-                            "\nTask failed: {}",
-                            st.error_message.unwrap_or_else(|| "Unknown error".into())
-                        );
-                        break 1;
-                    }
-                    _ => {}
-                }
-            };
-
-            // Restore original user settings if overridden for this single CLI invocation
-            if dry_run || max_steps.is_some() {
-                let _ = db.save_settings(&original_settings);
-            }
-            Ok(exit_code)
+            execute_interactive_task(
+                &db,
+                &endpoints,
+                vault,
+                logger,
+                instruction,
+                endpoint_id,
+                dry_run,
+                max_steps,
+                as_json,
+            )
+            .await
         }
         _ => Ok(0),
     }
 }
 
-fn read_line_prompt(prompt: &str) -> String {
-    print!("{}", prompt);
-    let _ = io::stdout().flush();
+fn read_line_prompt_stderr(prompt: &str) -> String {
+    eprint!("{}", prompt);
+    let _ = io::stderr().flush();
     let mut line = String::new();
     let stdin = io::stdin();
     let _ = stdin.lock().read_line(&mut line);
@@ -882,7 +1771,14 @@ mod tests {
     fn parses_cli_subcommands_and_flags() {
         assert_eq!(parse_cli_args(&[]), Ok(CliCommand::Help));
         assert_eq!(parse_cli_args(&["--version".into()]), Ok(CliCommand::Version));
-        assert_eq!(parse_cli_args(&["doctor".into()]), Ok(CliCommand::Doctor));
+        assert_eq!(
+            parse_cli_args(&["doctor".into()]),
+            Ok(CliCommand::Doctor { as_json: false })
+        );
+        assert_eq!(
+            parse_cli_args(&["doctor".into(), "--json".into()]),
+            Ok(CliCommand::Doctor { as_json: true })
+        );
         assert_eq!(
             parse_cli_args(&["endpoints".into(), "list".into()]),
             Ok(CliCommand::EndpointsList)
@@ -891,6 +1787,53 @@ mod tests {
             parse_cli_args(&["endpoints".into(), "test".into(), "ep-1".into()]),
             Ok(CliCommand::EndpointsTest {
                 endpoint_id: Some("ep-1".into())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "endpoints".into(),
+                "add".into(),
+                "--name".into(),
+                "Claude".into(),
+                "--url".into(),
+                "https://api.anthropic.com/v1".into(),
+                "--model".into(),
+                "claude-sonnet-4".into(),
+                "--protocol".into(),
+                "anthropic".into(),
+                "--api-key-env".into(),
+                "ANTHROPIC_API_KEY".into(),
+                "--default".into(),
+                "--no-vision".into()
+            ]),
+            Ok(CliCommand::EndpointsAdd {
+                name: "Claude".into(),
+                base_url: "https://api.anthropic.com/v1".into(),
+                model_id: "claude-sonnet-4".into(),
+                protocol: ApiProtocol::AnthropicMessages,
+                api_key: None,
+                api_key_env: Some("ANTHROPIC_API_KEY".into()),
+                set_default: true,
+                supports_vision: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "default".into(), "ep-9".into()]),
+            Ok(CliCommand::EndpointsDefault {
+                endpoint_id: "ep-9".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "delete".into(), "ep-9".into()]),
+            Ok(CliCommand::EndpointsDelete {
+                endpoint_id: "ep-9".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "--limit".into(), "25".into(), "--json".into()]),
+            Ok(CliCommand::History {
+                limit: 25,
+                as_json: true
             })
         );
         assert_eq!(
@@ -904,6 +1847,7 @@ mod tests {
             parse_cli_args(&[
                 "run".into(),
                 "--dry-run".into(),
+                "--json".into(),
                 "--max-steps".into(),
                 "10".into(),
                 "--endpoint".into(),
@@ -916,6 +1860,27 @@ mod tests {
                 endpoint_id: Some("ep-2".into()),
                 dry_run: true,
                 max_steps: Some(10),
+                as_json: true,
+            })
+        );
+        let mut expected_vars = HashMap::new();
+        expected_vars.insert("topic".into(), "Rust".into());
+        assert_eq!(
+            parse_cli_args(&[
+                "workflows".into(),
+                "run".into(),
+                "Research".into(),
+                "--var".into(),
+                "topic=Rust".into(),
+                "--dry-run".into()
+            ]),
+            Ok(CliCommand::WorkflowsRun {
+                name_or_id: "Research".into(),
+                vars: expected_vars,
+                endpoint_id: None,
+                dry_run: true,
+                max_steps: None,
+                as_json: false,
             })
         );
         assert_eq!(
@@ -930,6 +1895,17 @@ mod tests {
             })
         );
         assert!(parse_cli_args(&["run".into()]).is_err());
+        assert!(parse_cli_args(&["endpoints".into(), "add".into()]).is_err());
+    }
+
+    #[test]
+    fn substitutes_workflow_template_variables_and_reports_missing() {
+        let mut vars = HashMap::new();
+        vars.insert("topic".into(), "Open Skydive".into());
+        let (rendered, missing) =
+            substitute_workflow_vars("Search for {{ topic }} and save to {{folder}}", &vars);
+        assert_eq!(rendered, "Search for Open Skydive and save to {{folder}}");
+        assert_eq!(missing, vec!["folder".to_string()]);
     }
 
     #[test]
@@ -951,5 +1927,13 @@ mod tests {
             remove_dir_from_path_string(&added, r"C:\Users\Me\AppData\Local\Open Skydive", ';', true);
         assert!(changed3);
         assert_eq!(removed, base);
+    }
+
+    #[test]
+    fn probes_platform_desktop_tools() {
+        let tools = probe_platform_tools();
+        assert!(!tools.is_empty());
+        assert!(tools.iter().any(|t| t.role == "Screen Capture"));
+        assert!(tools.iter().any(|t| t.role == "Secret Storage"));
     }
 }

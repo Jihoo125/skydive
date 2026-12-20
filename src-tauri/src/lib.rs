@@ -230,6 +230,9 @@ pub fn run() {
             commands::clear_diagnostic_logs,
             commands::export_diagnostic_logs,
             commands::get_system_diagnostics,
+            commands::get_cli_path_status,
+            commands::install_cli_path,
+            commands::uninstall_cli_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Open Skydive");

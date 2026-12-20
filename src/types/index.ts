@@ -477,6 +477,20 @@ export interface DiagnosticLogEntry {
   message: string;
 }
 
+export interface PlatformToolStatus {
+  name: string;
+  role: string;
+  available: boolean;
+  install_hint: string | null;
+}
+
+export interface CliPathStatus {
+  cli_dir: string;
+  cli_binary: string;
+  cli_binary_exists: boolean;
+  on_path: boolean;
+}
+
 export interface SystemDiagnostics {
   app_version: string;
   os: string;
@@ -485,6 +499,8 @@ export interface SystemDiagnostics {
   ocr_languages: string[];
   log_file_path: string | null;
   endpoint_count: number;
+  cli_path?: CliPathStatus | null;
+  platform_tools?: PlatformToolStatus[];
 }
 
 export interface TranscriptionResult {

@@ -1,5 +1,9 @@
 use crate::agent::{AgentStateSnapshot, TaskOrchestrator};
 use crate::ai::{discover_local_models as scan_local_servers, EndpointManager};
+use crate::cli::{
+    get_cli_path_status as resolve_cli_path_status, install_cli_to_path, probe_platform_tools,
+    uninstall_cli_from_path, CliPathStatus, PlatformToolStatus,
+};
 use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
@@ -40,6 +44,8 @@ pub struct SystemDiagnostics {
     pub ocr_languages: Vec<String>,
     pub log_file_path: Option<String>,
     pub endpoint_count: usize,
+    pub cli_path: Option<CliPathStatus>,
+    pub platform_tools: Vec<PlatformToolStatus>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -766,7 +772,40 @@ pub fn get_system_diagnostics(state: State<'_, AppState>) -> SystemDiagnostics {
         ocr_languages: available_ocr_languages(),
         log_file_path: state.logger.log_file_path(),
         endpoint_count,
+        cli_path: resolve_cli_path_status(None).ok(),
+        platform_tools: probe_platform_tools(),
     }
+}
+
+#[tauri::command]
+pub fn get_cli_path_status() -> AppResult<CliPathStatus> {
+    resolve_cli_path_status(None)
+}
+
+#[tauri::command]
+pub fn install_cli_path(state: State<'_, AppState>) -> AppResult<CliPathStatus> {
+    let (status, changed) = install_cli_to_path(None)?;
+    state.logger.info(
+        "cli",
+        format!(
+            "CLI PATH install requested for '{}' (changed={})",
+            status.cli_dir, changed
+        ),
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn uninstall_cli_path(state: State<'_, AppState>) -> AppResult<CliPathStatus> {
+    let (status, changed) = uninstall_cli_from_path(None)?;
+    state.logger.info(
+        "cli",
+        format!(
+            "CLI PATH uninstall requested for '{}' (changed={})",
+            status.cli_dir, changed
+        ),
+    );
+    Ok(status)
 }
 
 /// Registers configured global shortcuts (emergency stop & show/focus window).

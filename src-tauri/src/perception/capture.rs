@@ -321,11 +321,118 @@ pub fn parse_xrandr_monitors(output: &str) -> Vec<MonitorInfo> {
     monitors
 }
 
+/// Parses `wlr-randr` Wayland output text into `MonitorInfo` entries.
+pub fn parse_wlr_randr_monitors(output: &str) -> Vec<MonitorInfo> {
+    let mut monitors = Vec::new();
+    let mode_re =
+        regex::Regex::new(r"(\d+)x(\d+)\s+px.*\([^)]*\bcurrent\b[^)]*\)").expect("valid wlr mode regex");
+    let pos_re = regex::Regex::new(r"Position:\s*(-?\d+),(-?\d+)").expect("valid wlr pos regex");
+    let scale_re = regex::Regex::new(r"Scale:\s*([0-9]+(?:\.[0-9]+)?)").expect("valid wlr scale regex");
+
+    let mut cur_name: Option<String> = None;
+    let mut cur_enabled = true;
+    let mut cur_w: u32 = 0;
+    let mut cur_h: u32 = 0;
+    let mut cur_x: i32 = 0;
+    let mut cur_y: i32 = 0;
+    let mut cur_scale: f64 = 1.0;
+
+    let flush = |monitors: &mut Vec<MonitorInfo>,
+                 name: &mut Option<String>,
+                 enabled: bool,
+                 w: u32,
+                 h: u32,
+                 x: i32,
+                 y: i32,
+                 scale: f64| {
+        if let Some(dev) = name.take() {
+            if enabled && w > 0 && h > 0 {
+                let idx = monitors.len() + 1;
+                let is_primary = idx == 1;
+                monitors.push(MonitorInfo {
+                    id: format!("monitor-{}", idx),
+                    name: if is_primary {
+                        format!("Display {} (Primary) [{}]", idx, dev)
+                    } else {
+                        format!("Display {} [{}]", idx, dev)
+                    },
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    work_x: x,
+                    work_y: y,
+                    work_width: w,
+                    work_height: h,
+                    scale_factor: scale.max(0.5),
+                    is_primary,
+                });
+            }
+        }
+    };
+
+    for raw in output.lines() {
+        if !raw.starts_with(' ') && !raw.starts_with('\t') && !raw.trim().is_empty() {
+            flush(
+                &mut monitors,
+                &mut cur_name,
+                cur_enabled,
+                cur_w,
+                cur_h,
+                cur_x,
+                cur_y,
+                cur_scale,
+            );
+            let dev = raw.split_whitespace().next().unwrap_or("Display").to_string();
+            cur_name = Some(dev);
+            cur_enabled = true;
+            cur_w = 0;
+            cur_h = 0;
+            cur_x = 0;
+            cur_y = 0;
+            cur_scale = 1.0;
+            continue;
+        }
+        let line = raw.trim();
+        if line.starts_with("Enabled:") && line.contains("no") {
+            cur_enabled = false;
+        } else if let Some(cap) = mode_re.captures(line) {
+            cur_w = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            cur_h = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        } else if let Some(cap) = pos_re.captures(line) {
+            cur_x = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            cur_y = cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        } else if let Some(cap) = scale_re.captures(line) {
+            cur_scale = cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(1.0);
+        }
+    }
+
+    flush(
+        &mut monitors,
+        &mut cur_name,
+        cur_enabled,
+        cur_w,
+        cur_h,
+        cur_x,
+        cur_y,
+        cur_scale,
+    );
+    monitors
+}
+
 #[cfg(target_os = "linux")]
 pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
         if out.status.success() {
             let parsed = parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("wlr-randr").output() {
+        if out.status.success() {
+            let parsed = parse_wlr_randr_monitors(&String::from_utf8_lossy(&out.stdout));
             if !parsed.is_empty() {
                 return Ok(parsed);
             }
@@ -725,5 +832,30 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!((mons[0].width, mons[0].height, mons[0].x, mons[0].y), (2560, 1440, 0, 0));
         assert!(!mons[1].is_primary);
         assert_eq!((mons[1].width, mons[1].height, mons[1].x, mons[1].y), (1920, 1080, 2560, 180));
+    }
+
+    #[test]
+    fn parses_linux_wlr_randr_wayland_monitors() {
+        let sample = "\
+DP-1 \"Dell Inc. DELL U2723QE\"
+  Enabled: yes
+  Modes:
+    3840x2160 px, 60.000000 Hz (preferred, current)
+  Position: 0,0
+  Scale: 1.500000
+HDMI-A-1 \"LG Electronics\"
+  Enabled: yes
+  Modes:
+    1920x1080 px, 60.000000 Hz (current)
+  Position: 2560,0
+  Scale: 1.000000
+";
+        let mons = parse_wlr_randr_monitors(sample);
+        assert_eq!(mons.len(), 2);
+        assert!(mons[0].is_primary);
+        assert_eq!((mons[0].width, mons[0].height, mons[0].x, mons[0].y), (3840, 2160, 0, 0));
+        assert!((mons[0].scale_factor - 1.5).abs() < 0.01);
+        assert!(!mons[1].is_primary);
+        assert_eq!((mons[1].width, mons[1].height, mons[1].x, mons[1].y), (1920, 1080, 2560, 0));
     }
 }

@@ -4,6 +4,7 @@ import type {
   AgentStateSnapshot,
   AppSettings,
   ApprovalDecision,
+  CliPathStatus,
   DesktopObservation,
   DiagnosticLogEntry,
   DiscoveredLocalModel,
@@ -157,6 +158,9 @@ export const api = {
   clearDiagnosticLogs: () => invoke<void>("clear_diagnostic_logs"),
   exportDiagnosticLogs: () => invoke<string>("export_diagnostic_logs"),
   getSystemDiagnostics: () => invoke<SystemDiagnostics>("get_system_diagnostics"),
+  getCliPathStatus: () => invoke<CliPathStatus>("get_cli_path_status"),
+  installCliPath: () => invoke<CliPathStatus>("install_cli_path"),
+  uninstallCliPath: () => invoke<CliPathStatus>("uninstall_cli_path"),
 
   // Events
   onAgentState: (cb: (payload: AgentStateSnapshot) => void): Promise<UnlistenFn> =>

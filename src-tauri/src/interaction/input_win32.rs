@@ -359,19 +359,41 @@ pub async fn click_mouse(
         MouseButton::Middle => "2",
         MouseButton::Right => "3",
     };
-    let count = click_count.clamp(1, 3).to_string();
+    let ydo_code = match button {
+        MouseButton::Left => "0xC0",
+        MouseButton::Right => "0xC1",
+        MouseButton::Middle => "0xC2",
+    };
+    let count = click_count.clamp(1, 3);
+    let count_str = count.to_string();
     let ok = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("xdotool")
-            .args(["click", "--repeat", &count, "--delay", "60", btn])
+        if std::process::Command::new("xdotool")
+            .args(["click", "--repeat", &count_str, "--delay", "60", btn])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+        {
+            return true;
+        }
+        // Wayland fallback via ydotool
+        let mut ydo_ok = false;
+        for _ in 0..count {
+            ydo_ok = std::process::Command::new("ydotool")
+                .args(["click", ydo_code])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ydo_ok {
+                break;
+            }
+        }
+        ydo_ok
     })
     .await
     .map_err(|e| AppError::Interaction(e.to_string()))?;
     if !ok {
         return Err(AppError::Interaction(
-            "Linux mouse click requires 'xdotool' (install with: sudo apt install xdotool)".into(),
+            "Linux mouse click requires 'xdotool' (X11) or 'ydotool' (Wayland).".into(),
         ));
     }
     Ok(())
@@ -657,9 +679,16 @@ pub async fn type_text(
                 .map(|s| s.success())
                 .unwrap_or(false);
         if typed && press_enter {
-            let _ = std::process::Command::new("xdotool")
+            let enter_ok = std::process::Command::new("xdotool")
                 .args(["key", "--clearmodifiers", "Return"])
-                .status();
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !enter_ok {
+                let _ = std::process::Command::new("wtype")
+                    .args(["-k", "Return"])
+                    .status();
+            }
         }
         typed
     })
@@ -715,12 +744,17 @@ pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+            || std::process::Command::new("wtype")
+                .args(["-k", &sym])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
     })
     .await
     .map_err(|e| AppError::Interaction(e.to_string()))?;
     if !ok {
         return Err(AppError::Interaction(
-            "Linux key press requires 'xdotool' (X11).".into(),
+            "Linux key press requires 'xdotool' (X11) or 'wtype' (Wayland).".into(),
         ));
     }
     Ok(())
