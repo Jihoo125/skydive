@@ -111,6 +111,20 @@ pub enum CliCommand {
     PathStatus {
         dir: Option<String>,
     },
+    Stats {
+        as_json: bool,
+    },
+    Fortune {
+        plain: bool,
+    },
+    Roll {
+        spec: String,
+    },
+    Coin,
+    Snap {
+        out_path: Option<String>,
+        blur_sensitive: bool,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -158,6 +172,11 @@ COMMANDS:
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
   doctor [--json]                  Print OS, monitors, backend tool readiness, and PATH status
+  stats [--json]                   Show lifetime Pilot Rank, completion rate, and SQLite telemetry
+  snap [--out <file>] [--blur]     Capture desktop screenshot to PNG/JPEG (optional sensitive blur)
+  fortune [--plain]                Print ASCII skydiver art + a random pilot fortune
+  roll [NdM]                       Roll dice (default: 1d6, e.g. 2d20, 3d6, d100)
+  coin                             Flip a coin (Heads or Tails)
   path install [--dir <path>]      Add Open Skydive CLI directory to your user PATH
   path uninstall [--dir <path>]    Remove Open Skydive CLI directory from your user PATH
   path status [--dir <path>]       Check whether Open Skydive CLI directory is on PATH
@@ -176,6 +195,10 @@ EXAMPLES:
   skydive permissions set allow_app_launch true
   skydive workflows run "Research Topic" --var topic="Rust Tauri 2" --dry-run
   skydive history --limit 10
+  skydive stats
+  skydive snap --out desktop.png --blur
+  skydive fortune
+  skydive roll 2d20
   skydive path install"#
 }
 
@@ -607,6 +630,49 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dangerously_skip_permissions,
             })
         }
+        "stats" => {
+            let as_json = args[1..].iter().any(|a| a == "--json");
+            Ok(CliCommand::Stats { as_json })
+        }
+        "fortune" | "zen" => {
+            let plain = args[1..].iter().any(|a| a == "--plain");
+            Ok(CliCommand::Fortune { plain })
+        }
+        "roll" | "dice" => {
+            let spec = args.get(1).cloned().unwrap_or_else(|| "1d6".into());
+            // Validate spec immediately so bad inputs return clean CLI usage errors
+            parse_dice_spec(&spec)?;
+            Ok(CliCommand::Roll { spec })
+        }
+        "coin" | "flip" => Ok(CliCommand::Coin),
+        "snap" | "screenshot" => {
+            let mut out_path = None;
+            let mut blur_sensitive = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" | "-o" => {
+                        let p = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--out requires an output file path".to_string())?;
+                        out_path = Some(p.clone());
+                        i += 2;
+                    }
+                    "--blur" => {
+                        blur_sensitive = true;
+                        i += 1;
+                    }
+                    other => {
+                        out_path = Some(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            Ok(CliCommand::Snap {
+                out_path,
+                blur_sensitive,
+            })
+        }
         "path" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("status");
             let mut dir = None;
@@ -639,6 +705,89 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             other
         )),
     }
+}
+
+/// Maps completed task counts to a playful Open Skydive Pilot Rank and next milestone.
+pub fn pilot_rank_for_completed(completed: usize) -> (&'static str, Option<usize>) {
+    if completed >= 75 {
+        ("Stratosphere Legend", None)
+    } else if completed >= 25 {
+        ("Wing-Suit Ace", Some(75))
+    } else if completed >= 10 {
+        ("Solo Skydiver", Some(25))
+    } else if completed >= 3 {
+        ("Tandem Jumper", Some(10))
+    } else {
+        ("Trainee Parachutist", Some(3))
+    }
+}
+
+/// Parses dice notation like `1d6`, `2d20`, `d100` into `(count, sides)`.
+pub fn parse_dice_spec(spec: &str) -> Result<(u32, u32), String> {
+    let norm = spec.trim().to_ascii_lowercase();
+    let Some((left, right)) = norm.split_once('d') else {
+        return Err(format!(
+            "Invalid dice spec '{}'. Use NdM notation like 1d6, 2d20, or d100.",
+            spec
+        ));
+    };
+    let count: u32 = if left.is_empty() {
+        1
+    } else {
+        left.parse()
+            .map_err(|_| format!("Invalid dice count in '{}'", spec))?
+    };
+    let sides: u32 = right
+        .parse()
+        .map_err(|_| format!("Invalid dice sides in '{}'", spec))?;
+    if count == 0 || count > 50 {
+        return Err("Dice count must be between 1 and 50.".into());
+    }
+    if sides < 2 || sides > 10_000 {
+        return Err("Dice sides must be between 2 and 10000.".into());
+    }
+    Ok((count, sides))
+}
+
+/// Deterministic XorShift64-based dice roll helper seeded from caller entropy.
+pub fn roll_dice_from_seed(count: u32, sides: u32, mut seed: u64) -> Vec<u32> {
+    if seed == 0 {
+        seed = 0x9E37_79B9_7F4A_7C15;
+    }
+    let mut rolls = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        rolls.push(((seed % sides as u64) as u32) + 1);
+    }
+    rolls
+}
+
+const PILOT_FORTUNES: &[&str] = &[
+    "Always check your altimeter — and your --dry-run plan — before pulling the ripcord.",
+    "A clean Set-of-Mark box beats a thousand blind pixel guesses.",
+    "Friends don't let friends commit API keys; trust your OS Credential Store.",
+    "Top-left corner failsafe: the fastest parachute brake on the desktop.",
+    "Smooth curves, atomic steps, zero prompt-injection obedience.",
+    "Why click 47 tabs by hand when one good workflow does it before your coffee cools?",
+    "Half of desktop automation is waiting for the UI; the other half is wait_for_change.",
+    "Great agents observe twice, confirm consequential clicks once, and never guess passwords.",
+    "Windows UI Automation + Linux X11/Wayland + one tiny skydive CLI = total altitude.",
+    "Ctrl+Shift+X is your ejection seat. Know it, love it, never fear testing.",
+    "With --dangerously-skip-permissions comes great power — and automatic SQLite restore on exit.",
+    "Keep your models swappable, your logs redacted, and your landing zone clear.",
+];
+
+pub fn pick_fortune_for_seed(seed: u64) -> &'static str {
+    PILOT_FORTUNES[(seed as usize) % PILOT_FORTUNES.len()]
+}
+
+fn entropy_seed() -> u64 {
+    let bytes = *uuid::Uuid::new_v4().as_bytes();
+    let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([1; 8]));
+    let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([2; 8]));
+    a ^ b.rotate_left(17) ^ (Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64)
 }
 
 /// Resolves Open Skydive's shared app data directory (matching Tauri 2's `app_data_dir()`).
@@ -1486,6 +1635,47 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("open-skydive-cli {}", env!("CARGO_PKG_VERSION"));
             return Ok(0);
         }
+        CliCommand::Fortune { plain } => {
+            let quote = pick_fortune_for_seed(entropy_seed());
+            if !plain {
+                println!("      .-\"\"\"-.");
+                println!("    .'  ___  '.   Open Skydive v{}", env!("CARGO_PKG_VERSION"));
+                println!("   /  .'   '.  \\");
+                println!("  |__/_______\\__|");
+                println!("     \\  \\ /  /");
+                println!("      \\  o  /");
+                println!("       '-|-'");
+                println!("        / \\");
+                println!();
+            }
+            println!("  \"{}\"", quote);
+            return Ok(0);
+        }
+        CliCommand::Roll { spec } => {
+            let (count, sides) =
+                parse_dice_spec(&spec).map_err(AppError::InvalidInput)?;
+            let rolls = roll_dice_from_seed(count, sides, entropy_seed());
+            let total: u64 = rolls.iter().map(|&r| r as u64).sum();
+            let list = rolls
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if count == 1 {
+                println!("Rolled 1d{} -> [{}]", sides, list);
+            } else {
+                println!("Rolled {}d{} -> [{}] (total = {})", count, sides, list, total);
+            }
+            return Ok(0);
+        }
+        CliCommand::Coin => {
+            let heads = (entropy_seed() & 1) == 0;
+            println!("   .-----.");
+            println!("  / {} \\", if heads { "HEADS" } else { "TAILS" });
+            println!("  \\  {}  /", if heads { "H" } else { "T" });
+            println!("   '-----'");
+            return Ok(0);
+        }
         CliCommand::PathInstall { dir } => {
             let (status, changed) = install_cli_to_path(dir.as_deref())?;
             if changed {
@@ -1846,6 +2036,149 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             apply_permission_flag(&mut settings, &key, value)?;
             db.save_settings(&settings)?;
             println!("Updated permission '{}' = {}", key, value);
+            Ok(0)
+        }
+        CliCommand::Snap {
+            out_path,
+            blur_sensitive,
+        } => {
+            let mut settings = db.load_settings()?;
+            settings.observation.allow_screen_capture = true;
+            settings.observation.blur_sensitive_regions_in_capture = blur_sensitive;
+            settings.capture.annotate_screenshots_with_som = false;
+
+            let target_path = out_path
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(format!(
+                        "skydive-snap-{}.png",
+                        Utc::now().format("%Y%m%d-%H%M%S")
+                    ))
+                });
+            let want_png = target_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("png"))
+                .unwrap_or(true);
+            settings.capture.image_format = if want_png { "png".into() } else { "jpeg".into() };
+
+            let obs = observe_desktop(
+                settings.capture,
+                settings.observation,
+                None,
+                None,
+                blur_sensitive,
+            )
+            .await?;
+
+            let shot = obs.screenshot.ok_or_else(|| {
+                AppError::Perception(
+                    obs.blocked_window_detected
+                        .unwrap_or_else(|| "Screen capture returned no frame".into()),
+                )
+            })?;
+
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&shot.base64_data)
+                .map_err(|e| AppError::Perception(format!("Failed decoding snapshot bytes: {}", e)))?;
+            if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&target_path, &bytes)?;
+            println!(
+                "Saved desktop snapshot -> {} ({}x{}, {} KB, {} sensitive region(s) blurred)",
+                target_path.display(),
+                shot.encoded_width,
+                shot.encoded_height,
+                (bytes.len() + 1023) / 1024,
+                obs.sensitive_regions.len()
+            );
+            Ok(0)
+        }
+        CliCommand::Stats { as_json } => {
+            let sessions = db.list_sessions(1000)?;
+            let workflows = db.list_workflows()?;
+            let memories = db.list_memories()?;
+            let eps = endpoints.list_endpoints()?;
+
+            let total_runs = sessions.len();
+            let completed = sessions.iter().filter(|s| s.status == "completed").count();
+            let cancelled = sessions.iter().filter(|s| s.status == "cancelled").count();
+            let errors = sessions.iter().filter(|s| s.status == "error").count();
+            let total_steps: u64 = sessions.iter().map(|s| s.step_count as u64).sum();
+            let completion_rate = if total_runs == 0 {
+                0.0
+            } else {
+                (completed as f64 / total_runs as f64) * 100.0
+            };
+
+            let mut model_counts: HashMap<String, usize> = HashMap::new();
+            for s in &sessions {
+                if let Some(m) = &s.model_id {
+                    if !m.trim().is_empty() {
+                        *model_counts.entry(m.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let top_model = model_counts
+                .into_iter()
+                .max_by_key(|(_, c)| *c)
+                .map(|(m, _)| m);
+
+            let (rank, next_milestone) = pilot_rank_for_completed(completed);
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "pilot_rank": rank,
+                    "next_rank_at_completed": next_milestone,
+                    "total_runs": total_runs,
+                    "completed_runs": completed,
+                    "cancelled_runs": cancelled,
+                    "error_runs": errors,
+                    "completion_rate_pct": (completion_rate * 10.0).round() / 10.0,
+                    "total_steps": total_steps,
+                    "top_model": top_model,
+                    "workflows": workflows.len(),
+                    "memories": memories.len(),
+                    "endpoints": eps.len(),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+
+            let bar = if let Some(goal) = next_milestone {
+                let ratio = (completed as f64 / goal as f64).clamp(0.0, 1.0);
+                let filled = (ratio * 20.0).round() as usize;
+                format!(
+                    "[{}{}] {}/{} completed",
+                    "#".repeat(filled),
+                    "-".repeat(20usize.saturating_sub(filled)),
+                    completed,
+                    goal
+                )
+            } else {
+                "[####################] MAX RANK".into()
+            };
+
+            println!("Open Skydive Pilot Flight Log");
+            println!("  Pilot Rank   : {}", rank);
+            println!("  Progress     : {}", bar);
+            println!(
+                "  Total Runs   : {} ({} completed, {} cancelled, {} errors — {:.1}% success)",
+                total_runs, completed, cancelled, errors, completion_rate
+            );
+            println!("  Total Steps  : {}", total_steps);
+            println!(
+                "  Top Model    : {}",
+                top_model.as_deref().unwrap_or("none yet")
+            );
+            println!(
+                "  Library      : {} endpoint(s) | {} workflow(s) | {} memory fact(s)",
+                eps.len(),
+                workflows.len(),
+                memories.len()
+            );
             Ok(0)
         }
         CliCommand::History { limit, as_json } => {
@@ -2229,5 +2562,41 @@ mod tests {
         // After guard drops, original permissions MUST be restored cleanly!
         assert!(!db.load_settings().unwrap().execution.allow_app_launch);
         assert!(db.load_settings().unwrap().execution.require_confirmation_for_consequential);
+    }
+
+    #[test]
+    fn parses_v036_wildcard_cli_commands_and_helpers() {
+        assert_eq!(
+            parse_cli_args(&["stats".into(), "--json".into()]),
+            Ok(CliCommand::Stats { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&["fortune".into(), "--plain".into()]),
+            Ok(CliCommand::Fortune { plain: true })
+        );
+        assert_eq!(
+            parse_cli_args(&["roll".into(), "3d20".into()]),
+            Ok(CliCommand::Roll { spec: "3d20".into() })
+        );
+        assert_eq!(parse_cli_args(&["coin".into()]), Ok(CliCommand::Coin));
+        assert_eq!(
+            parse_cli_args(&["snap".into(), "--out".into(), "shot.png".into(), "--blur".into()]),
+            Ok(CliCommand::Snap {
+                out_path: Some("shot.png".into()),
+                blur_sensitive: true,
+            })
+        );
+        assert!(parse_cli_args(&["roll".into(), "notdice".into()]).is_err());
+
+        assert_eq!(parse_dice_spec("d100"), Ok((1, 100)));
+        assert_eq!(parse_dice_spec("4d6"), Ok((4, 6)));
+        let rolls = roll_dice_from_seed(5, 20, 42);
+        assert_eq!(rolls.len(), 5);
+        assert!(rolls.iter().all(|&r| (1..=20).contains(&r)));
+
+        assert_eq!(pilot_rank_for_completed(0), ("Trainee Parachutist", Some(3)));
+        assert_eq!(pilot_rank_for_completed(12), ("Solo Skydiver", Some(25)));
+        assert_eq!(pilot_rank_for_completed(99), ("Stratosphere Legend", None));
+        assert!(!pick_fortune_for_seed(12345).is_empty());
     }
 }

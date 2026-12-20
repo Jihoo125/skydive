@@ -20,7 +20,18 @@ import { CommandPalette, type PaletteCommand } from "@/components/CommandPalette
 import { DesktopVisualizer } from "@/components/DesktopVisualizer";
 import { SettingsModal, type SettingsTab } from "@/components/SettingsModal";
 import { WorkflowsModal } from "@/components/WorkflowsModal";
-import { playAttentionChime } from "@/utils/chimes";
+import {
+  playAttentionChime,
+  playCelebrationFanfare,
+  playDiceRollBlip,
+} from "@/utils/chimes";
+import {
+  CONFETTI_COLORS,
+  KONAMI_SEQUENCE,
+  computePilotRank,
+  pickRandomPrompt,
+  rollDiceNotation,
+} from "@/utils/fun";
 import { VoiceController, type VoiceState } from "@/voice/voiceEngine";
 import type {
   AgentStateSnapshot,
@@ -182,6 +193,9 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [partyMode, setPartyMode] = useState(false);
+  const [confettiBurstId, setConfettiBurstId] = useState(0);
+  const konamiPosRef = useRef(0);
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(
     null
   );
@@ -206,6 +220,67 @@ export const App: React.FC = () => {
     const id = window.setTimeout(() => setToast(null), 4200);
     return () => window.clearTimeout(id);
   }, [toast]);
+
+  const triggerConfetti = useCallback(
+    (playFanfare = true) => {
+      if (!settingsRef.current.appearance.reduce_motion) {
+        setConfettiBurstId((n) => n + 1);
+      }
+      if (playFanfare && settingsRef.current.appearance.play_attention_chimes !== false) {
+        playCelebrationFanfare();
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (confettiBurstId === 0) return;
+    const id = window.setTimeout(() => setConfettiBurstId(0), 2300);
+    return () => window.clearTimeout(id);
+  }, [confettiBurstId]);
+
+  const handleSurpriseMe = useCallback(() => {
+    const next = pickRandomPrompt(instruction);
+    setInstruction(next);
+    if (settingsRef.current.appearance.play_attention_chimes !== false) {
+      playDiceRollBlip();
+    }
+    notify("Rolled a random prompt idea — press Enter to run or edit it!", "info");
+  }, [instruction, notify]);
+
+  const handleShowPilotStats = useCallback(() => {
+    const total = sessions.length;
+    const completed = sessions.filter((s) => s.status === "completed").length;
+    const steps = sessions.reduce((acc, s) => acc + (s.step_count || 0), 0);
+    const { rank, nextAt } = computePilotRank(completed);
+    const progress = nextAt ? `${completed}/${nextAt} to next rank` : "MAX RANK";
+    notify(
+      `Pilot Rank: ${rank} (${progress}) • ${total} runs • ${steps} total steps`,
+      "success"
+    );
+  }, [sessions, notify]);
+
+  // Konami code Easter egg: ↑ ↑ ↓ ↓ ← → ← → B A
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      const expected = KONAMI_SEQUENCE[konamiPosRef.current];
+      if (e.key === expected || e.key.toLowerCase() === expected.toLowerCase()) {
+        konamiPosRef.current += 1;
+        if (konamiPosRef.current === KONAMI_SEQUENCE.length) {
+          konamiPosRef.current = 0;
+          setPartyMode((prev) => !prev);
+          triggerConfetti(true);
+          notify("Konami Code unlocked! Party Mode & Confetti activated!", "success");
+        }
+      } else {
+        konamiPosRef.current = e.key === KONAMI_SEQUENCE[0] ? 1 : 0;
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [triggerConfetti, notify]);
 
   // Voice controller lifecycle
   const voiceCtrlRef = useRef<VoiceController | null>(null);
@@ -544,10 +619,58 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (cmd === "/surprise" || cmd === "/dice") {
+        handleSurpriseMe();
+        return;
+      }
+      if (cmd === "/stats" || cmd === "/rank") {
+        setInstruction("");
+        handleShowPilotStats();
+        return;
+      }
+      if (cmd === "/confetti") {
+        setInstruction("");
+        triggerConfetti(true);
+        notify("Confetti deployed!", "success");
+        return;
+      }
+      if (cmd === "/party") {
+        setInstruction("");
+        setPartyMode((prev) => {
+          const next = !prev;
+          if (next) triggerConfetti(true);
+          notify(`Party Mode ${next ? "ON — enjoy the neon shimmer!" : "OFF"}`, "info");
+          return next;
+        });
+        return;
+      }
+      if (cmd === "/roll") {
+        setInstruction("");
+        const res = rollDiceNotation(arg || "1d6");
+        if (!res) {
+          notify("Usage: /roll [NdM] (e.g. /roll 2d20 or /roll d100)", "error");
+          return;
+        }
+        if (settings.appearance.play_attention_chimes !== false) playDiceRollBlip();
+        notify(
+          res.count === 1
+            ? `Rolled 1d${res.sides} -> ${res.total}`
+            : `Rolled ${res.count}d${res.sides} -> [${res.rolls.join(", ")}] = ${res.total}`,
+          "success"
+        );
+        return;
+      }
+      if (cmd === "/coin" || cmd === "/flip") {
+        setInstruction("");
+        const face = Math.random() < 0.5 ? "HEADS" : "TAILS";
+        if (settings.appearance.play_attention_chimes !== false) playDiceRollBlip();
+        notify(`Coin flip -> ${face}`, "success");
+        return;
+      }
       if (cmd === "/help") {
         setInstruction("");
         notify(
-          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clearqueue, /memory <fact>, /clear • Press Ctrl+P for Command Palette.",
+          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clearqueue, /memory <fact>, /surprise, /stats, /roll [NdM], /coin, /party, /confetti, /clear • Ctrl+P Palette.",
           "info"
         );
         return;
@@ -904,6 +1027,40 @@ export const App: React.FC = () => {
         label: "Open Saved Workflows & Templates",
         run: () => setWorkflowsOpen(true),
       },
+      {
+        id: "act-surprise",
+        group: "Fun",
+        label: "Surprise Me! Roll a Random Prompt Idea",
+        hint: "/surprise",
+        run: handleSurpriseMe,
+      },
+      {
+        id: "act-stats",
+        group: "Fun",
+        label: "Show Pilot Rank & Lifetime Flight Stats",
+        hint: "/stats",
+        run: handleShowPilotStats,
+      },
+      {
+        id: "act-party",
+        group: "Fun",
+        label: `Toggle Party Mode Shimmer (${partyMode ? "ON" : "OFF"})`,
+        hint: "/party",
+        run: () => {
+          setPartyMode((prev) => {
+            const next = !prev;
+            if (next) triggerConfetti(true);
+            return next;
+          });
+        },
+      },
+      {
+        id: "act-confetti",
+        group: "Fun",
+        label: "Launch Celebration Confetti Burst",
+        hint: "/confetti",
+        run: () => triggerConfetti(true),
+      },
     ];
 
     const settingsSections: Array<[SettingsTab, string]> = [
@@ -962,7 +1119,20 @@ export const App: React.FC = () => {
     }
 
     return list;
-  }, [endpoints, workflows, settings, miniMode, resolvedTheme, toggleMiniMode, refreshEndpoints, notify]);
+  }, [
+    endpoints,
+    workflows,
+    settings,
+    miniMode,
+    resolvedTheme,
+    toggleMiniMode,
+    refreshEndpoints,
+    notify,
+    partyMode,
+    handleSurpriseMe,
+    handleShowPilotStats,
+    triggerConfetti,
+  ]);
 
   return (
     <div
@@ -976,7 +1146,7 @@ export const App: React.FC = () => {
           <img className="brand-logo" src="/logo.svg" alt="Open Skydive logo" />
           <div>
             <div className="brand-title">Open Skydive</div>
-            <div className="brand-subtitle">Open-Source Windows AI Desktop Agent</div>
+            <div className="brand-subtitle">Open-Source AI Desktop Agent</div>
           </div>
         </div>
 
@@ -1169,6 +1339,8 @@ export const App: React.FC = () => {
           }
           onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
           onOpenWorkflows={() => setWorkflowsOpen(true)}
+          onSurpriseMe={handleSurpriseMe}
+          partyMode={partyMode}
           voiceState={voiceState}
           voiceLevel={voiceLevel}
           interimTranscript={interimTranscript}
@@ -1384,6 +1556,36 @@ export const App: React.FC = () => {
         onNotify={notify}
         onTestSpeak={(sample, voiceCfg) => void voiceCtrlRef.current?.speak(sample, voiceCfg)}
       />
+
+      {confettiBurstId > 0 && (
+        <div
+          key={confettiBurstId}
+          className="confetti-layer"
+          aria-hidden="true"
+          data-testid="confetti-layer"
+        >
+          {Array.from({ length: 28 }).map((_, idx) => {
+            const left = ((idx * 37) % 96) + 2;
+            const delay = (idx % 7) * 0.06;
+            const dur = 1.45 + (idx % 5) * 0.18;
+            const drift = ((idx % 2 === 0 ? 1 : -1) * (20 + (idx % 4) * 18));
+            const color = CONFETTI_COLORS[idx % CONFETTI_COLORS.length];
+            return (
+              <span
+                key={idx}
+                className="confetti-piece"
+                style={{
+                  left: `${left}%`,
+                  backgroundColor: color,
+                  animationDelay: `${delay}s`,
+                  ["--confetti-dur" as string]: `${dur}s`,
+                  ["--confetti-drift" as string]: `${drift}px`,
+                }}
+              />
+            );
+          })}
+        </div>
+      )}
 
       {toast && (
         <div className={`toast ${toast.kind}`} role="status">

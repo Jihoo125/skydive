@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   Compass,
+  Dices,
   FlaskConical,
   ListPlus,
   Mic,
@@ -48,6 +49,8 @@ interface CommandBarProps {
   onToggleStepByStep?: (enabled: boolean) => void;
   onRunWorkflow: (wf: WorkflowRecord) => void;
   onOpenWorkflows: () => void;
+  onSurpriseMe?: () => void;
+  partyMode?: boolean;
   voiceState: VoiceState;
   voiceLevel: number;
   interimTranscript: string;
@@ -123,6 +126,8 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onToggleStepByStep,
   onRunWorkflow,
   onOpenWorkflows,
+  onSurpriseMe,
+  partyMode = false,
   voiceState,
   voiceLevel,
   interimTranscript,
@@ -176,7 +181,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
 
   return (
     <section
-      className={`command-card ${isRunning ? "running" : ""}`}
+      className={`command-card ${isRunning ? "running" : ""} ${partyMode ? "party-mode" : ""}`}
       aria-label="Floating Command Interface"
     >
       <div className="command-input-row">
@@ -342,6 +347,17 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                   <option value={5}>5s delay</option>
                   <option value={10}>10s delay</option>
                 </select>
+              )}
+              {!miniMode && onSurpriseMe && (
+                <button
+                  type="button"
+                  className="btn btn-icon"
+                  onClick={onSurpriseMe}
+                  title="Surprise Me! Fill a random desktop prompt idea (/surprise)"
+                  aria-label="Surprise me with a random prompt"
+                >
+                  <Dices size={16} />
+                </button>
               )}
               <button
                 type="button"

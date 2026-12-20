@@ -1776,4 +1776,48 @@ describe("Open Skydive Frontend", () => {
       expect(screen.getByText("On PATH")).toBeInTheDocument();
     });
   });
+
+  it("rolls random prompts with Surprise Me button and supports /confetti, /party, /roll, and /stats", async () => {
+    const { computePilotRank, pickRandomPrompt, rollDiceNotation, SURPRISE_PROMPTS } = await import(
+      "@/utils/fun"
+    );
+
+    const first = pickRandomPrompt();
+    expect(SURPRISE_PROMPTS).toContain(first);
+    expect(pickRandomPrompt(first)).not.toBe(first);
+    expect(computePilotRank(0).rank).toBe("Trainee Parachutist");
+    expect(computePilotRank(30).rank).toBe("Wing-Suit Ace");
+    const rolled = rollDiceNotation("3d6");
+    expect(rolled).not.toBeNull();
+    expect(rolled!.rolls).toHaveLength(3);
+    expect(rolled!.total).toBeGreaterThanOrEqual(3);
+    expect(rolled!.total).toBeLessThanOrEqual(18);
+
+    render(<App />);
+    const diceBtn = await screen.findByRole("button", {
+      name: /Surprise me with a random prompt/i,
+    });
+    fireEvent.click(diceBtn);
+
+    const input = screen.getByLabelText("Desktop agent instruction") as HTMLTextAreaElement;
+    expect(SURPRISE_PROMPTS).toContain(input.value);
+
+    // Trigger /confetti and verify confetti layer mounts
+    fireEvent.change(input, { target: { value: "/confetti" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByTestId("confetti-layer")).toBeInTheDocument();
+
+    // Trigger /party and verify command card activates party-mode class
+    fireEvent.change(input, { target: { value: "/party" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => {
+      const cmdCard = screen.getByLabelText("Floating Command Interface");
+      expect(cmdCard.className).toContain("party-mode");
+    });
+
+    // Trigger /roll 2d20
+    fireEvent.change(input, { target: { value: "/roll 2d20" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText(/Rolled 2d20 ->/i)).toBeInTheDocument();
+  });
 });
