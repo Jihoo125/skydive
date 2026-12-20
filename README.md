@@ -11,6 +11,17 @@ Open Skydive lets you observe, understand, and control your Windows desktop usin
 
 ---
 
+## Demo
+
+Prompt: *"open a terminal and install and run neofetch"* — running on Windows 11 with a custom OpenAI-compatible endpoint. In this clip, Open Skydive automatically blocks direct shell execution via its safety engine, adapts by opening Ubuntu (WSL2) inside Windows Terminal, prompts the user interactively for `sudo` confirmation (blurred for privacy), installs `neofetch`, and executes it while displaying the live HUD overlay.
+
+[![Watch Open Skydive Demo](assets/demo-poster.png)](https://github.com/Jihoo125/skydive/blob/main/assets/demo.mp4)
+
+- **[Watch demo video (`assets/demo.mp4`, 9.2 MB)](assets/demo.mp4)**
+- **[Direct download from Release v0.1.0 (`open-skydive-demo.mp4`)](https://github.com/Jihoo125/skydive/releases/download/v0.1.0/open-skydive-demo.mp4)**
+
+---
+
 ## Key Features
 
 - **Provider-Independent Custom AI Endpoint Manager**

@@ -36,6 +36,7 @@ secrets/
 assets/*.mp4
 assets/*.mov
 assets/*.mkv
+!assets/demo.mp4
 
 # Editor / OS
 .vscode/*
