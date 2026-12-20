@@ -106,6 +106,7 @@ export const api = {
   stopAgentTask: () => invoke<void>("stop_agent_task"),
   pauseAgentTask: () => invoke<void>("pause_agent_task"),
   resumeAgentTask: () => invoke<void>("resume_agent_task"),
+  stepOnceAgentTask: () => invoke<void>("step_once_agent_task"),
   resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
     invoke<void>("resolve_approval", { approvalId, decision }),
   replyToAgent: (reply: string, isSensitive = false) =>
@@ -125,6 +126,8 @@ export const api = {
     invoke<TaskSessionRecord[]>("list_task_sessions", { limit }),
   listSessionEvents: (sessionId: string) =>
     invoke<TaskEventRecord[]>("list_session_events", { sessionId }),
+  deleteTaskSession: (sessionId: string) =>
+    invoke<boolean>("delete_task_session", { sessionId }),
   clearTaskHistory: () => invoke<void>("clear_task_history"),
   listDiagnosticLogs: (limit = 200, level?: string) =>
     invoke<DiagnosticLogEntry[]>("list_diagnostic_logs", { limit, level }),
@@ -145,4 +148,6 @@ export const api = {
     listen<OverlayUpdatePayload>("overlay://update", (e) => cb(e.payload)),
   onToggleMiniMode: (cb: () => void): Promise<UnlistenFn> =>
     listen("ui://toggle-mini-mode", () => cb()),
+  onToggleVoice: (cb: () => void): Promise<UnlistenFn> =>
+    listen("ui://toggle-voice", () => cb()),
 };

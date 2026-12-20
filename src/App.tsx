@@ -131,6 +131,9 @@ const DEFAULT_SETTINGS: AppSettings = {
     stream_responses: true,
     auto_hide_window_during_capture: false,
     dry_run_mode: false,
+    step_by_step_mode: false,
+    corner_failsafe_enabled: true,
+    custom_instructions: "",
   },
 };
 
@@ -178,6 +181,8 @@ export const App: React.FC = () => {
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const voiceStateRef = useRef(voiceState);
+  voiceStateRef.current = voiceState;
   const lastSpokenSessionRef = useRef<string | null>(null);
 
   const notify = useCallback((msg: string, kind: "info" | "success" | "error" = "info") => {
@@ -305,10 +310,21 @@ export const App: React.FC = () => {
         const u6 = await api.onToggleMiniMode(() => {
           toggleMiniMode();
         });
+        const u7 = await api.onToggleVoice(() => {
+          const curVoice = settingsRef.current.voice;
+          if (!curVoice.enabled) return;
+          if (voiceStateRef.current === "listening") {
+            void voiceCtrlRef.current?.stopAndTranscribe();
+          } else if (voiceStateRef.current === "idle") {
+            void voiceCtrlRef.current?.startListening(curVoice);
+          } else {
+            voiceCtrlRef.current?.interrupt();
+          }
+        });
         if (mounted) {
-          unlisteners = [u1, u2, u3, u4, u5, u6];
+          unlisteners = [u1, u2, u3, u4, u5, u6, u7];
         } else {
-          [u1, u2, u3, u4, u5, u6].forEach((fn) => fn());
+          [u1, u2, u3, u4, u5, u6, u7].forEach((fn) => fn());
         }
       } catch {
         // Running inside non-Tauri browser/jsdom test context
@@ -459,6 +475,62 @@ export const App: React.FC = () => {
   const handleResumeTask = async () => {
     try {
       await api.resumeAgentTask();
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleStepOnceTask = async () => {
+    try {
+      await api.stepOnceAgentTask();
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleCopyResult = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify("Copied task result to clipboard.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleSaveAsWorkflow = async (promptText: string) => {
+    const clean = promptText.trim();
+    if (!clean) return;
+    const title = clean.length > 42 ? `${clean.slice(0, 42)}…` : clean;
+    const now = new Date().toISOString();
+    try {
+      await api.upsertWorkflow({
+        id: "",
+        name: title,
+        description: "Saved from task history",
+        instruction: clean,
+        category: "Custom",
+        endpoint_id: activeEndpointId || null,
+        pinned: true,
+        run_count: 0,
+        created_at: now,
+        updated_at: now,
+      });
+      await refreshWorkflows();
+      notify(`Saved "${title}" to Workflows.`, "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await api.deleteTaskSession(sessionId);
+      if (selectedHistoryId === sessionId) {
+        setSelectedHistoryId(null);
+        setHistoryEvents([]);
+      }
+      await refreshSessions();
+      notify("Deleted task session from history.", "info");
     } catch (err) {
       notify(formatError(err), "error");
     }
@@ -707,6 +779,7 @@ export const App: React.FC = () => {
           onStop={() => void handleStopTask()}
           onPause={() => void handlePauseTask()}
           onResume={() => void handleResumeTask()}
+          onStepOnce={() => void handleStepOnceTask()}
           agentState={agentState}
           settings={settings}
           hasEndpoint={endpoints.length > 0}
@@ -722,6 +795,12 @@ export const App: React.FC = () => {
             void handleSaveSettings({
               ...settings,
               agent: { ...settings.agent, dry_run_mode: enabled },
+            })
+          }
+          onToggleStepByStep={(enabled) =>
+            void handleSaveSettings({
+              ...settings,
+              agent: { ...settings.agent, step_by_step_mode: enabled },
             })
           }
           onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
@@ -841,6 +920,13 @@ export const App: React.FC = () => {
               onReplyToQuestion={(ans, isSens) => void handleReplyToQuestion(ans, isSens)}
               onReplyWithVault={(entryId) => void handleReplyWithVault(entryId)}
               onExportMarkdown={(sid) => void handleExportMarkdown(sid)}
+              onCopyResult={(txt) => void handleCopyResult(txt)}
+              onRerunInstruction={(instr) => {
+                setInstruction(instr);
+                document.getElementById("skydive-command-input")?.focus();
+              }}
+              onSaveAsWorkflow={(instr) => void handleSaveAsWorkflow(instr)}
+              onDeleteSession={(sid) => void handleDeleteSession(sid)}
               onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
               selectedHistoryId={selectedHistoryId}
               historyEvents={historyEvents}

@@ -360,6 +360,9 @@ pub struct AgentSettings {
     pub stream_responses: bool,
     pub auto_hide_window_during_capture: bool,
     pub dry_run_mode: bool,
+    pub step_by_step_mode: bool,
+    pub corner_failsafe_enabled: bool,
+    pub custom_instructions: String,
 }
 
 impl Default for AgentSettings {
@@ -372,6 +375,9 @@ impl Default for AgentSettings {
             stream_responses: true,
             auto_hide_window_during_capture: false,
             dry_run_mode: false,
+            step_by_step_mode: false,
+            corner_failsafe_enabled: true,
+            custom_instructions: String::new(),
         }
     }
 }

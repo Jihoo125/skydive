@@ -150,6 +150,9 @@ export interface AgentSettings {
   stream_responses: boolean;
   auto_hide_window_during_capture: boolean;
   dry_run_mode?: boolean;
+  step_by_step_mode?: boolean;
+  corner_failsafe_enabled?: boolean;
+  custom_instructions?: string;
 }
 
 export interface AppSettings {

@@ -101,6 +101,22 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    WindowAction {
+        operation: String,
+        #[serde(default)]
+        hwnd: Option<isize>,
+        #[serde(default)]
+        title_contains: Option<String>,
+        #[serde(default)]
+        process_name: Option<String>,
+        #[serde(default)]
+        description: String,
+    },
+    OpenUrl {
+        url: String,
+        #[serde(default)]
+        description: String,
+    },
     LaunchApp {
         executable: String,
         #[serde(default)]
@@ -251,6 +267,33 @@ impl ProposedAction {
                             .or(process_name.as_deref())
                             .unwrap_or("target")
                     )
+                }
+            }
+            ProposedAction::WindowAction {
+                operation,
+                title_contains,
+                process_name,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!(
+                        "Window {} ({})",
+                        operation,
+                        title_contains
+                            .as_deref()
+                            .or(process_name.as_deref())
+                            .unwrap_or("active window")
+                    )
+                }
+            }
+            ProposedAction::OpenUrl { url, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Open URL {}", url)
                 }
             }
             ProposedAction::LaunchApp {

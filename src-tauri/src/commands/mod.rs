@@ -17,7 +17,7 @@ use crate::vault::CredentialVault;
 use crate::voice::{SpeechSynthesisResult, TranscriptionResult, VoiceService};
 use chrono::Utc;
 use serde::Serialize;
-use tauri::{AppHandle, LogicalSize, Manager, State};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio_util::sync::CancellationToken;
 
@@ -86,8 +86,8 @@ pub fn save_settings(
     state.db.save_settings(&settings)?;
     settings.voice.has_voice_api_key = state.voice.has_voice_api_key();
 
-    // Re-register global emergency stop shortcut if changed
-    if prev.shortcuts.global_stop_shortcut != settings.shortcuts.global_stop_shortcut {
+    // Re-register global shortcuts whenever any configured shortcut changes
+    if prev.shortcuts != settings.shortcuts {
         let _ = register_global_shortcuts(&app, &settings);
     }
 
@@ -502,6 +502,11 @@ pub fn resume_agent_task(state: State<'_, AppState>) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn step_once_agent_task(state: State<'_, AppState>) -> AppResult<()> {
+    state.orchestrator.step_once()
+}
+
+#[tauri::command]
 pub fn resolve_approval(
     state: State<'_, AppState>,
     approval_id: String,
@@ -572,6 +577,15 @@ pub fn list_session_events(
     session_id: String,
 ) -> AppResult<Vec<TaskEventRecord>> {
     state.db.list_session_events(&session_id)
+}
+
+#[tauri::command]
+pub fn delete_task_session(state: State<'_, AppState>, session_id: String) -> AppResult<bool> {
+    let deleted = state.db.delete_session(&session_id)?;
+    if deleted {
+        state.logger.info("history", format!("Deleted task session {}", session_id));
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -651,13 +665,30 @@ pub fn register_global_shortcuts(app: &AppHandle, settings: &AppSettings) -> App
         let _ = gs.on_shortcut(toggle_shortcut.as_str(), move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 if let Some(win) = app_for_toggle.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) {
-                        let _ = win.set_focus();
+                    let visible = win.is_visible().unwrap_or(false);
+                    let minimized = win.is_minimized().unwrap_or(false);
+                    let focused = win.is_focused().unwrap_or(false);
+                    if visible && !minimized && focused {
+                        let _ = win.minimize();
                     } else {
+                        let _ = win.unminimize();
                         let _ = win.show();
                         let _ = win.set_focus();
                     }
                 }
+            }
+        });
+    }
+
+    let ptt_shortcut = settings.shortcuts.push_to_talk_shortcut.trim().to_string();
+    if !ptt_shortcut.is_empty()
+        && ptt_shortcut != stop_shortcut
+        && ptt_shortcut != toggle_shortcut
+    {
+        let app_for_voice = app.clone();
+        let _ = gs.on_shortcut(ptt_shortcut.as_str(), move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let _ = app_for_voice.emit("ui://toggle-voice", ());
             }
         });
     }

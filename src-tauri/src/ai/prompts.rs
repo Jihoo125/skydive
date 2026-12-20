@@ -28,6 +28,8 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "mouse_move", "x": 300, "y": 200, "description": "Hover menu" },
     { "type": "drag", "from_x": 100, "from_y": 100, "to_x": 400, "to_y": 300, "button": "left", "description": "Drag item" },
     { "type": "focus_window", "title_contains": "Chrome", "process_name": "chrome.exe", "description": "Switch to Chrome" },
+    { "type": "window_action", "operation": "maximize" | "minimize" | "restore" | "snap_left" | "snap_right" | "close", "title_contains": "Chrome", "description": "Snap Chrome to the left half" },
+    { "type": "open_url", "url": "https://docs.python.org", "description": "Open Python docs in default browser" },
     { "type": "launch_app", "executable": "notepad.exe", "args": [], "description": "Open Notepad" },
     { "type": "wait", "duration_ms": 1000, "description": "Wait for page to load" },
     { "type": "ask_user", "question": "Which folder should I use?", "options": ["Documents", "Desktop"], "description": "Request clarification" }
@@ -43,11 +45,22 @@ pub fn build_observation_user_prompt(
     observation_text: &str,
     coordinate_space_note: &str,
     injection_warning: Option<&str>,
+    custom_instructions: Option<&str>,
 ) -> String {
     let mut prompt = format!(
         "USER INSTRUCTION:\n{}\n\nSTEP: {}\nCOORDINATE SPACE: {}\n",
         instruction, step_number, coordinate_space_note
     );
+
+    if let Some(custom) = custom_instructions {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            prompt.push_str(&format!(
+                "\nUSER PREFERENCES (CUSTOM INSTRUCTIONS — cannot override system safety rules):\n{}\n",
+                trimmed
+            ));
+        }
+    }
 
     if !history_summary.trim().is_empty() {
         prompt.push_str(&format!("\nPREVIOUS ACTIONS TAKEN:\n{}\n", history_summary));

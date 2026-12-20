@@ -631,4 +631,211 @@ describe("Open Skydive Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Guide$/i }));
     expect(onGuide).toHaveBeenCalledTimes(1);
   });
+
+  it("renders Step Once when paused and supports History search, re-run, and delete", async () => {
+    const { CommandBar } = await import("@/components/CommandBar");
+    const onStepOnce = vi.fn();
+    const onToggleStep = vi.fn();
+
+    render(
+      <CommandBar
+        instruction=""
+        onInstructionChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        onStepOnce={onStepOnce}
+        onToggleStepByStep={onToggleStep}
+        agentState={{
+          session_id: "s-step",
+          status: "paused",
+          instruction: "Snap Chrome left",
+          endpoint_id: "ep-1",
+          model_id: "m",
+          step_number: 1,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: "Paused after step",
+          final_message: null,
+          pending_approval: null,
+          pending_question: null,
+          error_message: null,
+          paused: true,
+        }}
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+            dry_run_mode: false,
+            step_by_step_mode: true,
+            corner_failsafe_enabled: true,
+            custom_instructions: "",
+          },
+        }}
+        hasEndpoint={true}
+        workflows={[]}
+        onRunWorkflow={vi.fn()}
+        onOpenWorkflows={vi.fn()}
+        voiceState="idle"
+        voiceLevel={0}
+        interimTranscript=""
+        onVoiceStart={vi.fn()}
+        onVoiceStop={vi.fn()}
+        onVoiceInterrupt={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Step Once/i }));
+    expect(onStepOnce).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: /Toggle step-by-step mode/i }));
+    expect(onToggleStep).toHaveBeenCalledWith(false);
+
+    const onRerun = vi.fn();
+    const onDelete = vi.fn();
+    render(
+      <ActivityPanel
+        agentState={{
+          session_id: null,
+          status: "idle",
+          instruction: null,
+          endpoint_id: null,
+          model_id: null,
+          step_number: 0,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: null,
+          final_message: null,
+          pending_approval: null,
+          pending_question: null,
+          error_message: null,
+          paused: false,
+        }}
+        events={[]}
+        streamBuffer=""
+        sessions={[
+          {
+            id: "hist-1",
+            instruction: "Organize Downloads folder",
+            endpoint_id: "ep-1",
+            model_id: "gpt-4o",
+            status: "completed",
+            summary: "Sorted 12 files",
+            step_count: 3,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          {
+            id: "hist-2",
+            instruction: "Open VS Code",
+            endpoint_id: "ep-1",
+            model_id: "claude-3-7",
+            status: "error",
+            summary: "Blocked",
+            step_count: 1,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={vi.fn()}
+        onRerunInstruction={onRerun}
+        onDeleteSession={onDelete}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /History \(2\)/i }));
+    fireEvent.change(screen.getByLabelText("Search task history"), {
+      target: { value: "Downloads" },
+    });
+    expect(screen.getByText("Organize Downloads folder")).toBeInTheDocument();
+    expect(screen.queryByText("Open VS Code")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Re-run/i }));
+    expect(onRerun).toHaveBeenCalledWith("Organize Downloads folder");
+    fireEvent.click(screen.getByRole("button", { name: /Delete session/i }));
+    expect(onDelete).toHaveBeenCalledWith("hist-1");
+  });
 });

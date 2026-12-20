@@ -72,6 +72,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [logLevel, setLogLevel] = useState("ALL");
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
   const [blockedInput, setBlockedInput] = useState("");
+  const [customInstructionsInput, setCustomInstructionsInput] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
 
@@ -100,6 +101,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setDraft(settings);
     setBlockedInput(settings.observation.blocked_window_patterns.join("\n"));
+    setCustomInstructionsInput(settings.agent.custom_instructions ?? "");
   }, [settings]);
 
   useEffect(() => {
@@ -515,6 +517,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })
                     }
                   />
+                </div>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Step-by-Step Debugging Mode</span>
+                    <span className="toggle-hint">Automatically pause after every AI step so you can inspect results and click Step Once or Resume.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(draft.agent.step_by_step_mode)}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          step_by_step_mode: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Top-Left Corner Emergency Failsafe</span>
+                    <span className="toggle-hint">Slamming your mouse cursor into the top-left corner of your desktop immediately halts active agent runs.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.agent.corner_failsafe_enabled !== false}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          corner_failsafe_enabled: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="field" style={{ marginTop: 8 }}>
+                  <label>Persistent Custom Agent Instructions (Optional)</label>
+                  <textarea
+                    className="textarea"
+                    rows={3}
+                    placeholder="e.g., Prefer Chrome over Edge, use keyboard shortcuts when possible, keep summaries concise…"
+                    value={customInstructionsInput}
+                    onChange={(e) => setCustomInstructionsInput(e.target.value)}
+                    onBlur={() =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          custom_instructions: customInstructionsInput.trim(),
+                        },
+                      })
+                    }
+                  />
+                  <span className="toggle-hint">
+                    Appended to every task as user preferences (cannot override system safety rules or confirmation gates).
+                  </span>
                 </div>
               </div>
             )}

@@ -23,7 +23,7 @@ use crate::vault::CredentialVault;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -272,6 +272,7 @@ struct ActiveRunControl {
     pause: PauseController,
     pending_question_tx: Option<oneshot::Sender<UserReplyInput>>,
     guidance_queue: Arc<Mutex<Vec<String>>>,
+    step_once_armed: Arc<AtomicBool>,
 }
 
 /// Coordinates the full observe -> plan -> validate -> approve -> execute -> observe loop.
@@ -444,6 +445,7 @@ impl TaskOrchestrator {
         let Some(ctrl) = active.as_ref() else {
             return Err(AppError::InvalidInput("No active task to resume".into()));
         };
+        ctrl.step_once_armed.store(false, Ordering::SeqCst);
         ctrl.pause.resume();
         self.update_state(|s| {
             s.paused = false;
@@ -452,6 +454,25 @@ impl TaskOrchestrator {
             }
         });
         self.logger.info("agent", "Task resumed by user");
+        Ok(())
+    }
+
+    /// Advances a paused task by exactly one observe/plan/execute step, then automatically pauses again.
+    pub fn step_once(&self) -> AppResult<()> {
+        let active = self.active_run.lock().unwrap();
+        let Some(ctrl) = active.as_ref() else {
+            return Err(AppError::InvalidInput("No active task to step".into()));
+        };
+        ctrl.step_once_armed.store(true, Ordering::SeqCst);
+        ctrl.pause.resume();
+        self.update_state(|s| {
+            s.paused = false;
+            if s.status == AgentStatus::Paused {
+                s.status = AgentStatus::Observing;
+                s.current_action = Some("Advancing single step...".into());
+            }
+        });
+        self.logger.info("agent", "Advancing task by one step (Step Once)");
         Ok(())
     }
 
@@ -580,6 +601,7 @@ impl TaskOrchestrator {
         let cancel = CancellationToken::new();
         let pause = PauseController::new();
         let guidance_queue = Arc::new(Mutex::new(Vec::new()));
+        let step_once_armed = Arc::new(AtomicBool::new(false));
 
         {
             let mut active = self.active_run.lock().unwrap();
@@ -588,6 +610,7 @@ impl TaskOrchestrator {
                 pause: pause.clone(),
                 pending_question_tx: None,
                 guidance_queue,
+                step_once_armed,
             });
         }
 
@@ -698,6 +721,18 @@ impl TaskOrchestrator {
                 // Reload settings and active endpoint on each step so users can adjust permissions
                 // or switch settings live without restarting!
                 let settings = self.db.load_settings().unwrap_or_default();
+                if settings.agent.corner_failsafe_enabled && self.interaction.is_failsafe_triggered() {
+                    self.record_event(
+                        &session_id,
+                        "warning",
+                        "Corner failsafe triggered",
+                        "Mouse cursor reached top-left emergency failsafe corner. Stopping task immediately.",
+                        Some(RiskLevel::High),
+                        save_history,
+                    );
+                    self.logger.warn("safety", "Corner failsafe halted active task");
+                    return Err(AppError::Cancelled);
+                }
                 let endpoint = self.endpoints.get_endpoint(&endpoint_id)?;
                 let using_vision = endpoint.capabilities.supports_vision
                     && settings.observation.allow_screen_capture;
@@ -905,6 +940,11 @@ impl TaskOrchestrator {
                 }
 
                 let history_text = action_history.join("\n");
+                let custom_instr = if settings.agent.custom_instructions.trim().is_empty() {
+                    None
+                } else {
+                    Some(settings.agent.custom_instructions.as_str())
+                };
                 let user_prompt = build_observation_user_prompt(
                     &instruction,
                     step,
@@ -912,6 +952,7 @@ impl TaskOrchestrator {
                     &obs_text,
                     &coord_note,
                     injection_warn.as_deref(),
+                    custom_instr,
                 );
 
                 // 3. Call AI Model with streaming deltas
@@ -1352,6 +1393,20 @@ impl TaskOrchestrator {
                     }
 
                     // 5. Execute permitted & approved action (or simulate safely in Dry-Run Mode)
+                    if settings.agent.corner_failsafe_enabled
+                        && self.interaction.is_failsafe_triggered()
+                    {
+                        self.record_event(
+                            &session_id,
+                            "warning",
+                            "Corner failsafe triggered",
+                            "Mouse cursor reached top-left emergency failsafe corner before action execution.",
+                            Some(RiskLevel::High),
+                            save_history,
+                        );
+                        self.logger.warn("safety", "Corner failsafe halted action execution");
+                        return Err(AppError::Cancelled);
+                    }
                     let dry_run = settings.agent.dry_run_mode;
                     self.update_state(|s| {
                         s.status = AgentStatus::Executing;
@@ -1422,6 +1477,32 @@ impl TaskOrchestrator {
                         _ = cancel.cancelled() => return Err(AppError::Cancelled),
                         _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
                     }
+                }
+
+                // 7. Step-by-Step auto-pause check (either global Step-by-Step mode or one-shot Step Once)
+                let step_once_hit = {
+                    let active = self.active_run.lock().unwrap();
+                    active
+                        .as_ref()
+                        .map(|c| c.step_once_armed.swap(false, Ordering::SeqCst))
+                        .unwrap_or(false)
+                };
+                if step < max_steps && (settings.agent.step_by_step_mode || step_once_hit) {
+                    pause.pause();
+                    self.record_event(
+                        &session_id,
+                        "info",
+                        format!("Paused after Step {}", step),
+                        "Step-by-step pause active — click Step Once to advance 1 step or Resume to continue.",
+                        Some(RiskLevel::ReadOnly),
+                        save_history,
+                    );
+                    self.update_state(|s| {
+                        s.paused = true;
+                        s.status = AgentStatus::Paused;
+                        s.current_action =
+                            Some("Paused after step — click Step Once or Resume".into());
+                    });
                 }
             }
 

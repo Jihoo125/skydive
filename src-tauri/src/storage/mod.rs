@@ -438,6 +438,15 @@ impl Database {
         Ok(list)
     }
 
+    pub fn delete_session(&self, session_id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let affected = conn.execute("DELETE FROM task_sessions WHERE id = ?1", params![session_id])?;
+        Ok(affected > 0)
+    }
+
     pub fn clear_history(&self) -> AppResult<()> {
         let conn = self
             .conn

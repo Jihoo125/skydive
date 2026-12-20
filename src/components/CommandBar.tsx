@@ -8,6 +8,7 @@ import {
   Play,
   Send,
   Square,
+  StepForward,
   Timer,
   VolumeX,
   Sparkles,
@@ -25,6 +26,7 @@ interface CommandBarProps {
   onStop: () => void;
   onPause: () => void;
   onResume: () => void;
+  onStepOnce?: () => void;
   agentState: AgentStateSnapshot;
   settings: AppSettings;
   hasEndpoint: boolean;
@@ -37,6 +39,7 @@ interface CommandBarProps {
   countdownRemaining?: number | null;
   onCancelCountdown?: () => void;
   onToggleDryRun?: (enabled: boolean) => void;
+  onToggleStepByStep?: (enabled: boolean) => void;
   onRunWorkflow: (wf: WorkflowRecord) => void;
   onOpenWorkflows: () => void;
   voiceState: VoiceState;
@@ -94,6 +97,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onStop,
   onPause,
   onResume,
+  onStepOnce,
   agentState,
   settings,
   hasEndpoint,
@@ -106,6 +110,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   countdownRemaining = null,
   onCancelCountdown,
   onToggleDryRun,
+  onToggleStepByStep,
   onRunWorkflow,
   onOpenWorkflows,
   voiceState,
@@ -227,10 +232,23 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                 </button>
               )}
               {agentState.paused ? (
-                <button type="button" className="btn btn-primary" onClick={onResume}>
-                  <Play size={15} />
-                  <span>Resume</span>
-                </button>
+                <>
+                  {onStepOnce && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={onStepOnce}
+                      title="Execute exactly one AI step and automatically pause again"
+                    >
+                      <StepForward size={15} />
+                      <span>Step Once</span>
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-primary" onClick={onResume}>
+                    <Play size={15} />
+                    <span>Resume</span>
+                  </button>
+                </>
               ) : (
                 <button type="button" className="btn" onClick={onPause}>
                   <Pause size={15} />
@@ -335,6 +353,18 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             >
               <FlaskConical size={12} />
               <span>{settings.agent.dry_run_mode ? "Dry-Run ON" : "Dry-Run"}</span>
+            </button>
+          )}
+          {onToggleStepByStep && (
+            <button
+              type="button"
+              className={`btn btn-sm ${settings.agent.step_by_step_mode ? "btn-primary" : ""}`}
+              onClick={() => onToggleStepByStep(!settings.agent.step_by_step_mode)}
+              title="Automatically pause after each AI step so you can inspect and single-step"
+              aria-label="Toggle step-by-step mode"
+            >
+              <StepForward size={12} />
+              <span>{settings.agent.step_by_step_mode ? "Step Mode ON" : "Step Mode"}</span>
             </button>
           )}
           {!isRunning && agentState.session_id && onContinueContextChange && (

@@ -4,11 +4,12 @@ use crate::ai::parser::ProposedAction;
 use crate::error::{AppError, AppResult};
 use crate::perception::capture::map_image_to_desktop;
 use crate::perception::uia::{try_uia_invoke_at_point, try_uia_set_value_at_point, UiElementNode};
-use crate::perception::windows_info::focus_window;
+use crate::perception::windows_info::{focus_window, perform_window_action, WindowOperation};
 use crate::perception::DesktopObservation;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -91,6 +92,17 @@ pub enum ResolvedAction {
         process_name: Option<String>,
         label: String,
     },
+    WindowAction {
+        operation: WindowOperation,
+        hwnd: Option<isize>,
+        title_contains: Option<String>,
+        process_name: Option<String>,
+        label: String,
+    },
+    OpenUrl {
+        url: String,
+        label: String,
+    },
     LaunchApp {
         executable: String,
         args: Vec<String>,
@@ -120,6 +132,8 @@ impl ResolvedAction {
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
+            | ResolvedAction::WindowAction { label, .. }
+            | ResolvedAction::OpenUrl { label, .. }
             | ResolvedAction::LaunchApp { label, .. }
             | ResolvedAction::Wait { label, .. }
             | ResolvedAction::AskUser { label, .. } => label,
@@ -309,6 +323,34 @@ pub fn resolve_proposed_action(
             process_name: process_name.clone(),
             label,
         }),
+        ProposedAction::WindowAction {
+            operation,
+            hwnd,
+            title_contains,
+            process_name,
+            ..
+        } => {
+            let parsed_op = WindowOperation::parse_strict(operation).ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "Unsupported window_action operation '{}'. Use maximize, minimize, restore, snap_left, snap_right, or close.",
+                    operation
+                ))
+            })?;
+            Ok(ResolvedAction::WindowAction {
+                operation: parsed_op,
+                hwnd: *hwnd,
+                title_contains: title_contains.clone(),
+                process_name: process_name.clone(),
+                label,
+            })
+        }
+        ProposedAction::OpenUrl { url, .. } => {
+            let safe_url = input_win32::validate_safe_url(url)?;
+            Ok(ResolvedAction::OpenUrl {
+                url: safe_url,
+                label,
+            })
+        }
         ProposedAction::LaunchApp {
             executable, args, ..
         } => {
@@ -347,6 +389,11 @@ pub trait InteractionBackend: Send + Sync {
         prefer_uia: bool,
         cancel: &CancellationToken,
     ) -> AppResult<ActionExecutionReport>;
+
+    /// Returns true if the emergency corner failsafe (cursor slammed to top-left corner) is triggered.
+    fn is_failsafe_triggered(&self) -> bool {
+        false
+    }
 }
 
 /// Real Windows desktop interaction backend preferring UI Automation patterns when safe/available
@@ -355,6 +402,10 @@ pub struct Win32InteractionBackend;
 
 #[async_trait]
 impl InteractionBackend for Win32InteractionBackend {
+    fn is_failsafe_triggered(&self) -> bool {
+        input_win32::is_corner_failsafe_active()
+    }
+
     async fn execute(
         &self,
         action: &ResolvedAction,
@@ -585,6 +636,41 @@ impl InteractionBackend for Win32InteractionBackend {
                     target_point: Some((win.x + win.width / 2, win.y + win.height / 2)),
                 })
             }
+            ResolvedAction::WindowAction {
+                operation,
+                hwnd,
+                title_contains,
+                process_name,
+                ..
+            } => {
+                let op = *operation;
+                let h = *hwnd;
+                let t = title_contains.clone();
+                let p = process_name.clone();
+                let win = tokio::task::spawn_blocking(move || {
+                    perform_window_action(op, h, t.as_deref(), p.as_deref())
+                })
+                .await
+                .map_err(|e| AppError::Interaction(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "win32_window_action".into(),
+                    detail: format!("Performed {:?} on window '{}' ({})", op, win.title, win.process_name),
+                    target_point: Some((win.x + win.width / 2, win.y + win.height / 2)),
+                })
+            }
+            ResolvedAction::OpenUrl { url, .. } => {
+                let target = url.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    input_win32::open_url_in_browser(&target)
+                })
+                .await
+                .map_err(|e| AppError::Interaction(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "win32_shell_open_url".into(),
+                    detail: format!("Opened URL '{}' in default browser", opened),
+                    target_point: None,
+                })
+            }
             ResolvedAction::LaunchApp {
                 executable, args, ..
             } => {
@@ -628,6 +714,7 @@ impl InteractionBackend for Win32InteractionBackend {
 #[derive(Clone, Default)]
 pub struct MockInteractionBackend {
     pub executed: Arc<Mutex<Vec<ResolvedAction>>>,
+    pub failsafe_triggered: Arc<AtomicBool>,
 }
 
 impl MockInteractionBackend {
@@ -638,10 +725,18 @@ impl MockInteractionBackend {
     pub fn take_executed(&self) -> Vec<ResolvedAction> {
         self.executed.lock().unwrap().clone()
     }
+
+    pub fn set_failsafe_triggered(&self, active: bool) {
+        self.failsafe_triggered.store(active, Ordering::SeqCst);
+    }
 }
 
 #[async_trait]
 impl InteractionBackend for MockInteractionBackend {
+    fn is_failsafe_triggered(&self) -> bool {
+        self.failsafe_triggered.load(Ordering::SeqCst)
+    }
+
     async fn execute(
         &self,
         action: &ResolvedAction,

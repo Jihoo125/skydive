@@ -1773,6 +1773,200 @@ async fn test_dry_run_mode_and_live_mid_run_user_guidance() {
     assert!(reqs[1].body.contains("Click the second tab instead"));
 }
 
+#[tokio::test]
+async fn test_step_by_step_mode_custom_instructions_window_action_and_session_delete() {
+    let (base_url, recorded) = spawn_mock_server(|_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Snapping Chrome to the left half",
+                "plan_steps": ["Snap Chrome left", "Finish"],
+                "goal_status": "in_progress",
+                "actions": [
+                    {
+                        "type": "window_action",
+                        "operation": "snap_left",
+                        "title_contains": "Chrome",
+                        "description": "Snap Chrome left"
+                    }
+                ]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "step-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Window is now snapped cleanly",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Chrome snapped to left half.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "step-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.agent.step_by_step_mode = true;
+    settings.agent.action_settle_delay_ms = 20;
+    settings.agent.custom_instructions = "Always prefer Chrome and concise replies.".into();
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Step Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "step-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Chrome"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+
+    let sid = orch
+        .start_task("Snap Chrome to the left half".into(), Some(ep.id))
+        .unwrap();
+
+    // Wait until Step 1 finishes and Step-by-Step auto-pauses
+    let mut paused_after_step_1 = false;
+    for _ in 0..80 {
+        let st = orch.current_state();
+        if st.status == AgentStatus::Paused && st.step_number == 1 {
+            paused_after_step_1 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        paused_after_step_1,
+        "Step-by-step mode must auto-pause after Step 1"
+    );
+
+    // Advance exactly 1 step using step_once() -> Step 2 completes the task
+    orch.step_once().unwrap();
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(completed);
+
+    // Verify WindowAction::SnapLeft was executed
+    let executed = mock_inter.take_executed();
+    assert_eq!(executed.len(), 1);
+    assert!(matches!(
+        executed[0],
+        ResolvedAction::WindowAction {
+            operation: open_skydive_lib::perception::windows_info::WindowOperation::SnapLeft,
+            ..
+        }
+    ));
+
+    // Verify custom instructions were injected into model prompt
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs[0].body.contains("USER PREFERENCES (CUSTOM INSTRUCTIONS"));
+    assert!(reqs[0].body.contains("Always prefer Chrome and concise replies."));
+
+    // Verify individual session deletion cascades to events
+    assert!(!db.list_session_events(&sid).unwrap().is_empty());
+    assert!(db.delete_session(&sid).unwrap());
+    assert!(db.list_session_events(&sid).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_corner_failsafe_halts_active_task_immediately() {
+    let (base_url, _) = spawn_mock_server(|_req, _| {
+        let plan = serde_json::json!({
+            "reasoning_summary": "Clicking button",
+            "plan_steps": ["Click"],
+            "goal_status": "completed",
+            "actions": [{ "type": "click", "x": 200, "y": 200, "button": "left" }]
+        });
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "failsafe-mock",
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Failsafe Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "failsafe-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Notepad"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    mock_inter.set_failsafe_triggered(true);
+
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+
+    let sid = orch
+        .start_task("Click something".into(), Some(ep.id))
+        .unwrap();
+
+    let mut cancelled = false;
+    for _ in 0..60 {
+        if orch.current_state().status == AgentStatus::Cancelled {
+            cancelled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(cancelled, "Corner failsafe must cancel active task immediately");
+    assert!(mock_inter.take_executed().is_empty());
+
+    let events = db.list_session_events(&sid).unwrap();
+    assert!(events.iter().any(|e| e.title.contains("Corner failsafe")));
+}
+
 
 
 

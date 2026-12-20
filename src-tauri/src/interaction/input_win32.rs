@@ -636,6 +636,81 @@ pub fn read_clipboard_text() -> AppResult<String> {
     Ok(String::new())
 }
 
+/// Validates that a URL uses strictly `http://` or `https://` with a real host and no control chars.
+pub fn validate_safe_url(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err(AppError::InvalidInput("URL cannot be empty or contain control characters".into()));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid URL '{}': {}", trimmed, e)))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Blocked unsafe URL scheme '{}://'. Only http:// and https:// are permitted.",
+                other
+            )));
+        }
+    }
+    if parsed.host_str().is_none() {
+        return Err(AppError::InvalidInput(format!(
+            "URL '{}' must include a valid hostname",
+            trimmed
+        )));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Opens a validated HTTP(S) URL in the user's default Windows browser via ShellExecuteW.
+#[cfg(windows)]
+pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let safe_url = validate_safe_url(raw_url)?;
+    let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let target: Vec<u16> = safe_url.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            HWND(std::ptr::null_mut()),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(AppError::Interaction(format!(
+            "ShellExecuteW failed to open URL '{}' (code={})",
+            safe_url, hinst.0 as isize
+        )));
+    }
+    Ok(safe_url)
+}
+
+#[cfg(not(windows))]
+pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
+    validate_safe_url(raw_url)
+}
+
+/// Returns true if the physical mouse cursor is slammed into the top-left corner of the virtual desktop.
+#[cfg(windows)]
+pub fn is_corner_failsafe_active() -> bool {
+    let (vx, vy, _, _) = virtual_screen_metrics();
+    let (cx, cy) = get_cursor_position();
+    cx <= vx + 2 && cy <= vy + 2
+}
+
+#[cfg(not(windows))]
+pub fn is_corner_failsafe_active() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +733,16 @@ mod tests {
         assert_eq!((ax, ay), (0, 0));
         let (bx, by) = to_absolute_virtual_coords(1919, 1079, -1920, 0, 3840, 1080);
         assert_eq!((bx, by), (65535, 65535));
+    }
+
+    #[test]
+    fn validates_safe_http_https_urls_and_blocks_dangerous_schemes() {
+        assert!(validate_safe_url("https://docs.python.org/3/").is_ok());
+        assert!(validate_safe_url("http://localhost:8080/health").is_ok());
+        assert!(validate_safe_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_safe_url("javascript:alert(1)").is_err());
+        assert!(validate_safe_url("ms-msdt:/id PCWDiagnostic").is_err());
+        assert!(validate_safe_url("https://example.com\r\nEvil").is_err());
+        assert!(validate_safe_url("").is_err());
     }
 }

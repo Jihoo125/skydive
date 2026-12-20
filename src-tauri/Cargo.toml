@@ -1,6 +1,6 @@
 [package]
 name = "open-skydive"
-version = "0.2.2"
+version = "0.2.3"
 description = "Independent open-source AI desktop agent for Windows with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
@@ -45,6 +45,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Accessibility",

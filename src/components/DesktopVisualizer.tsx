@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Camera,
   Crosshair,
+  Download,
   Eye,
   EyeOff,
   FileText,
@@ -9,6 +10,7 @@ import {
   Loader2,
   Lock,
   Monitor,
+  Search,
   ShieldAlert,
 } from "lucide-react";
 import type {
@@ -48,9 +50,36 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   const [selectedEl, setSelectedEl] = useState<UiElementNode | null>(null);
   const [pickedCoord, setPickedCoord] = useState<{ x: number; y: number } | null>(null);
   const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
+  const [inspectFilter, setInspectFilter] = useState("");
 
   const shot = observation?.screenshot ?? null;
   const elements = observation?.ui_elements ?? [];
+  const filterNorm = inspectFilter.trim().toLowerCase();
+  const filteredElements = filterNorm
+    ? elements.filter(
+        (el) =>
+          el.id.toLowerCase().includes(filterNorm) ||
+          el.name.toLowerCase().includes(filterNorm) ||
+          el.control_type.toLowerCase().includes(filterNorm) ||
+          (el.value ?? "").toLowerCase().includes(filterNorm)
+      )
+    : elements;
+  const filteredWindows = filterNorm
+    ? (observation?.visible_windows ?? []).filter(
+        (w) =>
+          w.title.toLowerCase().includes(filterNorm) ||
+          w.process_name.toLowerCase().includes(filterNorm)
+      )
+    : observation?.visible_windows ?? [];
+
+  const handleDownloadScreenshot = () => {
+    if (!shot || privacyBlur) return;
+    const ext = shot.mime_type.includes("png") ? "png" : "jpg";
+    const a = document.createElement("a");
+    a.href = `data:${shot.mime_type};base64,${shot.base64_data}`;
+    a.download = `open-skydive-capture-${Date.now()}.${ext}`;
+    a.click();
+  };
   const sensitiveRegions = observation?.sensitive_regions ?? [];
   const privacyBlur = Boolean(settings.privacy.privacy_blur_mode);
   const availableMonitors =
@@ -147,6 +176,22 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
             {capturing ? <Loader2 size={13} /> : <Camera size={13} />}
             <span>Inspect Now</span>
           </button>
+          {shot && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={handleDownloadScreenshot}
+              disabled={privacyBlur}
+              title={
+                privacyBlur
+                  ? "Disabled while Privacy Blur Mode is active"
+                  : "Download current captured frame (with sensitive regions blurred)"
+              }
+              aria-label="Download screenshot"
+            >
+              <Download size={13} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -388,6 +433,34 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
         </div>
 
         {/* Semantic Perception Inspector */}
+        {observation && (
+          <div style={{ position: "relative" }}>
+            <Search
+              size={12}
+              style={{
+                position: "absolute",
+                left: 9,
+                top: "50%",
+                transform: "translateY(-50%)",
+                color: "var(--text-muted)",
+              }}
+            />
+            <input
+              className="input"
+              style={{ paddingLeft: 26, fontSize: 12, paddingTop: 5, paddingBottom: 5 }}
+              aria-label="Filter desktop inspector"
+              placeholder={
+                inspectTab === "elements"
+                  ? "Filter UI elements by ID, name, or control type…"
+                  : inspectTab === "ocr"
+                  ? "Filter recognized OCR lines…"
+                  : "Filter open windows by title or process…"
+              }
+              value={inspectFilter}
+              onChange={(e) => setInspectFilter(e.target.value)}
+            />
+          </div>
+        )}
         {inspectTab === "elements" && (
           <>
             {selectedEl && (
@@ -428,12 +501,14 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
               </div>
             )}
             <div className="element-pill-list">
-              {elements.length === 0 ? (
+              {filteredElements.length === 0 ? (
                 <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  No UI Automation elements captured yet.
+                  {elements.length === 0
+                    ? "No UI Automation elements captured yet."
+                    : "No UI Automation elements match your filter."}
                 </span>
               ) : (
-                elements.slice(0, 50).map((el) => (
+                filteredElements.slice(0, 50).map((el) => (
                   <button
                     key={el.id}
                     type="button"
@@ -459,21 +534,39 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
             style={{ maxHeight: 135 }}
           >
             {observation?.ocr?.available
-              ? observation.ocr.full_text || "(No text recognized on screen)"
+              ? filterNorm
+                ? observation.ocr.lines
+                    .filter((l) => l.text.toLowerCase().includes(filterNorm))
+                    .map((l) => l.text)
+                    .join("\n") || "(No OCR lines match your filter)"
+                : observation.ocr.full_text || "(No text recognized on screen)"
               : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
           </div>
         )}
 
         {inspectTab === "windows" && (
           <div className="element-pill-list">
-            {(observation?.visible_windows ?? []).map((w) => (
-              <span
-                key={w.hwnd}
-                className={`element-pill ${w.is_foreground ? "active" : ""}`}
-              >
-                {w.title.slice(0, 34)} ({w.process_name})
+            {filteredWindows.length === 0 ? (
+              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                No matching open windows.
               </span>
-            ))}
+            ) : (
+              filteredWindows.map((w) => (
+                <button
+                  key={w.hwnd}
+                  type="button"
+                  className={`element-pill ${w.is_foreground ? "active" : ""}`}
+                  title="Click to reference this window in your prompt"
+                  onClick={() =>
+                    onInsertElementIntoPrompt?.(
+                      `window "${w.title}" (${w.process_name})`
+                    )
+                  }
+                >
+                  {w.title.slice(0, 34)} ({w.process_name})
+                </button>
+              ))
+            )}
           </div>
         )}
       </div>

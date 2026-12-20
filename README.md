@@ -39,6 +39,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Live Telemetry & Markdown Reports**: Real-time token usage, elapsed time, UIA vs. coordinate action breakdown, blurred-region counters, and 1-click **Export Markdown Report**.
   - **Win32 Clipboard Read & Write Actions**: Fast native clipboard copy/paste and secret-redacted clipboard reading for multi-line code and text workflows.
   - **Dry-Run Mode, Live Mid-Run Guidance & Start Delay (v0.2.2)**: Simulate AI plans safely without OS input, steer a running agent mid-task with live nudges without restarting, pick exact coordinates directly on the preview screenshot, export/import workflows as JSON, and launch tasks with an optional 3s/5s/10s countdown timer.
+  - **Window Snapping, Safe URLs, Step-by-Step Debugging & Corner Failsafe (v0.2.3)**: Native Win32 `window_action` (maximize, minimize, restore, snap left/right across multi-monitor work areas, close with confirmation), strict HTTP(S)-only `open_url` via `ShellExecuteW`, **Step-by-Step Mode** + **Step Once** single-step execution, physical **Top-Left Corner Emergency Failsafe**, persistent **Custom Agent Instructions**, global voice shortcut wiring, History search/re-run/delete/save-as-workflow, and live UIA/OCR/window filtering with blurred frame download.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

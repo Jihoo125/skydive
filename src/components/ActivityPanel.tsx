@@ -2,8 +2,10 @@ import React, { useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  BookmarkPlus,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -12,8 +14,11 @@ import {
   Info,
   KeyRound,
   Lock,
+  Play,
+  Search,
   ShieldAlert,
   Sparkles,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import type {
@@ -33,6 +38,10 @@ interface ActivityPanelProps {
   onReplyToQuestion: (reply: string, isSensitive: boolean) => void;
   onReplyWithVault?: (vaultEntryId: string) => void;
   onExportMarkdown?: (sessionId: string) => void;
+  onCopyResult?: (text: string) => void;
+  onRerunInstruction?: (instruction: string) => void;
+  onSaveAsWorkflow?: (instruction: string) => void;
+  onDeleteSession?: (sessionId: string) => void;
   onSelectHistorySession: (sessionId: string) => void;
   selectedHistoryId: string | null;
   historyEvents: TaskEventRecord[];
@@ -81,15 +90,32 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   onReplyToQuestion,
   onReplyWithVault,
   onExportMarkdown,
+  onCopyResult,
+  onRerunInstruction,
+  onSaveAsWorkflow,
+  onDeleteSession,
   onSelectHistorySession,
   selectedHistoryId,
   historyEvents,
 }) => {
   const [tab, setTab] = useState<"live" | "history">("live");
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyStatusFilter, setHistoryStatusFilter] = useState("all");
   const [denyReason, setDenyReason] = useState("");
   const [replyText, setReplyText] = useState("");
   const [maskReply, setMaskReply] = useState(false);
   const [revealReply, setRevealReply] = useState(false);
+
+  const filteredSessions = sessions.filter((s) => {
+    if (historyStatusFilter !== "all" && s.status !== historyStatusFilter) return false;
+    const q = historyQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.instruction.toLowerCase().includes(q) ||
+      (s.model_id ?? "").toLowerCase().includes(q) ||
+      (s.summary ?? "").toLowerCase().includes(q)
+    );
+  });
 
   const approval = agentState.pending_approval;
   const question = agentState.pending_question;
@@ -385,7 +411,31 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
               <div className="event-item kind-completed">
                 <CheckCircle2 size={16} style={{ color: "var(--success)", flexShrink: 0, marginTop: 2 }} />
                 <div className="event-content">
-                  <div className="event-title">Task Result</div>
+                  <div className="event-head">
+                    <div className="event-title">Task Result</div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {onCopyResult && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onCopyResult(agentState.final_message!)}
+                          title="Copy final answer to clipboard"
+                        >
+                          <Copy size={12} /> Copy
+                        </button>
+                      )}
+                      {onSaveAsWorkflow && agentState.instruction && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onSaveAsWorkflow(agentState.instruction!)}
+                          title="Save this task as a reusable workflow"
+                        >
+                          <BookmarkPlus size={12} /> Save Workflow
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <div className="event-detail" style={{ color: "var(--text-primary)" }}>
                     {agentState.final_message}
                   </div>
@@ -444,12 +494,50 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
           </>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {sessions.length === 0 ? (
+            {sessions.length > 0 && (
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                <div style={{ position: "relative", flex: 1, minWidth: 160 }}>
+                  <Search
+                    size={13}
+                    style={{
+                      position: "absolute",
+                      left: 9,
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      color: "var(--text-muted)",
+                    }}
+                  />
+                  <input
+                    className="input"
+                    style={{ paddingLeft: 28, fontSize: 12 }}
+                    aria-label="Search task history"
+                    placeholder="Filter history by instruction, summary, or model…"
+                    value={historyQuery}
+                    onChange={(e) => setHistoryQuery(e.target.value)}
+                  />
+                </div>
+                <select
+                  className="select"
+                  aria-label="Filter history status"
+                  style={{ width: "auto", fontSize: 12, padding: "6px 8px" }}
+                  value={historyStatusFilter}
+                  onChange={(e) => setHistoryStatusFilter(e.target.value)}
+                >
+                  <option value="all">All statuses</option>
+                  <option value="completed">Completed</option>
+                  <option value="error">Error</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+              </div>
+            )}
+            {filteredSessions.length === 0 ? (
               <div style={{ color: "var(--text-muted)", textAlign: "center", padding: 24 }}>
-                No past task sessions recorded.
+                {sessions.length === 0
+                  ? "No past task sessions recorded."
+                  : "No task sessions match your current filter."}
               </div>
             ) : (
-              sessions.map((s) => (
+              filteredSessions.map((s) => (
                 <div key={s.id} className="section-card" style={{ padding: 10, gap: 6 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                     <button
@@ -479,20 +567,53 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                       {s.status} ({s.step_count} steps)
                     </span>
                   </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--text-muted)" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 11.5, color: "var(--text-muted)" }}>
                     <span>
                       {s.model_id ?? "Unknown model"} • {new Date(s.created_at).toLocaleString()}
                     </span>
-                    {onExportMarkdown && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={() => onExportMarkdown(s.id)}
-                        title="Export session report as Markdown"
-                      >
-                        <Download size={12} /> MD
-                      </button>
-                    )}
+                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      {onRerunInstruction && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onRerunInstruction(s.instruction)}
+                          title="Load this instruction into the command bar"
+                        >
+                          <Play size={12} /> Re-run
+                        </button>
+                      )}
+                      {onSaveAsWorkflow && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onSaveAsWorkflow(s.instruction)}
+                          title="Save this instruction as a reusable workflow"
+                        >
+                          <BookmarkPlus size={12} /> Workflow
+                        </button>
+                      )}
+                      {onExportMarkdown && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onExportMarkdown(s.id)}
+                          title="Export session report as Markdown"
+                        >
+                          <Download size={12} /> MD
+                        </button>
+                      )}
+                      {onDeleteSession && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onDeleteSession(s.id)}
+                          title="Delete this session from history"
+                          aria-label="Delete session"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                   {s.summary && (
                     <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{s.summary}</div>
