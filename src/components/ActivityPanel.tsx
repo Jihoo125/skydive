@@ -1,12 +1,15 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Eye,
+  EyeOff,
   HelpCircle,
   History,
   Info,
+  Lock,
   ShieldAlert,
   Sparkles,
   XCircle,
@@ -23,8 +26,9 @@ interface ActivityPanelProps {
   events: TaskEventRecord[];
   streamBuffer: string;
   sessions: TaskSessionRecord[];
+  privacyBlurMode?: boolean;
   onApprove: (approvalId: string, decision: ApprovalDecision) => void;
-  onReplyToQuestion: (reply: string) => void;
+  onReplyToQuestion: (reply: string, isSensitive: boolean) => void;
   onSelectHistorySession: (sessionId: string) => void;
   selectedHistoryId: string | null;
   historyEvents: TaskEventRecord[];
@@ -68,6 +72,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   events,
   streamBuffer,
   sessions,
+  privacyBlurMode = false,
   onApprove,
   onReplyToQuestion,
   onSelectHistorySession,
@@ -77,15 +82,25 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   const [tab, setTab] = useState<"live" | "history">("live");
   const [denyReason, setDenyReason] = useState("");
   const [replyText, setReplyText] = useState("");
+  const [maskReply, setMaskReply] = useState(false);
+  const [revealReply, setRevealReply] = useState(false);
 
   const approval = agentState.pending_approval;
   const question = agentState.pending_question;
 
+  useEffect(() => {
+    if (question) {
+      setMaskReply(Boolean(question.is_sensitive) || privacyBlurMode);
+      setRevealReply(false);
+    }
+  }, [question?.id, question?.is_sensitive, privacyBlurMode]);
+
   const handleSendReply = (answer: string) => {
     const trimmed = answer.trim();
     if (!trimmed) return;
-    onReplyToQuestion(trimmed);
+    onReplyToQuestion(trimmed, maskReply || Boolean(question?.is_sensitive));
     setReplyText("");
+    setRevealReply(false);
   };
 
   return (
@@ -194,9 +209,17 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
             {/* Interactive Clarification Prompt */}
             {question && (
               <div className="question-card" role="dialog" aria-label="Agent clarification request">
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, color: "var(--accent-hover)" }}>
-                  <HelpCircle size={16} />
-                  <span>Open Skydive needs clarification</span>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 650, color: "var(--accent-hover)" }}>
+                    <HelpCircle size={16} />
+                    <span>Open Skydive needs clarification</span>
+                  </span>
+                  {maskReply && (
+                    <span className="badge badge-warning">
+                      <Lock size={11} />
+                      Sensitive reply — blurred &amp; redacted from logs
+                    </span>
+                  )}
                 </div>
                 <div>{question.question}</div>
                 {question.options.length > 0 && (
@@ -213,16 +236,46 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                     ))}
                   </div>
                 )}
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                   <input
-                    className="input"
-                    placeholder="Type your reply…"
+                    className={`input ${maskReply && !revealReply ? "sensitive-input-blurred" : ""}`}
+                    type={maskReply && !revealReply ? "password" : "text"}
+                    autoComplete="off"
+                    placeholder={
+                      maskReply
+                        ? "Enter sensitive value (masked & redacted from history)…"
+                        : "Type your reply…"
+                    }
                     value={replyText}
                     onChange={(e) => setReplyText(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") handleSendReply(replyText);
                     }}
+                    aria-label="Clarification reply"
                   />
+                  <button
+                    type="button"
+                    className={`btn btn-sm ${maskReply ? "btn-warning" : ""}`}
+                    onClick={() => {
+                      setMaskReply((prev) => !prev);
+                      setRevealReply(false);
+                    }}
+                    title="Toggle sensitive input blur and log redaction"
+                    aria-label="Toggle sensitive reply mask"
+                  >
+                    <Lock size={13} />
+                  </button>
+                  {maskReply && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setRevealReply((prev) => !prev)}
+                      title={revealReply ? "Hide input" : "Temporarily peek at input"}
+                      aria-label={revealReply ? "Hide sensitive reply" : "Reveal sensitive reply"}
+                    >
+                      {revealReply ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
@@ -257,7 +310,10 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                 )}
 
                 {agentState.status === "thinking" && streamBuffer && (
-                  <div className="stream-box" aria-label="Streaming model response">
+                  <div
+                    className={`stream-box ${privacyBlurMode ? "privacy-blur-text" : ""}`}
+                    aria-label="Streaming model response"
+                  >
                     {streamBuffer}
                   </div>
                 )}
@@ -311,7 +367,15 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                         <span className="event-title">{ev.title}</span>
                         <span className="event-time">{formatTime(ev.timestamp)}</span>
                       </div>
-                      <div className="event-detail">{ev.detail}</div>
+                      <div
+                        className={`event-detail ${
+                          privacyBlurMode && ev.kind !== "instruction" && ev.kind !== "completed"
+                            ? "privacy-blur-text"
+                            : ""
+                        }`}
+                      >
+                        {ev.detail}
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -371,7 +435,15 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                               <span className="event-title">{ev.title}</span>
                               <span className="event-time">{formatTime(ev.timestamp)}</span>
                             </div>
-                            <div className="event-detail">{ev.detail}</div>
+                            <div
+                        className={`event-detail ${
+                          privacyBlurMode && ev.kind !== "instruction" && ev.kind !== "completed"
+                            ? "privacy-blur-text"
+                            : ""
+                        }`}
+                      >
+                        {ev.detail}
+                      </div>
                           </div>
                         </div>
                       ))}

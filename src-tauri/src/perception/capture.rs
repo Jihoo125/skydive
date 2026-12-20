@@ -38,9 +38,10 @@ pub struct CapturedFrame {
     pub captured_at: DateTime<Utc>,
 }
 
-/// Transient capture holding encoded frame plus resized BGRA pixels for native OCR.
+/// Transient capture holding encoded frame plus resized RGBA/BGRA pixels for OCR and sensitive-region blur.
 pub struct CapturedFrameBundle {
     pub frame: CapturedFrame,
+    pub resized_rgba: Vec<u8>,
     pub ocr_bgra: Vec<u8>,
     pub ocr_width: u32,
     pub ocr_height: u32,
@@ -166,10 +167,46 @@ pub fn encode_rgba_capture(
             perceptual_hash,
             captured_at: Utc::now(),
         },
+        resized_rgba: resized_rgba.into_raw(),
         ocr_bgra,
         ocr_width: encoded_width,
         ocr_height: encoded_height,
     })
+}
+
+/// Re-encodes an already-resized RGBA buffer (e.g., after applying sensitive-region pixel blur).
+pub fn reencode_blurred_frame(
+    bundle: &mut CapturedFrameBundle,
+    settings: &CaptureSettings,
+) -> AppResult<()> {
+    let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(
+        bundle.frame.encoded_width,
+        bundle.frame.encoded_height,
+        bundle.resized_rgba.clone(),
+    )
+    .ok_or_else(|| AppError::Perception("Invalid resized RGBA buffer during blur re-encode".into()))?;
+    let dynamic = DynamicImage::ImageRgba8(img_buf);
+
+    let use_png = settings.image_format.eq_ignore_ascii_case("png");
+    let mut encoded_bytes = Cursor::new(Vec::new());
+    if use_png {
+        dynamic
+            .write_to(&mut encoded_bytes, ImageFormat::Png)
+            .map_err(|e| AppError::Perception(format!("PNG re-encoding failed: {}", e)))?;
+    } else {
+        let rgb = dynamic.to_rgb8();
+        let quality = settings.jpeg_quality.clamp(35, 98);
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded_bytes, quality);
+        encoder
+            .encode_image(&rgb)
+            .map_err(|e| AppError::Perception(format!("JPEG re-encoding failed: {}", e)))?;
+    }
+
+    let raw = encoded_bytes.into_inner();
+    bundle.frame.byte_size = raw.len();
+    bundle.frame.base64_data = base64::engine::general_purpose::STANDARD.encode(&raw);
+    Ok(())
 }
 
 #[cfg(windows)]

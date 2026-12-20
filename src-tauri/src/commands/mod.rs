@@ -213,8 +213,14 @@ pub fn resolve_approval(
 }
 
 #[tauri::command]
-pub fn reply_to_agent(state: State<'_, AppState>, reply: String) -> AppResult<()> {
-    state.orchestrator.submit_user_reply(reply)
+pub fn reply_to_agent(
+    state: State<'_, AppState>,
+    reply: String,
+    is_sensitive: Option<bool>,
+) -> AppResult<()> {
+    state
+        .orchestrator
+        .submit_user_reply(reply, is_sensitive.unwrap_or(false))
 }
 
 // ---- Voice ----

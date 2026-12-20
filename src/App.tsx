@@ -3,8 +3,10 @@ import {
   AlertCircle,
   CheckCircle2,
   Cpu,
+  EyeOff,
   Moon,
   Settings,
+  Shield,
   Sun,
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
@@ -48,6 +50,9 @@ const DEFAULT_SETTINGS: AppSettings = {
     allow_uia_inspection: true,
     allow_ocr: true,
     redact_password_fields: true,
+    blur_sensitive_regions_in_capture: true,
+    blur_sensitive_in_overlay: true,
+    mask_sensitive_replies: true,
     blocked_window_patterns: ["1Password", "Bitwarden", "KeePass", "LastPass"],
   },
   execution: {
@@ -109,6 +114,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   privacy: {
     save_task_history: true,
     store_screenshots_in_history: false,
+    privacy_blur_mode: false,
     log_level: "info",
     max_history_sessions: 100,
   },
@@ -354,9 +360,9 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleReplyToQuestion = async (reply: string) => {
+  const handleReplyToQuestion = async (reply: string, isSensitive: boolean) => {
     try {
-      await api.replyToAgent(reply);
+      await api.replyToAgent(reply, isSensitive);
     } catch (err) {
       notify(formatError(err), "error");
     }
@@ -448,6 +454,25 @@ export const App: React.FC = () => {
 
           <button
             type="button"
+            className={`btn ${settings.privacy.privacy_blur_mode ? "btn-warning" : ""}`}
+            title="Toggle Privacy Blur Mode for screen sharing or recording"
+            aria-label="Toggle privacy blur"
+            onClick={() =>
+              void handleSaveSettings({
+                ...settings,
+                privacy: {
+                  ...settings.privacy,
+                  privacy_blur_mode: !settings.privacy.privacy_blur_mode,
+                },
+              })
+            }
+          >
+            {settings.privacy.privacy_blur_mode ? <EyeOff size={15} /> : <Shield size={15} />}
+            <span>{settings.privacy.privacy_blur_mode ? "Blur On" : "Privacy Blur"}</span>
+          </button>
+
+          <button
+            type="button"
             className="btn btn-icon"
             title={`Switch to ${resolvedTheme === "dark" ? "Light" : "Dark"} theme`}
             aria-label="Toggle theme"
@@ -523,8 +548,9 @@ export const App: React.FC = () => {
             events={events}
             streamBuffer={streamBuffer}
             sessions={sessions}
+            privacyBlurMode={Boolean(settings.privacy.privacy_blur_mode)}
             onApprove={(id, dec) => void handleApprove(id, dec)}
-            onReplyToQuestion={(ans) => void handleReplyToQuestion(ans)}
+            onReplyToQuestion={(ans, isSens) => void handleReplyToQuestion(ans, isSens)}
             onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
             selectedHistoryId={selectedHistoryId}
             historyEvents={historyEvents}

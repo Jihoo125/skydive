@@ -63,6 +63,9 @@ export interface ObservationPermissions {
   allow_uia_inspection: boolean;
   allow_ocr: boolean;
   redact_password_fields: boolean;
+  blur_sensitive_regions_in_capture: boolean;
+  blur_sensitive_in_overlay: boolean;
+  mask_sensitive_replies: boolean;
   blocked_window_patterns: string[];
 }
 
@@ -130,6 +133,7 @@ export interface AppearanceSettings {
 export interface PrivacySettings {
   save_task_history: boolean;
   store_screenshots_in_history: boolean;
+  privacy_blur_mode: boolean;
   log_level: string;
   max_history_sessions: number;
 }
@@ -232,6 +236,15 @@ export interface OcrOutput {
   note: string | null;
 }
 
+export interface SensitiveRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  reason: string;
+  source: string;
+}
+
 export interface DesktopObservation {
   captured_at: string;
   monitors: MonitorInfo[];
@@ -240,6 +253,7 @@ export interface DesktopObservation {
   screenshot: CapturedFrame | null;
   ui_elements: UiElementNode[];
   ocr: OcrOutput | null;
+  sensitive_regions?: SensitiveRegion[];
   blocked_window_detected: string | null;
   changed_since_previous: boolean;
 }
@@ -268,6 +282,7 @@ export interface UserQuestionPayload {
   session_id: string;
   question: string;
   options: string[];
+  is_sensitive?: boolean;
 }
 
 export type AgentStatus =
@@ -350,6 +365,8 @@ export interface OverlayUpdatePayload {
   target_label: string | null;
   show_elements: boolean;
   show_cursor_annotations: boolean;
+  blur_sensitive_regions?: boolean;
+  sensitive_regions?: SensitiveRegion[];
   elements: OverlayElementBox[];
   ripple_nonce: number;
 }

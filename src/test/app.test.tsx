@@ -189,4 +189,71 @@ describe("Open Skydive Frontend", () => {
     expect(String.fromCharCode(...wav.slice(0, 4))).toBe("RIFF");
     expect(String.fromCharCode(...wav.slice(8, 12))).toBe("WAVE");
   });
+
+  it("auto-masks and blurs sensitive clarification replies and sends isSensitive=true", () => {
+    const onReply = vi.fn();
+    const stateWithSensitiveQ: AgentStateSnapshot = {
+      session_id: "s2",
+      status: "awaiting_user_input",
+      instruction: "Install neofetch",
+      endpoint_id: "ep-1",
+      model_id: "my-vision-model",
+      step_number: 2,
+      max_steps: 25,
+      reasoning_summary: "Need sudo password",
+      plan_steps: ["Enter sudo password"],
+      current_action: null,
+      final_message: null,
+      pending_approval: null,
+      pending_question: {
+        id: "q-1",
+        session_id: "s2",
+        question: "What is the sudo password for Ubuntu?",
+        options: [],
+        is_sensitive: true,
+      },
+      error_message: null,
+      paused: false,
+    };
+
+    render(
+      <ActivityPanel
+        agentState={stateWithSensitiveQ}
+        events={[]}
+        streamBuffer=""
+        sessions={[]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={onReply}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+
+    const input = screen.getByLabelText("Clarification reply") as HTMLInputElement;
+    expect(input.type).toBe("password");
+    expect(input.className).toContain("sensitive-input-blurred");
+    expect(screen.getByText(/Sensitive reply/i)).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "my-secret-pass" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Reply$/i }));
+    expect(onReply).toHaveBeenCalledWith("my-secret-pass", true);
+  });
+
+  it("toggles Privacy Blur Mode from the header bar", async () => {
+    render(<App />);
+    const blurBtn = await screen.findByRole("button", { name: /toggle privacy blur/i });
+    fireEvent.click(blurBtn);
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "save_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            privacy: expect.objectContaining({ privacy_blur_mode: true }),
+          }),
+        })
+      );
+    });
+  });
 });

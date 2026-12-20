@@ -28,6 +28,8 @@ Examples of unacceptable behavior include:
 
 Community leaders are responsible for clarifying and enforcing our standards of acceptable behavior and will take appropriate and fair corrective action in response to any behavior that they deem inappropriate, threatening, offensive, or harmful.
 
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the project maintainer at **jihoo.lee@jihoo125.it.kr**.
+
 ## Attribution
 
 This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1.

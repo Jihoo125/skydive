@@ -3,9 +3,11 @@ import {
   Camera,
   Crosshair,
   Eye,
+  EyeOff,
   FileText,
   Layers,
   Loader2,
+  Lock,
   Monitor,
   ShieldAlert,
 } from "lucide-react";
@@ -40,6 +42,8 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
 
   const shot = observation?.screenshot ?? null;
   const elements = observation?.ui_elements ?? [];
+  const sensitiveRegions = observation?.sensitive_regions ?? [];
+  const privacyBlur = Boolean(settings.privacy.privacy_blur_mode);
 
   // Project physical desktop coords into viewBox [0..physical_width, 0..physical_height]
   const vbWidth = shot?.physical_width ?? 1920;
@@ -108,15 +112,50 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
           {shot ? (
             <>
               <img
-                className="preview-img"
+                className={`preview-img ${privacyBlur ? "privacy-blur-img" : ""}`}
                 src={`data:${shot.mime_type};base64,${shot.base64_data}`}
                 alt="Latest observed desktop frame"
               />
+              {privacyBlur && (
+                <div className="preview-privacy-banner">
+                  <EyeOff size={22} />
+                  <span>Privacy Blur Mode Active</span>
+                </div>
+              )}
               <svg
                 className="preview-svg"
                 viewBox={`0 0 ${vbWidth} ${vbHeight}`}
                 preserveAspectRatio="xMidYMid meet"
               >
+                {settings.observation.blur_sensitive_in_overlay &&
+                  sensitiveRegions.map((reg, idx) => {
+                    const rx = reg.x - originX;
+                    const ry = reg.y - originY;
+                    return (
+                      <g key={`sens-${idx}`}>
+                        <rect
+                          x={rx}
+                          y={ry}
+                          width={Math.max(12, reg.width)}
+                          height={Math.max(12, reg.height)}
+                          fill="rgba(12, 16, 23, 0.86)"
+                          stroke="#f59e0b"
+                          strokeWidth={3}
+                          rx={6}
+                        />
+                        <text
+                          x={rx + 8}
+                          y={ry + Math.min(reg.height - 6, 22)}
+                          fill="#fbbf24"
+                          fontSize={16}
+                          fontWeight="bold"
+                        >
+                          PRIVATE ({reg.reason})
+                        </text>
+                      </g>
+                    );
+                  })}
+
                 {settings.appearance.highlight_ui_elements &&
                   elements.slice(0, 65).map((el) => {
                     const rx = el.x - originX;
@@ -197,6 +236,12 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                 {shot.encoded_width}×{shot.encoded_height} ({Math.round(shot.byte_size / 1024)} KB)
               </span>
             )}
+            {sensitiveRegions.length > 0 && (
+              <span className="badge badge-warning" title="Sensitive fields automatically blurred">
+                <Lock size={11} />
+                {sensitiveRegions.length} sensitive blurred
+              </span>
+            )}
             {overlayState?.target_label && overlayState.active && (
               <span className="badge badge-accent">
                 <Crosshair size={11} />
@@ -257,7 +302,10 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
         )}
 
         {inspectTab === "ocr" && (
-          <div className="stream-box" style={{ maxHeight: 135 }}>
+          <div
+            className={`stream-box ${privacyBlur ? "privacy-blur-text" : ""}`}
+            style={{ maxHeight: 135 }}
+          >
             {observation?.ocr?.available
               ? observation.ocr.full_text || "(No text recognized on screen)"
               : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}

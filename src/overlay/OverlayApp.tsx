@@ -81,6 +81,36 @@ export const OverlayApp: React.FC = () => {
         <span>{state.status_text}</span>
       </div>
 
+      {/* Frosted Privacy Blur Masks Over Detected Sensitive Fields */}
+      {state.blur_sensitive_regions &&
+        (state.sensitive_regions ?? []).map((reg, idx) => (
+          <div
+            key={`priv-${idx}`}
+            style={{
+              position: "fixed",
+              left: toCssX(reg.x),
+              top: toCssY(reg.y),
+              width: Math.max(16, toCssLen(reg.width)),
+              height: Math.max(16, toCssLen(reg.height)),
+              backdropFilter: "blur(18px)",
+              WebkitBackdropFilter: "blur(18px)",
+              background: "rgba(12, 16, 23, 0.78)",
+              border: "1.5px solid rgba(245, 158, 11, 0.75)",
+              borderRadius: 6,
+              boxSizing: "border-box",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              color: "#fbbf24",
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.04em",
+            }}
+          >
+            PRIVATE
+          </div>
+        ))}
+
       {/* Detected UI Element Outlines */}
       {state.show_elements &&
         state.elements.map((el) => (

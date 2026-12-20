@@ -45,6 +45,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - Strict separation between **Observation Permissions** and **Execution Permissions**.
   - **Confirmation Gate** before consequential actions (Send, Submit, Delete, Shift+Delete, Purchase, App Launch, sensitive windows like terminals/email/banking).
   - Sensitive window privacy blocklist (e.g., password managers withheld from capture by default).
+  - **Sensitive Info Blur & Redaction (v0.1.1):** Automatic pixel-blur of detected password fields, API keys, tokens, and card numbers inside captured screenshots before preview/AI upload; frosted HUD overlay privacy masks; auto-masked & log-redacted clarification inputs for passwords/secrets; and a 1-click **Privacy Blur** mode in the header for screen sharing or recording.
   - Prompt-injection framing (`<untrusted_screen_observation>`) and on-screen injection pattern detection.
   - Shell/script execution disabled by default and always gated by explicit per-action approval.
 
@@ -122,6 +123,9 @@ Full setup instructions live in [docs/BUILDING.md](docs/BUILDING.md).
 
 ---
 
-## License
+## License & Contact
 
 Open Skydive is released under the [MIT License](LICENSE).
+
+- **Maintainer:** Jihoo Lee ([jihoo.lee@jihoo125.it.kr](mailto:jihoo.lee@jihoo125.it.kr))
+- **Repository:** https://github.com/Jihoo125/skydive

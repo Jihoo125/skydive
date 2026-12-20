@@ -872,3 +872,41 @@
   color: var(--accent-hover);
   border-color: var(--accent);
 }
+
+/* Privacy Blur & Sensitive Info Protection */
+.privacy-blur-img {
+  filter: blur(14px);
+  transform: scale(1.03);
+  transition: filter 0.18s ease;
+}
+
+.privacy-blur-text {
+  filter: blur(6px);
+  user-select: none;
+  transition: filter 0.16s ease;
+}
+
+.privacy-blur-text:hover {
+  filter: blur(6px);
+}
+
+.sensitive-input-blurred {
+  filter: blur(4px);
+  letter-spacing: 0.12em;
+}
+
+.preview-privacy-banner {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: rgba(12, 16, 23, 0.42);
+  color: #f8fafc;
+  font-weight: 600;
+  pointer-events: none;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
+}
+

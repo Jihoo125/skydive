@@ -140,6 +140,9 @@ pub struct ObservationPermissions {
     pub allow_uia_inspection: bool,
     pub allow_ocr: bool,
     pub redact_password_fields: bool,
+    pub blur_sensitive_regions_in_capture: bool,
+    pub blur_sensitive_in_overlay: bool,
+    pub mask_sensitive_replies: bool,
     pub blocked_window_patterns: Vec<String>,
 }
 
@@ -150,6 +153,9 @@ impl Default for ObservationPermissions {
             allow_uia_inspection: true,
             allow_ocr: true,
             redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
             blocked_window_patterns: vec![
                 "1Password".to_string(),
                 "Bitwarden".to_string(),
@@ -324,6 +330,7 @@ impl Default for AppearanceSettings {
 pub struct PrivacySettings {
     pub save_task_history: bool,
     pub store_screenshots_in_history: bool,
+    pub privacy_blur_mode: bool,
     pub log_level: String,
     pub max_history_sessions: usize,
 }
@@ -333,6 +340,7 @@ impl Default for PrivacySettings {
         Self {
             save_task_history: true,
             store_screenshots_in_history: false,
+            privacy_blur_mode: false,
             log_level: "info".to_string(),
             max_history_sessions: 100,
         }

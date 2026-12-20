@@ -71,7 +71,8 @@ export const api = {
   resumeAgentTask: () => invoke<void>("resume_agent_task"),
   resolveApproval: (approvalId: string, decision: ApprovalDecision) =>
     invoke<void>("resolve_approval", { approvalId, decision }),
-  replyToAgent: (reply: string) => invoke<void>("reply_to_agent", { reply }),
+  replyToAgent: (reply: string, isSensitive = false) =>
+    invoke<void>("reply_to_agent", { reply, isSensitive }),
 
   // Voice
   transcribeVoice: (audioBase64: string, mimeType: string) =>

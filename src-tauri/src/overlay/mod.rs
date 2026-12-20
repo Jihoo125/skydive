@@ -1,5 +1,6 @@
 use crate::models::AppearanceSettings;
 use crate::perception::capture::MonitorInfo;
+use crate::perception::privacy_blur::SensitiveRegion;
 use crate::perception::uia::UiElementNode;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
@@ -27,6 +28,8 @@ pub struct OverlayUpdatePayload {
     pub target_label: Option<String>,
     pub show_elements: bool,
     pub show_cursor_annotations: bool,
+    pub blur_sensitive_regions: bool,
+    pub sensitive_regions: Vec<SensitiveRegion>,
     pub elements: Vec<OverlayElementBox>,
     pub ripple_nonce: u64,
 }

@@ -238,6 +238,7 @@ fn mock_observation(elements: Vec<UiElementNode>, win_title: &str) -> DesktopObs
         }),
         ui_elements: elements,
         ocr: None,
+        sensitive_regions: Vec::new(),
         blocked_window_detected: None,
         changed_since_previous: true,
     }
@@ -1110,5 +1111,154 @@ async fn test_start_task_from_non_tokio_thread_does_not_panic() {
     }
     assert!(completed, "task started from OS thread should complete");
 }
+
+#[tokio::test]
+async fn test_sensitive_clarification_reply_is_masked_and_redacted_in_history() {
+    let secret_pw = "SuperSecretSudoPw42!";
+
+    let (base_url, _) = spawn_mock_server(move |_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Need sudo password to continue",
+                "plan_steps": ["Ask user for sudo password", "Type password"],
+                "goal_status": "needs_user",
+                "actions": [{
+                    "type": "ask_user",
+                    "question": "What is the sudo password for the Ubuntu terminal?",
+                    "options": []
+                }]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "privacy-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else if idx == 1 {
+            let plan = serde_json::json!({
+                "reasoning_summary": format!("Entering password {}", secret_pw),
+                "plan_steps": ["Type sudo password"],
+                "goal_status": "in_progress",
+                "actions": [{
+                    "type": "type_text",
+                    "text": secret_pw,
+                    "press_enter": false,
+                    "description": format!("Type \"{}\"", secret_pw)
+                }]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "privacy-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Completed task safely",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Installed successfully.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "privacy-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.agent.action_settle_delay_ms = 10;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Privacy Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "privacy-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Notepad"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let sink = Arc::new(RecordingEventSink::default());
+
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr.clone(),
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+    orch.attach_sink(sink.clone());
+
+    let session_id = orch
+        .start_task("Install package".into(), Some(ep.id.clone()))
+        .unwrap();
+
+    // Wait for sensitive clarification question
+    let mut flagged_sensitive = false;
+    for _ in 0..50 {
+        if let Some(q) = orch.current_state().pending_question {
+            flagged_sensitive = q.is_sensitive;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        flagged_sensitive,
+        "sudo password question must be automatically flagged is_sensitive=true"
+    );
+
+    orch.submit_user_reply(secret_pw.to_string(), true).unwrap();
+
+    // Wait for completion
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed);
+
+    // Ensure secret was actually typed into mock backend, yet NEVER exposed in events or SQLite
+    let executed = mock_inter.take_executed();
+    assert_eq!(executed.len(), 1);
+
+    let db_events = db.list_session_events(&session_id).unwrap();
+    assert!(!db_events.is_empty());
+    for ev in &db_events {
+        assert!(
+            !ev.title.contains(secret_pw) && !ev.detail.contains(secret_pw),
+            "Secret leaked in persisted task_event: {:?}",
+            ev
+        );
+    }
+    assert!(db_events
+        .iter()
+        .any(|e| e.kind == "user_reply" && e.detail.contains("REDACTED")));
+
+    for st in sink.states.lock().unwrap().iter() {
+        assert!(!st.reasoning_summary.contains(secret_pw));
+        assert!(!st.current_action.as_deref().unwrap_or("").contains(secret_pw));
+    }
+}
+
 
 

@@ -10,6 +10,7 @@ use crate::models::{
     AppSettings, CaptureSettings, ObservationPermissions, TaskEventRecord, TaskSessionRecord,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
+use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
 use crate::safety::{
     assess_action, detect_prompt_injection, ApprovalDecision, ApprovalGate, ApprovalRequestPayload,
@@ -88,6 +89,24 @@ pub struct UserQuestionPayload {
     pub session_id: String,
     pub question: String,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub is_sensitive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserReplyInput {
+    pub text: String,
+    pub is_sensitive: bool,
+}
+
+fn scrub_session_secrets(input: &str, secrets: &[String]) -> String {
+    let mut out = input.to_string();
+    for s in secrets {
+        if s.len() >= 3 {
+            out = out.replace(s, "[REDACTED]");
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,7 +248,7 @@ impl AgentEventSink for RecordingEventSink {
 struct ActiveRunControl {
     cancel: CancellationToken,
     pause: PauseController,
-    pending_question_tx: Option<oneshot::Sender<String>>,
+    pending_question_tx: Option<oneshot::Sender<UserReplyInput>>,
 }
 
 /// Coordinates the full observe -> plan -> validate -> approve -> execute -> observe loop.
@@ -336,7 +355,10 @@ impl TaskOrchestrator {
                 ctrl.cancel.cancel();
                 ctrl.pause.resume();
                 if let Some(tx) = ctrl.pending_question_tx.take() {
-                    let _ = tx.send(String::new());
+                    let _ = tx.send(UserReplyInput {
+                        text: String::new(),
+                        is_sensitive: false,
+                    });
                 }
                 true
             } else {
@@ -412,7 +434,7 @@ impl TaskOrchestrator {
         Ok(())
     }
 
-    pub fn submit_user_reply(&self, reply: String) -> AppResult<()> {
+    pub fn submit_user_reply(&self, reply: String, is_sensitive: bool) -> AppResult<()> {
         let mut active = self.active_run.lock().unwrap();
         let Some(ctrl) = active.as_mut() else {
             return Err(AppError::InvalidInput("No active task waiting for reply".into()));
@@ -420,7 +442,10 @@ impl TaskOrchestrator {
         let Some(tx) = ctrl.pending_question_tx.take() else {
             return Err(AppError::InvalidInput("Agent is not currently waiting for a reply".into()));
         };
-        let _ = tx.send(reply);
+        let _ = tx.send(UserReplyInput {
+            text: reply,
+            is_sensitive,
+        });
         self.update_state(|s| {
             s.pending_question = None;
             s.status = AgentStatus::Observing;
@@ -558,6 +583,7 @@ impl TaskOrchestrator {
         );
 
         let mut action_history: Vec<String> = Vec::new();
+        let mut session_secrets: Vec<String> = Vec::new();
         let mut previous_hash: Option<String> = None;
         let mut unchanged_streak = 0u32;
 
@@ -684,6 +710,8 @@ impl TaskOrchestrator {
                             target_label: None,
                             show_elements: settings.appearance.highlight_ui_elements,
                             show_cursor_annotations: settings.appearance.show_cursor_annotations,
+                            blur_sensitive_regions: settings.observation.blur_sensitive_in_overlay,
+                            sensitive_regions: obs.sensitive_regions.clone(),
                             elements: build_overlay_elements(&obs.ui_elements, None),
                             ripple_nonce: self.ripple_counter.load(Ordering::Relaxed),
                         },
@@ -814,10 +842,17 @@ impl TaskOrchestrator {
                     let _ = self.db.upsert_session(&session_record);
                 }
 
+                let safe_reasoning = scrub_session_secrets(&plan.reasoning_summary, &session_secrets);
+                let safe_plan_steps: Vec<String> = plan
+                    .plan_steps
+                    .iter()
+                    .map(|st| scrub_session_secrets(st, &session_secrets))
+                    .collect();
+
                 self.update_state(|s| {
-                    s.reasoning_summary = plan.reasoning_summary.clone();
-                    if !plan.plan_steps.is_empty() {
-                        s.plan_steps = plan.plan_steps.clone();
+                    s.reasoning_summary = safe_reasoning.clone();
+                    if !safe_plan_steps.is_empty() {
+                        s.plan_steps = safe_plan_steps;
                     }
                 });
 
@@ -825,7 +860,7 @@ impl TaskOrchestrator {
                     &session_id,
                     "reasoning",
                     format!("Step {} plan", step),
-                    &plan.reasoning_summary,
+                    &safe_reasoning,
                     Some(RiskLevel::ReadOnly),
                     save_history,
                 );
@@ -874,7 +909,9 @@ impl TaskOrchestrator {
                         });
 
                     let q_id = uuid::Uuid::new_v4().to_string();
-                    let (tx, rx) = oneshot::channel::<String>();
+                    let question_is_sensitive =
+                        settings.observation.mask_sensitive_replies && is_sensitive_question(&question);
+                    let (tx, rx) = oneshot::channel::<UserReplyInput>();
                     {
                         let mut active = self.active_run.lock().unwrap();
                         if let Some(ctrl) = active.as_mut() {
@@ -898,6 +935,7 @@ impl TaskOrchestrator {
                             session_id: session_id.clone(),
                             question: question.clone(),
                             options,
+                            is_sensitive: question_is_sensitive,
                         });
                     });
 
@@ -910,17 +948,28 @@ impl TaskOrchestrator {
                         return Err(AppError::Cancelled);
                     }
 
+                    let reply_sensitive = question_is_sensitive || user_reply.is_sensitive;
+                    if reply_sensitive && !user_reply.text.trim().is_empty() {
+                        session_secrets.push(user_reply.text.clone());
+                    }
+
+                    let display_reply = if reply_sensitive {
+                        "[REDACTED SENSITIVE REPLY]".to_string()
+                    } else {
+                        user_reply.text.clone()
+                    };
+
                     self.record_event(
                         &session_id,
                         "user_reply",
                         "User replied",
-                        &user_reply,
+                        &display_reply,
                         Some(RiskLevel::ReadOnly),
                         save_history,
                     );
                     action_history.push(format!(
                         "Step {}: Asked user \"{}\" -> User replied: \"{}\"",
-                        step, question, user_reply
+                        step, question, user_reply.text
                     ));
                     continue;
                 }
@@ -984,6 +1033,8 @@ impl TaskOrchestrator {
                         continue;
                     }
 
+                    let safe_action_label = scrub_session_secrets(resolved.label(), &session_secrets);
+
                     // Show target preview on overlay BEFORE asking approval or executing
                     if let Some(sink) = self.sink.lock().unwrap().clone() {
                         let origin = obs
@@ -1006,17 +1057,19 @@ impl TaskOrchestrator {
                             OverlayUpdatePayload {
                                 active: true,
                                 status_text: if assessment.requires_approval {
-                                    format!("Awaiting approval: {}", resolved.label())
+                                    format!("Awaiting approval: {}", safe_action_label)
                                 } else {
-                                    format!("Executing: {}", resolved.label())
+                                    format!("Executing: {}", safe_action_label)
                                 },
                                 origin_x: origin.0,
                                 origin_y: origin.1,
                                 target_x: target_pt.map(|p| p.0),
                                 target_y: target_pt.map(|p| p.1),
-                                target_label: Some(resolved.label().to_string()),
+                                target_label: Some(safe_action_label.clone()),
                                 show_elements: settings.appearance.highlight_ui_elements,
                                 show_cursor_annotations: settings.appearance.show_cursor_annotations,
+                                blur_sensitive_regions: settings.observation.blur_sensitive_in_overlay,
+                                sensitive_regions: obs.sensitive_regions.clone(),
                                 elements: build_overlay_elements(&obs.ui_elements, target_el_id),
                                 ripple_nonce: nonce,
                             },
@@ -1027,12 +1080,13 @@ impl TaskOrchestrator {
                         let approval_id = uuid::Uuid::new_v4().to_string();
                         let rx = self.approval_gate.create_request(&approval_id);
                         let target_pt = resolved.target_point();
-                        let detail_json =
-                            serde_json::to_string(&resolved).unwrap_or_else(|_| resolved.label().into());
+                        let raw_detail_json =
+                            serde_json::to_string(&resolved).unwrap_or_else(|_| safe_action_label.clone());
+                        let detail_json = scrub_session_secrets(&raw_detail_json, &session_secrets);
                         let payload = ApprovalRequestPayload {
                             id: approval_id.clone(),
                             session_id: session_id.clone(),
-                            action_label: resolved.label().to_string(),
+                            action_label: safe_action_label.clone(),
                             action_detail: detail_json,
                             risk_level: assessment.risk_level,
                             reasons: assessment.reasons.clone(),
@@ -1044,7 +1098,7 @@ impl TaskOrchestrator {
                         self.record_event(
                             &session_id,
                             "approval_requested",
-                            format!("Confirmation required: {}", resolved.label()),
+                            format!("Confirmation required: {}", safe_action_label),
                             assessment.reasons.join(" "),
                             Some(assessment.risk_level),
                             save_history,
@@ -1052,7 +1106,7 @@ impl TaskOrchestrator {
 
                         self.update_state(|s| {
                             s.status = AgentStatus::AwaitingApproval;
-                            s.current_action = Some(format!("Waiting for approval: {}", resolved.label()));
+                            s.current_action = Some(format!("Waiting for approval: {}", safe_action_label));
                             s.pending_approval = Some(payload);
                         });
 
@@ -1107,7 +1161,7 @@ impl TaskOrchestrator {
                     // 5. Execute permitted & approved action
                     self.update_state(|s| {
                         s.status = AgentStatus::Executing;
-                        s.current_action = Some(resolved.label().to_string());
+                        s.current_action = Some(safe_action_label.clone());
                     });
 
                     let report = self
@@ -1120,11 +1174,12 @@ impl TaskOrchestrator {
                         )
                         .await?;
 
+                    let safe_detail = scrub_session_secrets(&report.detail, &session_secrets);
                     self.record_event(
                         &session_id,
                         "action",
-                        resolved.label(),
-                        format!("{} ({})", report.detail, report.method),
+                        safe_action_label.clone(),
+                        format!("{} ({})", safe_detail, report.method),
                         Some(assessment.risk_level),
                         save_history,
                     );
@@ -1132,8 +1187,8 @@ impl TaskOrchestrator {
                     action_history.push(format!(
                         "Step {}: Executed '{}' -> {}",
                         step,
-                        resolved.label(),
-                        report.detail
+                        safe_action_label,
+                        safe_detail
                     ));
                 }
 

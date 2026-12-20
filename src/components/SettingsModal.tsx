@@ -243,6 +243,63 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }
                     />
                   </div>
+                  <div className="toggle-row">
+                    <div className="toggle-info">
+                      <span className="toggle-label">Blur Sensitive Regions in Captured Screenshots</span>
+                      <span className="toggle-hint">Pixel-blur detected password boxes, API keys, tokens, and card numbers before preview or AI upload.</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft.observation.blur_sensitive_regions_in_capture}
+                      onChange={(e) =>
+                        void commitSettings({
+                          ...draft,
+                          observation: {
+                            ...draft.observation,
+                            blur_sensitive_regions_in_capture: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="toggle-row">
+                    <div className="toggle-info">
+                      <span className="toggle-label">Blur Sensitive Fields on Desktop HUD &amp; Preview</span>
+                      <span className="toggle-hint">Render frosted privacy shields over detected sensitive inputs during live runs.</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft.observation.blur_sensitive_in_overlay}
+                      onChange={(e) =>
+                        void commitSettings({
+                          ...draft,
+                          observation: {
+                            ...draft.observation,
+                            blur_sensitive_in_overlay: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="toggle-row">
+                    <div className="toggle-info">
+                      <span className="toggle-label">Auto-Mask Sensitive Clarification Replies</span>
+                      <span className="toggle-hint">Blur and mask password/sudo/secret replies and redact them from Activity logs and SQLite history.</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={draft.observation.mask_sensitive_replies}
+                      onChange={(e) =>
+                        void commitSettings({
+                          ...draft,
+                          observation: {
+                            ...draft.observation,
+                            mask_sensitive_replies: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                  </div>
                   <div className="field">
                     <label>Sensitive Window Blocklist (one window title/process pattern per line)</label>
                     <textarea
@@ -964,6 +1021,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <p className="section-desc">
                   Open Skydive collects zero telemetry. All settings and optional session history are stored locally in SQLite on your machine.
                 </p>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Privacy Blur Mode (Screen-Share / Recording Safe)</span>
+                    <span className="toggle-hint">Blurs desktop preview, OCR text, streaming output, activity details, and clarification inputs across the UI.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.privacy.privacy_blur_mode}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        privacy: { ...draft.privacy, privacy_blur_mode: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
                 <div className="toggle-row">
                   <div className="toggle-info">
                     <span className="toggle-label">Save Local Task History</span>

@@ -1,12 +1,18 @@
 pub mod capture;
 pub mod ocr;
+pub mod privacy_blur;
 pub mod uia;
 pub mod windows_info;
 
 use crate::error::AppResult;
 use crate::models::{CaptureSettings, ObservationPermissions};
-use crate::perception::capture::{capture_screen, dhash_distance, CapturedFrame, MonitorInfo};
+use crate::perception::capture::{
+    capture_screen, dhash_distance, reencode_blurred_frame, CapturedFrame, MonitorInfo,
+};
 use crate::perception::ocr::{recognize_bgra_image, OcrOutput};
+use crate::perception::privacy_blur::{
+    blur_rgba_regions, detect_sensitive_regions, SensitiveRegion,
+};
 use crate::perception::uia::{inspect_foreground_uia, UiElementNode};
 use crate::perception::windows_info::{get_foreground_window, list_visible_windows, WindowInfo};
 use chrono::{DateTime, Utc};
@@ -22,6 +28,8 @@ pub struct DesktopObservation {
     pub screenshot: Option<CapturedFrame>,
     pub ui_elements: Vec<UiElementNode>,
     pub ocr: Option<OcrOutput>,
+    #[serde(default)]
+    pub sensitive_regions: Vec<SensitiveRegion>,
     pub blocked_window_detected: Option<String>,
     pub changed_since_previous: bool,
 }
@@ -74,12 +82,13 @@ pub async fn observe_desktop(
                 screenshot: None,
                 ui_elements: Vec::new(),
                 ocr: None,
+                sensitive_regions: Vec::new(),
                 blocked_window_detected: Some(blocked_reason),
                 changed_since_previous: true,
             });
         }
 
-        let (screenshot_bundle, monitors) = if obs_perms.allow_screen_capture {
+        let (mut screenshot_bundle, monitors) = if obs_perms.allow_screen_capture {
             let (bundle, mons) = capture_screen(&capture_settings, max_dim_override)?;
             (Some(bundle), mons)
         } else {
@@ -97,7 +106,7 @@ pub async fn observe_desktop(
             Vec::new()
         };
 
-        let ocr = if obs_perms.allow_ocr && include_ocr {
+        let mut ocr = if obs_perms.allow_ocr && include_ocr {
             if let Some(bundle) = &screenshot_bundle {
                 recognize_bgra_image(
                     &bundle.ocr_bgra,
@@ -117,6 +126,46 @@ pub async fn observe_desktop(
             None
         };
 
+        let sensitive_regions = detect_sensitive_regions(&ui_elements, ocr.as_ref());
+
+        // Pixel-blur detected sensitive regions directly in the captured screenshot before encoding/sending
+        if obs_perms.blur_sensitive_regions_in_capture && !sensitive_regions.is_empty() {
+            if let Some(bundle) = screenshot_bundle.as_mut() {
+                blur_rgba_regions(
+                    &mut bundle.resized_rgba,
+                    bundle.frame.encoded_width,
+                    bundle.frame.encoded_height,
+                    bundle.frame.origin_x,
+                    bundle.frame.origin_y,
+                    bundle.frame.physical_width,
+                    bundle.frame.physical_height,
+                    &sensitive_regions,
+                );
+                let _ = reencode_blurred_frame(bundle, &capture_settings);
+            }
+            // Also redact any sensitive text lines from OCR output
+            if let Some(ocr_out) = ocr.as_mut() {
+                for line in &mut ocr_out.lines {
+                    let hits_sensitive = sensitive_regions.iter().any(|r| {
+                        r.source == "ocr"
+                            && line.x + line.width >= r.x
+                            && line.x <= r.x + r.width
+                            && line.y + line.height >= r.y
+                            && line.y <= r.y + r.height
+                    });
+                    if hits_sensitive {
+                        line.text = "[REDACTED_SENSITIVE]".into();
+                    }
+                }
+                ocr_out.full_text = ocr_out
+                    .lines
+                    .iter()
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+
         let screenshot = screenshot_bundle.map(|b| b.frame);
         let changed_since_previous = match (&previous_hash, &screenshot) {
             (Some(prev), Some(curr)) => dhash_distance(prev, &curr.perceptual_hash) >= 2,
@@ -131,6 +180,7 @@ pub async fn observe_desktop(
             screenshot,
             ui_elements,
             ocr,
+            sensitive_regions,
             blocked_window_detected: None,
             changed_since_previous,
         })

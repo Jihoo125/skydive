@@ -7,7 +7,7 @@ Open Skydive interacts directly with your Windows desktop and user-configured AI
 If you discover a security vulnerability (such as secret leakage, permission bypass, prompt-injection escalation, or unsafe command execution):
 
 1. **Do not** open a public issue with exploit details.
-2. Report privately via GitHub Security Advisories on the project repository (or contact the maintainers privately).
+2. Report privately via GitHub Security Advisories on the project repository or email **jihoo.lee@jihoo125.it.kr**.
 3. Include steps to reproduce, affected version, and potential impact.
 
 We aim to acknowledge security reports within 72 hours and release a fix promptly.
@@ -23,6 +23,9 @@ We aim to acknowledge security reports within 72 hours and release a fix promptl
 ### 2. Separation of Observation and Execution Permissions
 - **Observation permissions** (screen capture, UI Automation, OCR, password redaction, sensitive window blocklist) are configured independently from **Execution permissions** (mouse, keyboard, window focus, app launch, shell commands).
 - UI Automation automatically redacts fields marked `IsPassword = true` when password redaction is enabled.
+- Detected sensitive UI fields (password boxes, API keys, tokens, card numbers via UIA & OCR) are pixel-blurred directly inside captured screenshots before preview or model upload, and masked with frosted privacy shields in the HUD overlay.
+- Clarification prompts requesting passwords, `sudo`, PINs, tokens, or secrets automatically mask and blur the reply input and scrub the entered secret from Activity logs, HUD labels, and SQLite task history.
+- A one-click **Privacy Blur Mode** in the app header blurs previews, OCR text, stream output, and activity details during demos or screen sharing.
 - Windows matching configured sensitive patterns (e.g. `1Password`, `Bitwarden`, `KeePass`, `LastPass`) have screen capture and UIA withheld unless explicitly approved.
 
 ### 3. Consequential Action Confirmation & Shell Isolation
