@@ -47,38 +47,97 @@ export const OverlayApp: React.FC = () => {
         }}
       />
 
-      {/* Top Execution Indicator Pill */}
+      {/* Top Execution Indicator Pill with Step Progress & Queue Telemetry */}
       <div
         style={{
           position: "fixed",
           top: 14,
           left: "50%",
           transform: "translateX(-50%)",
-          background: "rgba(12, 16, 23, 0.88)",
+          background: "rgba(12, 16, 23, 0.90)",
           color: "#f8fafc",
-          border: "1px solid rgba(56, 189, 248, 0.55)",
+          border: state.dry_run
+            ? "1px solid rgba(245, 158, 11, 0.75)"
+            : "1px solid rgba(56, 189, 248, 0.55)",
           borderRadius: 999,
           padding: "7px 16px",
           fontSize: 13,
           fontWeight: 600,
           display: "flex",
+          flexDirection: "column",
           alignItems: "center",
-          gap: 10,
+          gap: 4,
           boxShadow: "0 8px 24px rgba(0,0,0,0.45)",
+          minWidth: 260,
         }}
       >
-        <span
-          style={{
-            width: 9,
-            height: 9,
-            borderRadius: "50%",
-            background: "#38bdf8",
-            boxShadow: "0 0 10px #38bdf8",
-          }}
-        />
-        <span>Open Skydive</span>
-        <span style={{ color: "#94a3b8" }}>•</span>
-        <span>{state.status_text}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
+          <span
+            style={{
+              width: 9,
+              height: 9,
+              borderRadius: "50%",
+              background: state.dry_run ? "#f59e0b" : "#38bdf8",
+              boxShadow: state.dry_run ? "0 0 10px #f59e0b" : "0 0 10px #38bdf8",
+            }}
+          />
+          <span>Open Skydive</span>
+          {state.dry_run && (
+            <span
+              style={{
+                background: "rgba(245, 158, 11, 0.22)",
+                color: "#fbbf24",
+                border: "1px solid rgba(245, 158, 11, 0.55)",
+                borderRadius: 999,
+                padding: "1px 7px",
+                fontSize: 10.5,
+                fontWeight: 700,
+              }}
+            >
+              DRY RUN
+            </span>
+          )}
+          <span style={{ color: "#94a3b8" }}>•</span>
+          <span>{state.status_text}</span>
+          {(state.queued_count ?? 0) > 0 && (
+            <span
+              style={{
+                background: "rgba(168, 85, 247, 0.22)",
+                color: "#d8b4fe",
+                border: "1px solid rgba(168, 85, 247, 0.5)",
+                borderRadius: 999,
+                padding: "1px 7px",
+                fontSize: 10.5,
+                fontWeight: 700,
+              }}
+            >
+              +{state.queued_count} queued
+            </span>
+          )}
+        </div>
+        {(state.step_number ?? 0) > 0 && (state.max_steps ?? 0) > 0 && (
+          <div
+            style={{
+              width: "100%",
+              height: 3,
+              background: "rgba(148, 163, 184, 0.25)",
+              borderRadius: 999,
+              overflow: "hidden",
+            }}
+          >
+            <div
+              style={{
+                width: `${Math.min(
+                  100,
+                  Math.round(((state.step_number ?? 0) / Math.max(1, state.max_steps ?? 1)) * 100)
+                )}%`,
+                height: "100%",
+                background: state.dry_run ? "#f59e0b" : "#38bdf8",
+                transition: "width 0.25s ease",
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Frosted Privacy Blur Masks Over Detected Sensitive Fields */}

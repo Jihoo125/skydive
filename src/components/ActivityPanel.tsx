@@ -38,6 +38,7 @@ interface ActivityPanelProps {
   onReplyToQuestion: (reply: string, isSensitive: boolean) => void;
   onReplyWithVault?: (vaultEntryId: string) => void;
   onExportMarkdown?: (sessionId: string) => void;
+  onExportJson?: (sessionId: string) => void;
   onCopyResult?: (text: string) => void;
   onRerunInstruction?: (instruction: string) => void;
   onSaveAsWorkflow?: (instruction: string) => void;
@@ -90,6 +91,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   onReplyToQuestion,
   onReplyWithVault,
   onExportMarkdown,
+  onExportJson,
   onCopyResult,
   onRerunInstruction,
   onSaveAsWorkflow,
@@ -376,32 +378,74 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
               </div>
             )}
 
-            {/* Live Telemetry & Metrics Strip */}
+            {/* Live Telemetry & Metrics Strip with UIA/Coord Ratio Bar */}
             {agentState.metrics &&
               (agentState.metrics.actions_executed > 0 || agentState.metrics.total_tokens > 0) && (
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                  <span className="badge badge-neutral">
-                    Actions: {agentState.metrics.actions_executed} (UIA: {agentState.metrics.uia_actions}, Coord: {agentState.metrics.coordinate_actions})
-                  </span>
-                  {agentState.metrics.total_tokens > 0 && (
-                    <span className="badge badge-purple">
-                      Tokens: {agentState.metrics.total_tokens.toLocaleString()} ({agentState.metrics.prompt_tokens.toLocaleString()} in / {agentState.metrics.completion_tokens.toLocaleString()} out)
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                    <span className="badge badge-neutral">
+                      Actions: {agentState.metrics.actions_executed} (UIA: {agentState.metrics.uia_actions}, Coord: {agentState.metrics.coordinate_actions})
                     </span>
-                  )}
-                  {agentState.metrics.sensitive_regions_blurred > 0 && (
-                    <span className="badge badge-warning">
-                      Blurred Regions: {agentState.metrics.sensitive_regions_blurred}
-                    </span>
-                  )}
-                  {agentState.session_id && onExportMarkdown && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      style={{ marginLeft: "auto" }}
-                      onClick={() => onExportMarkdown(agentState.session_id!)}
+                    {agentState.metrics.total_tokens > 0 && (
+                      <span className="badge badge-purple">
+                        Tokens: {agentState.metrics.total_tokens.toLocaleString()} ({agentState.metrics.prompt_tokens.toLocaleString()} in / {agentState.metrics.completion_tokens.toLocaleString()} out)
+                      </span>
+                    )}
+                    {agentState.metrics.sensitive_regions_blurred > 0 && (
+                      <span className="badge badge-warning">
+                        Blurred Regions: {agentState.metrics.sensitive_regions_blurred}
+                      </span>
+                    )}
+                    {agentState.session_id && (onExportMarkdown || onExportJson) && (
+                      <div style={{ display: "flex", gap: 4, marginLeft: "auto" }}>
+                        {onExportMarkdown && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onExportMarkdown(agentState.session_id!)}
+                          >
+                            <Download size={12} /> MD
+                          </button>
+                        )}
+                        {onExportJson && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onExportJson(agentState.session_id!)}
+                          >
+                            <Download size={12} /> JSON
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {agentState.metrics.actions_executed > 0 && (
+                    <div
+                      title={`Semantic UIA grounding ratio: ${Math.round(
+                        (agentState.metrics.uia_actions /
+                          Math.max(1, agentState.metrics.actions_executed)) *
+                          100
+                      )}%`}
+                      style={{
+                        height: 4,
+                        borderRadius: 999,
+                        background: "var(--bg-input)",
+                        overflow: "hidden",
+                        display: "flex",
+                      }}
                     >
-                      <Download size={12} /> Export MD
-                    </button>
+                      <div
+                        style={{
+                          width: `${Math.round(
+                            (agentState.metrics.uia_actions /
+                              Math.max(1, agentState.metrics.actions_executed)) *
+                              100
+                          )}%`,
+                          background: "var(--accent)",
+                        }}
+                      />
+                      <div style={{ flex: 1, background: "var(--purple)" }} />
+                    </div>
                   )}
                 </div>
               )}
@@ -600,6 +644,16 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                           title="Export session report as Markdown"
                         >
                           <Download size={12} /> MD
+                        </button>
+                      )}
+                      {onExportJson && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onExportJson(s.id)}
+                          title="Export full structured session audit log as JSON"
+                        >
+                          <Download size={12} /> JSON
                         </button>
                       )}
                       {onDeleteSession && (

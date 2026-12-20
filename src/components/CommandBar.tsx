@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   Compass,
   FlaskConical,
+  ListPlus,
   Mic,
   MicOff,
   Pause,
@@ -13,6 +14,7 @@ import {
   VolumeX,
   Sparkles,
   Loader2,
+  X,
   Zap,
 } from "lucide-react";
 import type { AgentStateSnapshot, AppSettings, WorkflowRecord } from "@/types";
@@ -23,6 +25,9 @@ interface CommandBarProps {
   onInstructionChange: (val: string) => void;
   onSubmit: () => void;
   onInjectGuidance?: () => void;
+  onEnqueueTask?: () => void;
+  onRemoveQueuedTask?: (queueId: string) => void;
+  onClearTaskQueue?: () => void;
   onStop: () => void;
   onPause: () => void;
   onResume: () => void;
@@ -95,6 +100,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   onInstructionChange,
   onSubmit,
   onInjectGuidance,
+  onEnqueueTask,
+  onRemoveQueuedTask,
+  onClearTaskQueue,
   onStop,
   onPause,
   onResume,
@@ -178,9 +186,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           rows={miniMode ? 1 : 2}
           placeholder={
             isRunning
-              ? "Send a live steering nudge to the running agent… (Enter to guide without stopping)"
+              ? "Guide the running agent (Enter) or click + Queue to chain a follow-up task…"
               : hasEndpoint
-              ? "Tell Open Skydive what to do on your Windows desktop… (Enter to run, Shift+Enter for new line)"
+              ? "Tell Open Skydive what to do… (Enter to run • /dry /step /blur /queue /help • Ctrl+P Palette)"
               : "Configure an AI endpoint in Settings to get started, or draft your instruction here…"
           }
           value={interimTranscript ? `${instruction}${instruction ? " " : ""}${interimTranscript}` : instruction}
@@ -261,6 +269,17 @@ export const CommandBar: React.FC<CommandBarProps> = ({
                 >
                   <Compass size={15} />
                   <span>Guide</span>
+                </button>
+              )}
+              {onEnqueueTask && instruction.trim() && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={onEnqueueTask}
+                  title="Queue this instruction to run automatically after the current task finishes"
+                >
+                  <ListPlus size={15} />
+                  <span>+ Queue</span>
                 </button>
               )}
               {agentState.paused ? (
@@ -424,6 +443,58 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           </span>
         </div>
       </div>
+
+      {(agentState.queued_tasks?.length ?? 0) > 0 && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            flexWrap: "wrap",
+            paddingTop: 6,
+            borderTop: "1px solid var(--border-subtle)",
+          }}
+          aria-label="Sequential Task Queue"
+        >
+          <span className="badge badge-purple">
+            Queue ({agentState.queued_tasks!.length})
+          </span>
+          {agentState.queued_tasks!.map((item, idx) => (
+            <span
+              key={item.id}
+              className="badge badge-neutral"
+              style={{ display: "inline-flex", alignItems: "center", gap: 5, maxWidth: 280 }}
+              title={item.instruction}
+            >
+              <span>
+                #{idx + 1}: {item.instruction.slice(0, 36)}
+                {item.instruction.length > 36 ? "…" : ""}
+              </span>
+              {onRemoveQueuedTask && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ border: "none", padding: 0, cursor: "pointer", display: "inline-flex" }}
+                  aria-label={`Remove queued task ${idx + 1}`}
+                  onClick={() => onRemoveQueuedTask(item.id)}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </span>
+          ))}
+          {onClearTaskQueue && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              style={{ marginLeft: "auto", fontSize: 11 }}
+              onClick={onClearTaskQueue}
+            >
+              Clear Queue
+            </button>
+          )}
+        </div>
+      )}
 
       {!isRunning && !miniMode && (
         <div className="example-chips">

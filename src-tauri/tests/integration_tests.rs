@@ -239,6 +239,7 @@ fn mock_observation(elements: Vec<UiElementNode>, win_title: &str) -> DesktopObs
         ui_elements: elements,
         ocr: None,
         sensitive_regions: Vec::new(),
+        som_annotated_count: 0,
         blocked_window_detected: None,
         changed_since_previous: true,
     }
@@ -2154,6 +2155,209 @@ async fn test_fetch_remote_models_supports_openai_and_gemini_formats() {
     assert_eq!(
         models2,
         vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn test_task_queue_sequential_execution_and_agent_memory_injection() {
+    let (base_url, recorded) = spawn_mock_server(|_req, idx| {
+        let msg = if idx == 0 {
+            "First task completed cleanly."
+        } else {
+            "Second queued task completed cleanly."
+        };
+        let plan = serde_json::json!({
+            "reasoning_summary": msg,
+            "plan_steps": ["Complete"],
+            "goal_status": "completed",
+            "user_message": msg,
+            "actions": []
+        });
+        MockHttpReply {
+            status_line: "200 OK".into(),
+            content_type: "application/json".into(),
+            body: serde_json::json!({
+                "model": "queue-mock",
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            })
+            .to_string(),
+            // Brief delay on task 1 so test reliably enqueues task 2 while task 1 is active
+            delay_ms: if idx == 0 { 160 } else { 0 },
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let now = chrono::Utc::now();
+    db.upsert_memory(&open_skydive_lib::models::MemoryItemRecord {
+        id: "mem-q1".into(),
+        category: "Paths".into(),
+        content: "My workspace lives in A:\\skydv".into(),
+        enabled: true,
+        pinned: true,
+        created_at: now,
+        updated_at: now,
+    })
+    .unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Queue Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "queue-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Desktop"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db,
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    // Start task 1 and immediately enqueue task 2 while task 1 is in flight
+    orch.start_task("First task".into(), Some(ep.id.clone()))
+        .unwrap();
+    orch.enqueue_task("Second queued task".into(), Some(ep.id), true)
+        .unwrap();
+
+    // Wait for both tasks to finish sequentially
+    let mut both_done = false;
+    for _ in 0..120 {
+        let req_count = recorded.lock().unwrap().len();
+        let st = orch.current_state();
+        if req_count >= 2 && st.status == AgentStatus::Completed && st.queued_tasks.is_empty() {
+            both_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        both_done,
+        "Sequential task queue must auto-advance and complete task 2"
+    );
+
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].body.contains("LOCAL AGENT MEMORY"));
+    assert!(reqs[0].body.contains("My workspace lives in A:\\\\skydv") || reqs[0].body.contains("My workspace lives in A:\\skydv"));
+    assert!(reqs[1].body.contains("Second queued task"));
+    assert!(reqs[1].body.contains("First task completed cleanly."));
+}
+
+#[tokio::test]
+async fn test_sandboxed_filesystem_tools_in_agent_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_path = dir.path().to_string_lossy().to_string();
+    let readme_path = dir.path().join("README.txt");
+    std::fs::write(
+        &readme_path,
+        "Project Alpha\nAPI_KEY=sk-proj-supersecretkeyvalue987654321\n",
+    )
+    .unwrap();
+    let readme_str = readme_path.to_string_lossy().to_string();
+    let dir_for_srv = dir_path.clone();
+    let file_for_srv = readme_str.clone();
+
+    let (base_url, recorded) = spawn_mock_server(move |_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Inspecting workspace directory and README.txt",
+                "plan_steps": ["List dir", "Read README.txt"],
+                "goal_status": "in_progress",
+                "actions": [
+                    { "type": "list_directory", "path": dir_for_srv, "description": "List temp workspace" },
+                    { "type": "read_text_file", "path": file_for_srv, "description": "Read README.txt" }
+                ]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "fs-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Read README safely",
+                "plan_steps": ["Summarize"],
+                "goal_status": "completed",
+                "user_message": "Found Project Alpha in README.txt.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "fs-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.observation.allow_filesystem_read = true;
+    settings.observation.allowed_fs_roots = vec![dir_path];
+    settings.agent.action_settle_delay_ms = 20;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "FS Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "fs-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "VS Code"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db,
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    orch.start_task("Inspect workspace README".into(), Some(ep.id))
+        .unwrap();
+
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed);
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.len() >= 2);
+    assert!(reqs[1].body.contains("README.txt"));
+    assert!(reqs[1].body.contains("Project Alpha"));
+    assert!(
+        !reqs[1].body.contains("sk-proj-supersecretkeyvalue987654321"),
+        "Secrets inside read_text_file must be redacted before being sent to AI model"
     );
 }
 

@@ -2,8 +2,8 @@ pub mod credentials;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppSettings, EndpointConfig, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
-    WorkflowRecord,
+    AppSettings, EndpointConfig, MemoryItemRecord, TaskEventRecord, TaskSessionRecord,
+    VaultEntryMetadata, WorkflowRecord,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -108,6 +108,16 @@ impl Database {
                 username TEXT,
                 match_hints_json TEXT NOT NULL,
                 notes TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_memories (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                pinned INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -671,6 +681,77 @@ impl Database {
         let n = conn.execute("DELETE FROM vault_entries WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+
+    // ---- Local Persistent Agent Memory ----
+
+    pub fn list_memories(&self) -> AppResult<Vec<MemoryItemRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, category, content, enabled, pinned, created_at, updated_at
+             FROM agent_memories ORDER BY pinned DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created: String = row.get(5)?;
+            let updated: String = row.get(6)?;
+            Ok(MemoryItemRecord {
+                id: row.get(0)?,
+                category: row.get(1)?,
+                content: row.get(2)?,
+                enabled: row.get::<_, i64>(3)? != 0,
+                pinned: row.get::<_, i64>(4)? != 0,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_memory(&self, item: &MemoryItemRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO agent_memories (id, category, content, enabled, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                category = excluded.category,
+                content = excluded.content,
+                enabled = excluded.enabled,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at",
+            params![
+                item.id,
+                item.category,
+                item.content,
+                if item.enabled { 1 } else { 0 },
+                if item.pinned { 1 } else { 0 },
+                item.created_at.to_rfc3339(),
+                item.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let n = conn.execute("DELETE FROM agent_memories WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -801,5 +882,38 @@ mod tests {
         // Cascaded event deletion verified
         assert!(db.list_session_events("sess-0").unwrap().is_empty());
         assert_eq!(db.list_session_events("sess-4").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agent_memories_crud_and_pin_ordering() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let m1 = MemoryItemRecord {
+            id: "mem-1".into(),
+            category: "Preferences".into(),
+            content: "Prefer dark theme".into(),
+            enabled: true,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let m2 = MemoryItemRecord {
+            id: "mem-2".into(),
+            category: "Paths".into(),
+            content: "Projects live in A:\\skydv".into(),
+            enabled: true,
+            pinned: true,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_memory(&m1).unwrap();
+        db.upsert_memory(&m2).unwrap();
+
+        let list = db.list_memories().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "mem-2", "Pinned memory must sort first");
+
+        assert!(db.delete_memory("mem-1").unwrap());
+        assert_eq!(db.list_memories().unwrap().len(), 1);
     }
 }

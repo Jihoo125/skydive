@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   AlertCircle,
   CheckCircle2,
+  Command,
   Cpu,
   EyeOff,
   Maximize2,
@@ -15,6 +16,7 @@ import {
 import { api, formatError } from "@/api/tauri";
 import { ActivityPanel } from "@/components/ActivityPanel";
 import { CommandBar } from "@/components/CommandBar";
+import { CommandPalette, type PaletteCommand } from "@/components/CommandPalette";
 import { DesktopVisualizer } from "@/components/DesktopVisualizer";
 import { SettingsModal, type SettingsTab } from "@/components/SettingsModal";
 import { WorkflowsModal } from "@/components/WorkflowsModal";
@@ -59,6 +61,8 @@ const DEFAULT_SETTINGS: AppSettings = {
     blur_sensitive_in_overlay: true,
     mask_sensitive_replies: true,
     blocked_window_patterns: ["1Password", "Bitwarden", "KeePass", "LastPass"],
+    allow_filesystem_read: false,
+    allowed_fs_roots: [],
   },
   execution: {
     allow_mouse_control: true,
@@ -83,6 +87,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     max_uia_elements: 220,
     uia_max_depth: 10,
     ocr_language: null,
+    annotate_screenshots_with_som: true,
   },
   shortcuts: {
     global_stop_shortcut: "Ctrl+Shift+X",
@@ -173,6 +178,7 @@ export const App: React.FC = () => {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: "info" | "success" | "error" } | null>(
     null
   );
@@ -363,10 +369,10 @@ export const App: React.FC = () => {
     void api.setMiniMode(true, needsExtra ? 285 : 178).catch(() => {});
   }, [miniMode, agentState.pending_approval, agentState.pending_question]);
 
-  // In-app keyboard shortcuts (Esc to stop, Ctrl+K focus input, Ctrl+M mini bar, Ctrl+B privacy blur, Ctrl+, settings)
+  // In-app keyboard shortcuts (Esc to stop, Ctrl+K focus input, Ctrl+P palette, Ctrl+M mini bar, Ctrl+B privacy blur, Ctrl+, settings)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !settingsOpen && !workflowsOpen) {
+      if (e.key === "Escape" && !settingsOpen && !workflowsOpen && !paletteOpen) {
         if (
           ["observing", "thinking", "executing", "paused", "awaiting_approval"].includes(
             agentState.status
@@ -376,18 +382,21 @@ export const App: React.FC = () => {
         }
         return;
       }
-      if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+      if (e.ctrlKey && !e.altKey) {
         const key = e.key.toLowerCase();
-        if (key === "k") {
+        if (key === "p") {
+          e.preventDefault();
+          setPaletteOpen((prev) => !prev);
+        } else if (!e.shiftKey && key === "k") {
           e.preventDefault();
           document.getElementById("skydive-command-input")?.focus();
-        } else if (key === "m") {
+        } else if (!e.shiftKey && key === "m") {
           e.preventDefault();
           toggleMiniMode();
-        } else if (key === ",") {
+        } else if (!e.shiftKey && key === ",") {
           e.preventDefault();
           setSettingsOpen((prev) => !prev);
-        } else if (key === "b") {
+        } else if (!e.shiftKey && key === "b") {
           e.preventDefault();
           const cur = settingsRef.current;
           void handleSaveSettings({
@@ -399,7 +408,7 @@ export const App: React.FC = () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [agentState.status, settingsOpen, workflowsOpen, toggleMiniMode]);
+  }, [agentState.status, settingsOpen, workflowsOpen, paletteOpen, toggleMiniMode]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     setSettings(next);
@@ -426,6 +435,83 @@ export const App: React.FC = () => {
   const handleStartTask = async () => {
     const prompt = instruction.trim();
     if (!prompt) return;
+
+    // Inline slash commands for power-user instant control
+    if (prompt.startsWith("/")) {
+      const [rawCmd, ...rest] = prompt.split(/\s+/);
+      const cmd = rawCmd.toLowerCase();
+      const arg = rest.join(" ").trim();
+      if (cmd === "/dry") {
+        setInstruction("");
+        const next = !settings.agent.dry_run_mode;
+        await handleSaveSettings({
+          ...settings,
+          agent: { ...settings.agent, dry_run_mode: next },
+        });
+        notify(`Dry-Run Mode ${next ? "enabled" : "disabled"}.`, "info");
+        return;
+      }
+      if (cmd === "/step") {
+        setInstruction("");
+        const next = !settings.agent.step_by_step_mode;
+        await handleSaveSettings({
+          ...settings,
+          agent: { ...settings.agent, step_by_step_mode: next },
+        });
+        notify(`Step-by-Step Mode ${next ? "enabled" : "disabled"}.`, "info");
+        return;
+      }
+      if (cmd === "/blur") {
+        setInstruction("");
+        const next = !settings.privacy.privacy_blur_mode;
+        await handleSaveSettings({
+          ...settings,
+          privacy: { ...settings.privacy, privacy_blur_mode: next },
+        });
+        notify(`Privacy Blur Mode ${next ? "enabled" : "disabled"}.`, "info");
+        return;
+      }
+      if (cmd === "/mini") {
+        setInstruction("");
+        toggleMiniMode();
+        return;
+      }
+      if (cmd === "/inspect") {
+        setInstruction("");
+        void handleCapturePreview(true);
+        return;
+      }
+      if (cmd === "/clear") {
+        setInstruction("");
+        setEvents([]);
+        setStreamBuffer("");
+        notify("Cleared live activity timeline.", "info");
+        return;
+      }
+      if (cmd === "/queue") {
+        if (!arg) {
+          notify("Usage: /queue <instruction to add to sequential queue>", "info");
+          return;
+        }
+        try {
+          await api.enqueueAgentTask(arg, activeEndpointId || null, continueContext);
+          setInstruction("");
+          notify("Added task to sequential queue.", "success");
+        } catch (err) {
+          notify(formatError(err), "error");
+        }
+        return;
+      }
+      if (cmd === "/help") {
+        setInstruction("");
+        notify(
+          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clear • Press Ctrl+P for Command Palette.",
+          "info"
+        );
+        return;
+      }
+    }
+
     if (startDelaySec <= 0) {
       await launchTaskImmediate(prompt);
       return;
@@ -451,6 +537,35 @@ export const App: React.FC = () => {
       await api.injectUserGuidance(msg);
       setInstruction("");
       notify("Sent live guidance to running agent.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleEnqueueTask = async () => {
+    const msg = instruction.trim();
+    if (!msg) return;
+    try {
+      await api.enqueueAgentTask(msg, activeEndpointId || null, continueContext);
+      setInstruction("");
+      notify("Queued task to run after the active task completes.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleRemoveQueuedTask = async (queueId: string) => {
+    try {
+      await api.removeQueuedTask(queueId);
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleClearTaskQueue = async () => {
+    try {
+      await api.clearTaskQueue();
+      notify("Cleared queued tasks.", "info");
     } catch (err) {
       notify(formatError(err), "error");
     }
@@ -590,6 +705,22 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleExportJson = async (sessionId: string) => {
+    try {
+      const json = await api.exportSessionJson(sessionId);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `open-skydive-audit-${sessionId.slice(0, 8)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify("Exported structured JSON audit log.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
   const handleCapturePreview = async (withOcr: boolean) => {
     setCapturing(true);
     try {
@@ -649,6 +780,147 @@ export const App: React.FC = () => {
       notify(formatError(err), "error");
     }
   };
+
+  const paletteCommands: PaletteCommand[] = useMemo(() => {
+    const list: PaletteCommand[] = [
+      {
+        id: "act-inspect",
+        group: "Action",
+        label: "Inspect Desktop Now (Screenshot + UIA + OCR + SoM)",
+        hint: "/inspect",
+        run: () => void handleCapturePreview(true),
+      },
+      {
+        id: "act-dry",
+        group: "Toggle",
+        label: `Dry-Run Simulation Mode (${settings.agent.dry_run_mode ? "ON" : "OFF"})`,
+        hint: "/dry",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            agent: { ...settings.agent, dry_run_mode: !settings.agent.dry_run_mode },
+          }),
+      },
+      {
+        id: "act-step",
+        group: "Toggle",
+        label: `Step-by-Step Debugging Mode (${settings.agent.step_by_step_mode ? "ON" : "OFF"})`,
+        hint: "/step",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            agent: { ...settings.agent, step_by_step_mode: !settings.agent.step_by_step_mode },
+          }),
+      },
+      {
+        id: "act-som",
+        group: "Toggle",
+        label: `Set-of-Mark Visual Element Tags (${settings.capture.annotate_screenshots_with_som !== false ? "ON" : "OFF"})`,
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            capture: {
+              ...settings.capture,
+              annotate_screenshots_with_som: settings.capture.annotate_screenshots_with_som === false,
+            },
+          }),
+      },
+      {
+        id: "act-blur",
+        group: "Toggle",
+        label: `Privacy Blur Mode (${settings.privacy.privacy_blur_mode ? "ON" : "OFF"})`,
+        hint: "Ctrl+B",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            privacy: { ...settings.privacy, privacy_blur_mode: !settings.privacy.privacy_blur_mode },
+          }),
+      },
+      {
+        id: "act-mini",
+        group: "View",
+        label: miniMode ? "Expand to Full Workspace" : "Switch to Always-on-Top Mini Bar",
+        hint: "Ctrl+M",
+        run: toggleMiniMode,
+      },
+      {
+        id: "act-theme",
+        group: "View",
+        label: `Switch to ${resolvedTheme === "dark" ? "Light" : "Dark"} Theme`,
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            appearance: {
+              ...settings.appearance,
+              theme: resolvedTheme === "dark" ? "light" : "dark",
+            },
+          }),
+      },
+      {
+        id: "act-workflows",
+        group: "Open",
+        label: "Open Saved Workflows & Templates",
+        run: () => setWorkflowsOpen(true),
+      },
+    ];
+
+    const settingsSections: Array<[SettingsTab, string]> = [
+      ["endpoints", "Settings: AI Endpoints"],
+      ["memory", "Settings: Local Agent Memory"],
+      ["vault", "Settings: Encrypted Credential Vault"],
+      ["permissions", "Settings: Permissions & Safety"],
+      ["general", "Settings: General & Agent"],
+      ["capture", "Settings: Capture, Multi-Monitor & OCR"],
+      ["voice", "Settings: Voice (STT / TTS)"],
+      ["shortcuts", "Settings: Keyboard Shortcuts"],
+      ["privacy", "Settings: Privacy & Backups"],
+      ["diagnostics", "Settings: Logs & Diagnostics"],
+    ];
+    for (const [sec, label] of settingsSections) {
+      list.push({
+        id: `nav-${sec}`,
+        group: "Settings",
+        label,
+        run: () => {
+          setSettingsTab(sec);
+          setSettingsOpen(true);
+        },
+      });
+    }
+
+    for (const ep of endpoints) {
+      list.push({
+        id: `ep-${ep.id}`,
+        group: "Endpoint",
+        label: `Switch to ${ep.display_name}`,
+        hint: ep.model_id,
+        run: () => {
+          setActiveEndpointId(ep.id);
+          void api.setDefaultEndpoint(ep.id).then(() => refreshEndpoints()).catch(() => {});
+          notify(`Switched active endpoint to "${ep.display_name}".`, "success");
+        },
+      });
+    }
+
+    for (const wf of workflows) {
+      list.push({
+        id: `wf-${wf.id}`,
+        group: "Workflow",
+        label: wf.name,
+        hint: wf.category,
+        keywords: wf.instruction,
+        run: () => {
+          if (wf.instruction.includes("{{")) {
+            setWorkflowsOpen(true);
+          } else {
+            void handleRunWorkflow(wf);
+          }
+        },
+      });
+    }
+
+    return list;
+  }, [endpoints, workflows, settings, miniMode, resolvedTheme, toggleMiniMode, refreshEndpoints, notify]);
 
   return (
     <div
@@ -710,6 +982,19 @@ export const App: React.FC = () => {
               </>
             )}
           </div>
+
+          {!miniMode && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setPaletteOpen(true)}
+              title="Open Command Palette (Ctrl+P)"
+              aria-label="Open command palette"
+            >
+              <Command size={14} style={{ color: "var(--accent)" }} />
+              <span>Palette</span>
+            </button>
+          )}
 
           {!miniMode && (
             <button
@@ -809,6 +1094,9 @@ export const App: React.FC = () => {
           onInstructionChange={setInstruction}
           onSubmit={() => void handleStartTask()}
           onInjectGuidance={() => void handleInjectGuidance()}
+          onEnqueueTask={() => void handleEnqueueTask()}
+          onRemoveQueuedTask={(qid) => void handleRemoveQueuedTask(qid)}
+          onClearTaskQueue={() => void handleClearTaskQueue()}
           onStop={() => void handleStopTask()}
           onPause={() => void handlePauseTask()}
           onResume={() => void handleResumeTask()}
@@ -954,6 +1242,7 @@ export const App: React.FC = () => {
               onReplyToQuestion={(ans, isSens) => void handleReplyToQuestion(ans, isSens)}
               onReplyWithVault={(entryId) => void handleReplyWithVault(entryId)}
               onExportMarkdown={(sid) => void handleExportMarkdown(sid)}
+              onExportJson={(sid) => void handleExportJson(sid)}
               onCopyResult={(txt) => void handleCopyResult(txt)}
               onRerunInstruction={(instr) => {
                 setInstruction(instr);
@@ -1003,6 +1292,13 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Command Palette (Ctrl+P) */}
+      <CommandPalette
+        open={paletteOpen}
+        commands={paletteCommands}
+        onClose={() => setPaletteOpen(false)}
+      />
 
       {/* Workflows Library Modal */}
       <WorkflowsModal

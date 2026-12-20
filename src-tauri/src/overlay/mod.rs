@@ -32,6 +32,14 @@ pub struct OverlayUpdatePayload {
     pub sensitive_regions: Vec<SensitiveRegion>,
     pub elements: Vec<OverlayElementBox>,
     pub ripple_nonce: u64,
+    #[serde(default)]
+    pub step_number: u32,
+    #[serde(default)]
+    pub max_steps: u32,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub queued_count: usize,
 }
 
 /// Synchronizes the transparent click-through desktop overlay window and broadcasts visual state.

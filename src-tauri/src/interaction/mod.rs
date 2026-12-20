@@ -84,6 +84,15 @@ pub enum ResolvedAction {
     ClipboardRead {
         label: String,
     },
+    ListDirectory {
+        path: String,
+        label: String,
+    },
+    ReadTextFile {
+        path: String,
+        max_bytes: Option<usize>,
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -135,6 +144,8 @@ impl ResolvedAction {
             | ResolvedAction::TypeText { label, .. }
             | ResolvedAction::ClipboardWrite { label, .. }
             | ResolvedAction::ClipboardRead { label, .. }
+            | ResolvedAction::ListDirectory { label, .. }
+            | ResolvedAction::ReadTextFile { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -297,6 +308,31 @@ pub fn resolve_proposed_action(
             label,
         }),
         ProposedAction::ClipboardRead { .. } => Ok(ResolvedAction::ClipboardRead { label }),
+        ProposedAction::ListDirectory { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "list_directory requires a non-empty folder path".into(),
+                ));
+            }
+            Ok(ResolvedAction::ListDirectory {
+                path: path.trim().to_string(),
+                label,
+            })
+        }
+        ProposedAction::ReadTextFile {
+            path, max_bytes, ..
+        } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "read_text_file requires a non-empty file path".into(),
+                ));
+            }
+            Ok(ResolvedAction::ReadTextFile {
+                path: path.trim().to_string(),
+                max_bytes: *max_bytes,
+                label,
+            })
+        }
         ProposedAction::KeyPress { key, .. } => {
             if input_win32::parse_virtual_key(key).is_none() {
                 return Err(AppError::InvalidInput(format!("Unsupported key '{}'", key)));
@@ -615,6 +651,35 @@ impl InteractionBackend for Win32InteractionBackend {
                     } else {
                         format!("Clipboard text: {}", safe_preview)
                     },
+                    target_point: None,
+                })
+            }
+            ResolvedAction::ListDirectory { path, .. } => {
+                let target = path.clone();
+                let listing = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_list_directory(&target, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: listing,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::ReadTextFile {
+                path, max_bytes, ..
+            } => {
+                let target = path.clone();
+                let cap = *max_bytes;
+                let content = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_read_text_file(&target, cap, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: content,
                     target_point: None,
                 })
             }

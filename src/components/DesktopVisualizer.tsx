@@ -392,6 +392,14 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                 {shot.encoded_width}×{shot.encoded_height} ({Math.round(shot.byte_size / 1024)} KB)
               </span>
             )}
+            {(observation?.som_annotated_count ?? 0) > 0 && (
+              <span
+                className="badge badge-purple"
+                title="Set-of-Mark numbered visual element tags painted directly onto the vision frame"
+              >
+                SoM: {observation!.som_annotated_count} tags
+              </span>
+            )}
             {sensitiveRegions.length > 0 && (
               <span className="badge badge-warning" title="Sensitive fields automatically blurred">
                 <Lock size={11} />

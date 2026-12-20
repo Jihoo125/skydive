@@ -4,8 +4,8 @@ use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
     AppSettings, DiagnosticLogEntry, DiscoveredLocalModel, EndpointConfig, EndpointExportBundle,
-    EndpointTestResult, EndpointUpsertRequest, TaskEventRecord, TaskSessionRecord,
-    VaultEntryMetadata, VaultUpsertRequest, WorkflowRecord,
+    EndpointTestResult, EndpointUpsertRequest, MemoryItemRecord, TaskEventRecord,
+    TaskSessionRecord, VaultEntryMetadata, VaultUpsertRequest, WorkflowRecord,
 };
 use crate::perception::capture::{list_monitors, MonitorInfo};
 use crate::perception::ocr::available_ocr_languages;
@@ -488,6 +488,67 @@ pub fn export_session_markdown(state: State<'_, AppState>, session_id: String) -
     Ok(md)
 }
 
+#[tauri::command]
+pub fn export_session_json(state: State<'_, AppState>, session_id: String) -> AppResult<String> {
+    let session = state
+        .db
+        .list_sessions(200)?
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| AppError::InvalidInput(format!("Session '{}' not found", session_id)))?;
+    let events = state.db.list_session_events(&session_id)?;
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "exported_at": Utc::now().to_rfc3339(),
+        "session": session,
+        "events": events
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+// ---- Local Agent Memory ----
+
+#[tauri::command]
+pub fn list_memories(state: State<'_, AppState>) -> AppResult<Vec<MemoryItemRecord>> {
+    state.db.list_memories()
+}
+
+#[tauri::command]
+pub fn upsert_memory(
+    state: State<'_, AppState>,
+    mut memory: MemoryItemRecord,
+) -> AppResult<MemoryItemRecord> {
+    let trimmed = memory.content.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Memory content cannot be empty".into(),
+        ));
+    }
+    let now = Utc::now();
+    if memory.id.trim().is_empty() {
+        memory.id = uuid::Uuid::new_v4().to_string();
+        memory.created_at = now;
+    }
+    memory.content = trimmed;
+    if memory.category.trim().is_empty() {
+        memory.category = "Preferences".into();
+    }
+    memory.updated_at = now;
+    state.db.upsert_memory(&memory)?;
+    state.logger.info("memory", format!("Saved local memory item ({})", memory.category));
+    Ok(memory)
+}
+
+#[tauri::command]
+pub fn delete_memory(state: State<'_, AppState>, memory_id: String) -> AppResult<bool> {
+    let deleted = state.db.delete_memory(&memory_id)?;
+    if deleted {
+        state.logger.info("memory", format!("Deleted memory item {}", memory_id));
+    }
+    Ok(deleted)
+}
+
 // ---- Desktop Perception ----
 
 #[tauri::command]
@@ -581,6 +642,31 @@ pub fn reply_to_agent(
 #[tauri::command]
 pub fn inject_user_guidance(state: State<'_, AppState>, message: String) -> AppResult<()> {
     state.orchestrator.inject_user_guidance(message)
+}
+
+#[tauri::command]
+pub async fn enqueue_agent_task(
+    state: State<'_, AppState>,
+    instruction: String,
+    endpoint_id: Option<String>,
+    continue_context: Option<bool>,
+) -> AppResult<String> {
+    state.orchestrator.enqueue_task(
+        instruction,
+        endpoint_id,
+        continue_context.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn remove_queued_task(state: State<'_, AppState>, queue_id: String) -> AppResult<bool> {
+    state.orchestrator.remove_queued_task(&queue_id)
+}
+
+#[tauri::command]
+pub fn clear_task_queue(state: State<'_, AppState>) -> AppResult<()> {
+    state.orchestrator.clear_task_queue();
+    Ok(())
 }
 
 // ---- Voice ----

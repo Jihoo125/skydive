@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Brain,
   Copy,
   Cpu,
   Download,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import { EndpointManager } from "@/components/EndpointManager";
+import { MemoryManager } from "@/components/MemoryManager";
 import { VaultManager } from "@/components/VaultManager";
 import { listMicrophones, type AudioInputDevice } from "@/voice/voiceEngine";
 import type {
@@ -33,6 +35,7 @@ import type {
 
 export type SettingsTab =
   | "endpoints"
+  | "memory"
   | "vault"
   | "permissions"
   | "general"
@@ -75,6 +78,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [logLevel, setLogLevel] = useState("ALL");
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
   const [blockedInput, setBlockedInput] = useState("");
+  const [allowedFsRootsInput, setAllowedFsRootsInput] = useState("");
   const [allowedWindowsInput, setAllowedWindowsInput] = useState("");
   const [customInstructionsInput, setCustomInstructionsInput] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -106,6 +110,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setDraft(settings);
     setBlockedInput(settings.observation.blocked_window_patterns.join("\n"));
+    setAllowedFsRootsInput((settings.observation.allowed_fs_roots ?? []).join("\n"));
     setAllowedWindowsInput((settings.execution.allowed_window_patterns ?? []).join("\n"));
     setCustomInstructionsInput(settings.agent.custom_instructions ?? "");
   }, [settings]);
@@ -212,6 +217,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const navItems: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: "endpoints", label: "AI Endpoints", icon: <Cpu size={15} /> },
+    { id: "memory", label: "Agent Memory", icon: <Brain size={15} /> },
     { id: "vault", label: "Credential Vault", icon: <KeyRound size={15} /> },
     { id: "permissions", label: "Permissions & Safety", icon: <Shield size={15} /> },
     { id: "general", label: "General & Agent", icon: <Sliders size={15} /> },
@@ -256,6 +262,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onNotify={onNotify}
               />
             )}
+
+            {tab === "memory" && <MemoryManager onNotify={onNotify} />}
 
             {tab === "vault" && <VaultManager onNotify={onNotify} />}
 
@@ -408,6 +416,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }
                     />
                   </div>
+                  <div className="toggle-row">
+                    <div className="toggle-info">
+                      <span className="toggle-label">Allow Sandboxed Read-Only Workspace File Inspection</span>
+                      <span className="toggle-hint">Opt-in read-only folder listing and UTF-8 text file reading (8 KB cap, auto-redacts API keys, always blocks .ssh/.env/.pem/keys).</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.observation.allow_filesystem_read)}
+                      onChange={(e) =>
+                        void commitSettings({
+                          ...draft,
+                          observation: {
+                            ...draft.observation,
+                            allow_filesystem_read: e.target.checked,
+                          },
+                        })
+                      }
+                    />
+                  </div>
+                  {draft.observation.allow_filesystem_read && (
+                    <div className="field">
+                      <label>Allowed Workspace Folder Roots (Optional — one absolute folder path per line)</label>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        placeholder="e.g., C:\Users\Me\Projects&#10;Leave empty to allow any non-sensitive folder"
+                        value={allowedFsRootsInput}
+                        onChange={(e) => setAllowedFsRootsInput(e.target.value)}
+                        onBlur={() =>
+                          void commitSettings({
+                            ...draft,
+                            observation: {
+                              ...draft.observation,
+                              allowed_fs_roots: allowedFsRootsInput
+                                .split("\n")
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="section-card">
@@ -694,6 +745,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === "capture" && (
               <div className="section-card">
                 <h3 className="section-title">Screen Capture, Multi-Monitor &amp; OCR</h3>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Set-of-Mark (SoM) Visual Element Tags on Screenshots</span>
+                    <span className="toggle-hint">Paint numbered [e1], [e2] bounding boxes directly onto vision frames for higher click accuracy (strictly skips blurred sensitive areas).</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.capture.annotate_screenshots_with_som !== false}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        capture: {
+                          ...draft.capture,
+                          annotate_screenshots_with_som: e.target.checked,
+                        },
+                      })
+                    }
+                  />
+                </div>
                 <div className="toggle-row">
                   <div className="toggle-info">
                     <span className="toggle-label">Capture Entire Virtual Desktop (All Monitors)</span>
@@ -1217,10 +1287,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
                     <div><span className="badge badge-neutral">Ctrl+K</span> Focus Command Bar</div>
+                    <div><span className="badge badge-neutral">Ctrl+P</span> Open Command Palette</div>
                     <div><span className="badge badge-neutral">Ctrl+M</span> Toggle Mini Command Bar</div>
                     <div><span className="badge badge-neutral">Ctrl+B</span> Toggle Privacy Blur Mode</div>
                     <div><span className="badge badge-neutral">Ctrl+,</span> Open Settings</div>
                     <div><span className="badge badge-neutral">Alt+↑ / ↓</span> Recall Prompt History</div>
+                    <div><span className="badge badge-neutral">/dry /step /queue</span> Inline Slash Commands</div>
                     <div><span className="badge badge-neutral">Esc</span> Stop Active Task (when focused)</div>
                   </div>
                 </div>

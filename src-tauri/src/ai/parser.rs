@@ -83,6 +83,18 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    ListDirectory {
+        path: String,
+        #[serde(default)]
+        description: String,
+    },
+    ReadTextFile {
+        path: String,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -245,6 +257,20 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     "Read text from clipboard".into()
+                }
+            }
+            ProposedAction::ListDirectory { path, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("List folder '{}'", path)
+                }
+            }
+            ProposedAction::ReadTextFile { path, description, .. } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Read text file '{}'", path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {

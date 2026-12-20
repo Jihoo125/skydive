@@ -1,6 +1,8 @@
 pub mod capture;
+pub mod fs_tools;
 pub mod ocr;
 pub mod privacy_blur;
+pub mod som;
 pub mod uia;
 pub mod windows_info;
 
@@ -13,6 +15,7 @@ use crate::perception::ocr::{recognize_bgra_image, OcrOutput};
 use crate::perception::privacy_blur::{
     blur_rgba_regions, detect_sensitive_regions, SensitiveRegion,
 };
+use crate::perception::som::annotate_som_on_rgba;
 use crate::perception::uia::{inspect_foreground_uia, UiElementNode};
 use crate::perception::windows_info::{get_foreground_window, list_visible_windows, WindowInfo};
 use chrono::{DateTime, Utc};
@@ -30,6 +33,8 @@ pub struct DesktopObservation {
     pub ocr: Option<OcrOutput>,
     #[serde(default)]
     pub sensitive_regions: Vec<SensitiveRegion>,
+    #[serde(default)]
+    pub som_annotated_count: usize,
     pub blocked_window_detected: Option<String>,
     pub changed_since_previous: bool,
 }
@@ -83,6 +88,7 @@ pub async fn observe_desktop(
                 ui_elements: Vec::new(),
                 ocr: None,
                 sensitive_regions: Vec::new(),
+                som_annotated_count: 0,
                 blocked_window_detected: Some(blocked_reason),
                 changed_since_previous: true,
             });
@@ -128,6 +134,8 @@ pub async fn observe_desktop(
 
         let sensitive_regions = detect_sensitive_regions(&ui_elements, ocr.as_ref());
 
+        let mut needs_reencode = false;
+
         // Pixel-blur detected sensitive regions directly in the captured screenshot before encoding/sending
         if obs_perms.blur_sensitive_regions_in_capture && !sensitive_regions.is_empty() {
             if let Some(bundle) = screenshot_bundle.as_mut() {
@@ -141,7 +149,7 @@ pub async fn observe_desktop(
                     bundle.frame.physical_height,
                     &sensitive_regions,
                 );
-                let _ = reencode_blurred_frame(bundle, &capture_settings);
+                needs_reencode = true;
             }
             // Also redact any sensitive text lines from OCR output
             if let Some(ocr_out) = ocr.as_mut() {
@@ -166,6 +174,34 @@ pub async fn observe_desktop(
             }
         }
 
+        // Paint Set-of-Mark (SoM) visual element tags onto the frame AFTER sensitive pixel blur
+        // (strictly skipping any element overlapping a sensitive region).
+        let mut som_annotated_count = 0usize;
+        if capture_settings.annotate_screenshots_with_som && !ui_elements.is_empty() {
+            if let Some(bundle) = screenshot_bundle.as_mut() {
+                som_annotated_count = annotate_som_on_rgba(
+                    &mut bundle.resized_rgba,
+                    bundle.frame.encoded_width,
+                    bundle.frame.encoded_height,
+                    bundle.frame.origin_x,
+                    bundle.frame.origin_y,
+                    bundle.frame.physical_width,
+                    bundle.frame.physical_height,
+                    &ui_elements,
+                    &sensitive_regions,
+                );
+                if som_annotated_count > 0 {
+                    needs_reencode = true;
+                }
+            }
+        }
+
+        if needs_reencode {
+            if let Some(bundle) = screenshot_bundle.as_mut() {
+                let _ = reencode_blurred_frame(bundle, &capture_settings);
+            }
+        }
+
         let screenshot = screenshot_bundle.map(|b| b.frame);
         let changed_since_previous = match (&previous_hash, &screenshot) {
             (Some(prev), Some(curr)) => dhash_distance(prev, &curr.perceptual_hash) >= 2,
@@ -181,6 +217,7 @@ pub async fn observe_desktop(
             ui_elements,
             ocr,
             sensitive_regions,
+            som_annotated_count,
             blocked_window_detected: None,
             changed_since_previous,
         })

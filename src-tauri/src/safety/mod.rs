@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::interaction::ResolvedAction;
-use crate::models::ExecutionPermissions;
+use crate::models::{ExecutionPermissions, ObservationPermissions};
 use crate::perception::windows_info::{WindowInfo, WindowOperation};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -194,17 +194,57 @@ pub fn detect_prompt_injection(screen_text: &str) -> Option<String> {
     None
 }
 
-/// Evaluates permissions and risk level for a proposed resolved action.
+/// Evaluates permissions and risk level for a proposed resolved action using default observation permissions.
 pub fn assess_action(
     action: &ResolvedAction,
     active_window: Option<&WindowInfo>,
     perms: &ExecutionPermissions,
+) -> SafetyAssessment {
+    assess_action_full(
+        action,
+        active_window,
+        perms,
+        &ObservationPermissions::default(),
+    )
+}
+
+/// Evaluates both observation (filesystem read) and execution permissions for a proposed action.
+pub fn assess_action_full(
+    action: &ResolvedAction,
+    active_window: Option<&WindowInfo>,
+    perms: &ExecutionPermissions,
+    obs_perms: &ObservationPermissions,
 ) -> SafetyAssessment {
     let mut reasons = Vec::new();
     let mut risk_level = RiskLevel::Low;
     let mut requires_approval = false;
     let mut permitted = true;
     let target_summary = action.label().to_string();
+
+    // Sandboxed read-only filesystem inspection requires opt-in observation permission
+    if matches!(
+        action,
+        ResolvedAction::ListDirectory { .. } | ResolvedAction::ReadTextFile { .. }
+    ) {
+        if !obs_perms.allow_filesystem_read {
+            return SafetyAssessment {
+                risk_level: RiskLevel::Blocked,
+                permitted: false,
+                requires_approval: false,
+                reasons: vec![
+                    "Workspace read-only filesystem inspection is disabled. Enable it in Settings > Permissions & Safety.".into()
+                ],
+                target_summary,
+            };
+        }
+        return SafetyAssessment {
+            risk_level: RiskLevel::ReadOnly,
+            permitted: true,
+            requires_approval: false,
+            reasons,
+            target_summary,
+        };
+    }
 
     // Read-only / non-mutating actions
     if matches!(
@@ -317,7 +357,9 @@ pub fn assess_action(
         }
         ResolvedAction::Wait { .. }
         | ResolvedAction::AskUser { .. }
-        | ResolvedAction::ClipboardRead { .. } => {}
+        | ResolvedAction::ClipboardRead { .. }
+        | ResolvedAction::ListDirectory { .. }
+        | ResolvedAction::ReadTextFile { .. } => {}
     }
 
     if !permitted {
@@ -808,5 +850,32 @@ mod tests {
         );
         assert!(f_res.permitted);
         assert!(!f_res.requires_approval);
+    }
+
+    #[test]
+    fn enforces_opt_in_filesystem_read_permission() {
+        let exec = ExecutionPermissions::default();
+        let obs_default = ObservationPermissions::default();
+        let list_act = ResolvedAction::ListDirectory {
+            path: "C:\\Users".into(),
+            label: "List C:\\Users".into(),
+        };
+        let read_act = ResolvedAction::ReadTextFile {
+            path: "C:\\Users\\readme.txt".into(),
+            max_bytes: None,
+            label: "Read readme".into(),
+        };
+
+        // Disabled by default -> Blocked
+        assert!(!assess_action_full(&list_act, None, &exec, &obs_default).permitted);
+        assert!(!assess_action_full(&read_act, None, &exec, &obs_default).permitted);
+
+        // Opt-in enabled -> ReadOnly and permitted
+        let mut obs_enabled = obs_default;
+        obs_enabled.allow_filesystem_read = true;
+        let a1 = assess_action_full(&list_act, None, &exec, &obs_enabled);
+        let a2 = assess_action_full(&read_act, None, &exec, &obs_enabled);
+        assert!(a1.permitted && a1.risk_level == RiskLevel::ReadOnly);
+        assert!(a2.permitted && a2.risk_level == RiskLevel::ReadOnly);
     }
 }

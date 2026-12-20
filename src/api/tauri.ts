@@ -11,6 +11,7 @@ import type {
   EndpointExportBundle,
   EndpointTestResult,
   EndpointUpsertRequest,
+  MemoryItemRecord,
   MonitorInfo,
   OverlayUpdatePayload,
   SpeechSynthesisResult,
@@ -94,6 +95,15 @@ export const api = {
   checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
   exportSessionMarkdown: (sessionId: string) =>
     invoke<string>("export_session_markdown", { sessionId }),
+  exportSessionJson: (sessionId: string) =>
+    invoke<string>("export_session_json", { sessionId }),
+
+  // Local Agent Memory
+  listMemories: () => invoke<MemoryItemRecord[]>("list_memories"),
+  upsertMemory: (memory: MemoryItemRecord) =>
+    invoke<MemoryItemRecord>("upsert_memory", { memory }),
+  deleteMemory: (memoryId: string) =>
+    invoke<boolean>("delete_memory", { memoryId }),
 
   // Perception
   getMonitors: () => invoke<MonitorInfo[]>("get_monitors"),
@@ -118,6 +128,14 @@ export const api = {
     invoke<void>("reply_to_agent", { reply, isSensitive }),
   injectUserGuidance: (message: string) =>
     invoke<void>("inject_user_guidance", { message }),
+  enqueueAgentTask: (
+    instruction: string,
+    endpointId: string | null,
+    continueContext = false
+  ) => invoke<string>("enqueue_agent_task", { instruction, endpointId, continueContext }),
+  removeQueuedTask: (queueId: string) =>
+    invoke<boolean>("remove_queued_task", { queueId }),
+  clearTaskQueue: () => invoke<void>("clear_task_queue"),
 
   // Voice
   transcribeVoice: (audioBase64: string, mimeType: string) =>

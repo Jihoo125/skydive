@@ -1,6 +1,6 @@
 [package]
 name = "open-skydive"
-version = "0.2.4"
+version = "0.3.0"
 description = "Independent open-source AI desktop agent for Windows with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"

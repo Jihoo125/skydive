@@ -8,21 +8,23 @@ use crate::interaction::{
 };
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    AppSettings, CaptureSettings, ObservationPermissions, SessionMetrics, TaskEventRecord,
-    TaskSessionRecord, VaultEntryMetadata,
+    AppSettings, CaptureSettings, ObservationPermissions, QueuedTaskItem, SessionMetrics,
+    TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
+use crate::perception::fs_tools::{safe_list_directory, safe_read_text_file};
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
 use crate::safety::{
-    assess_action, detect_prompt_injection, ApprovalDecision, ApprovalGate, ApprovalRequestPayload,
-    PauseController, RiskLevel,
+    assess_action_full, detect_prompt_injection, ApprovalDecision, ApprovalGate,
+    ApprovalRequestPayload, PauseController, RiskLevel,
 };
 use crate::storage::Database;
 use crate::vault::CredentialVault;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +66,8 @@ pub struct AgentStateSnapshot {
     pub paused: bool,
     #[serde(default)]
     pub metrics: SessionMetrics,
+    #[serde(default)]
+    pub queued_tasks: Vec<QueuedTaskItem>,
 }
 
 impl Default for AgentStateSnapshot {
@@ -85,6 +89,7 @@ impl Default for AgentStateSnapshot {
             error_message: None,
             paused: false,
             metrics: SessionMetrics::default(),
+            queued_tasks: Vec::new(),
         }
     }
 }
@@ -286,6 +291,7 @@ pub struct TaskOrchestrator {
     approval_gate: ApprovalGate,
     state: Arc<Mutex<AgentStateSnapshot>>,
     active_run: Arc<Mutex<Option<ActiveRunControl>>>,
+    task_queue: Arc<Mutex<VecDeque<QueuedTaskItem>>>,
     sink: Arc<Mutex<Option<Arc<dyn AgentEventSink>>>>,
     logger: DiagnosticLogger,
     ripple_counter: Arc<AtomicU64>,
@@ -322,10 +328,81 @@ impl TaskOrchestrator {
             approval_gate: ApprovalGate::new(),
             state: Arc::new(Mutex::new(AgentStateSnapshot::default())),
             active_run: Arc::new(Mutex::new(None)),
+            task_queue: Arc::new(Mutex::new(VecDeque::new())),
             sink: Arc::new(Mutex::new(None)),
             logger,
             ripple_counter: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    fn queued_tasks_snapshot(&self) -> Vec<QueuedTaskItem> {
+        self.task_queue.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Enqueues a task to run sequentially after the active task finishes (or starts immediately if idle).
+    pub fn enqueue_task(
+        &self,
+        instruction: String,
+        endpoint_id: Option<String>,
+        continue_context: bool,
+    ) -> AppResult<String> {
+        let trimmed = instruction.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput(
+                "Queued instruction cannot be empty.".into(),
+            ));
+        }
+
+        let is_active = self.active_run.lock().unwrap().is_some();
+        if !is_active {
+            return self.start_task_with_options(trimmed, endpoint_id, continue_context);
+        }
+
+        let item = QueuedTaskItem {
+            id: uuid::Uuid::new_v4().to_string(),
+            instruction: trimmed.clone(),
+            endpoint_id,
+            continue_context,
+            enqueued_at: Utc::now(),
+        };
+        let item_id = item.id.clone();
+        let snapshot = {
+            let mut q = self.task_queue.lock().unwrap();
+            q.push_back(item);
+            q.iter().cloned().collect::<Vec<_>>()
+        };
+        self.update_state(|s| {
+            s.queued_tasks = snapshot;
+        });
+        self.logger.info(
+            "queue",
+            format!("Queued follow-up task: '{}'", trimmed.chars().take(80).collect::<String>()),
+        );
+        Ok(item_id)
+    }
+
+    pub fn remove_queued_task(&self, queue_id: &str) -> AppResult<bool> {
+        let (removed, snapshot) = {
+            let mut q = self.task_queue.lock().unwrap();
+            let before = q.len();
+            q.retain(|item| item.id != queue_id);
+            (q.len() < before, q.iter().cloned().collect::<Vec<_>>())
+        };
+        self.update_state(|s| {
+            s.queued_tasks = snapshot;
+        });
+        Ok(removed)
+    }
+
+    pub fn clear_task_queue(&self) {
+        {
+            let mut q = self.task_queue.lock().unwrap();
+            q.clear();
+        }
+        self.update_state(|s| {
+            s.queued_tasks.clear();
+        });
+        self.logger.info("queue", "Cleared sequential task queue");
     }
 
     pub fn attach_vault(&self, vault: CredentialVault) {
@@ -674,6 +751,7 @@ impl TaskOrchestrator {
             let _ = self.db.upsert_session(&session_record);
         }
 
+        let preserved_queue = self.queued_tasks_snapshot();
         self.update_state(|s| {
             *s = AgentStateSnapshot {
                 session_id: Some(session_id.clone()),
@@ -692,6 +770,7 @@ impl TaskOrchestrator {
                 error_message: None,
                 paused: false,
                 metrics: SessionMetrics::default(),
+                queued_tasks: preserved_queue,
             };
         });
 
@@ -862,6 +941,7 @@ impl TaskOrchestrator {
                         .as_ref()
                         .map(|s| (s.origin_x, s.origin_y))
                         .unwrap_or((0, 0));
+                    let queued_count = self.task_queue.lock().unwrap().len();
                     sink.emit_overlay(
                         &settings,
                         Some(&obs),
@@ -882,6 +962,10 @@ impl TaskOrchestrator {
                             sensitive_regions: obs.sensitive_regions.clone(),
                             elements: build_overlay_elements(&obs.ui_elements, None),
                             ripple_nonce: self.ripple_counter.load(Ordering::Relaxed),
+                            step_number: step,
+                            max_steps,
+                            dry_run: settings.agent.dry_run_mode,
+                            queued_count,
                         },
                     );
                 }
@@ -946,6 +1030,14 @@ impl TaskOrchestrator {
                 } else {
                     Some(settings.agent.custom_instructions.as_str())
                 };
+                let memory_notes: Vec<String> = self
+                    .db
+                    .list_memories()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m.enabled && !m.content.trim().is_empty())
+                    .map(|m| format!("[{}] {}", m.category, m.content.trim()))
+                    .collect();
                 let user_prompt = build_observation_user_prompt(
                     &instruction,
                     step,
@@ -954,6 +1046,7 @@ impl TaskOrchestrator {
                     &coord_note,
                     injection_warn.as_deref(),
                     custom_instr,
+                    &memory_notes,
                 );
 
                 // 3. Call AI Model with streaming deltas
@@ -1294,10 +1387,11 @@ impl TaskOrchestrator {
                         }
                     };
 
-                    let assessment = assess_action(
+                    let assessment = assess_action_full(
                         &resolved,
                         obs.active_window.as_ref(),
                         &settings.execution,
+                        &settings.observation,
                     );
 
                     if !assessment.permitted {
@@ -1337,6 +1431,7 @@ impl TaskOrchestrator {
                             _ => None,
                         };
                         let nonce = self.ripple_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        let queued_count = self.task_queue.lock().unwrap().len();
                         sink.emit_overlay(
                             &settings,
                             Some(&obs),
@@ -1358,6 +1453,10 @@ impl TaskOrchestrator {
                                 sensitive_regions: obs.sensitive_regions.clone(),
                                 elements: build_overlay_elements(&obs.ui_elements, target_el_id),
                                 ripple_nonce: nonce,
+                                step_number: step,
+                                max_steps,
+                                dry_run: settings.agent.dry_run_mode,
+                                queued_count,
                             },
                         );
                     }
@@ -1478,14 +1577,63 @@ impl TaskOrchestrator {
                             target_point: resolved.target_point(),
                         }
                     } else {
-                        self.interaction
-                            .execute(
-                                &resolved,
-                                settings.agent.smooth_cursor_movement,
-                                settings.agent.prefer_uia_over_coordinates,
-                                &cancel,
-                            )
-                            .await?
+                        match &resolved {
+                            ResolvedAction::ListDirectory { path, .. } => {
+                                let target = path.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_list_directory(&target, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(listing)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: listing,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("Directory inspection failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::ReadTextFile {
+                                path, max_bytes, ..
+                            } => {
+                                let target = path.clone();
+                                let cap = *max_bytes;
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_read_text_file(&target, cap, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(content)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: content,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("File read failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            _ => {
+                                self.interaction
+                                    .execute(
+                                        &resolved,
+                                        settings.agent.smooth_cursor_movement,
+                                        settings.agent.prefer_uia_over_coordinates,
+                                        &cancel,
+                                    )
+                                    .await?
+                            }
+                        }
                     };
 
                     let is_uia = report.method.starts_with("uia_");
@@ -1576,6 +1724,7 @@ impl TaskOrchestrator {
             *active = None;
         }
 
+        let finished_cleanly = loop_result.is_ok();
         match loop_result {
             Ok(summary) => {
                 session_record.status = "completed".into();
@@ -1592,6 +1741,7 @@ impl TaskOrchestrator {
                     Some(RiskLevel::ReadOnly),
                     save_history,
                 );
+                let remaining_q = self.queued_tasks_snapshot();
                 self.update_state(|s| {
                     s.status = AgentStatus::Completed;
                     s.current_action = None;
@@ -1600,6 +1750,7 @@ impl TaskOrchestrator {
                     s.pending_question = None;
                     s.paused = false;
                     s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
+                    s.queued_tasks = remaining_q;
                 });
             }
             Err(AppError::Cancelled) => {
@@ -1662,6 +1813,34 @@ impl TaskOrchestrator {
             let _ = self.db.prune_sessions(max_keep);
         }
 
-        Ok(self.current_state())
+        let final_snapshot = self.current_state();
+
+        // Auto-advance sequential Task Queue ONLY when the current task completed cleanly
+        if finished_cleanly {
+            let next_queued = {
+                let mut q = self.task_queue.lock().unwrap();
+                q.pop_front()
+            };
+            if let Some(next_item) = next_queued {
+                let remaining = self.queued_tasks_snapshot();
+                self.update_state(|s| {
+                    s.queued_tasks = remaining;
+                });
+                self.logger.info(
+                    "queue",
+                    format!(
+                        "Auto-starting next queued task: '{}'",
+                        next_item.instruction.chars().take(80).collect::<String>()
+                    ),
+                );
+                let _ = self.start_task_with_options(
+                    next_item.instruction,
+                    next_item.endpoint_id,
+                    next_item.continue_context,
+                );
+            }
+        }
+
+        Ok(final_snapshot)
     }
 }

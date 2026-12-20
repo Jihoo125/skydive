@@ -146,6 +146,8 @@ pub struct ObservationPermissions {
     pub blur_sensitive_in_overlay: bool,
     pub mask_sensitive_replies: bool,
     pub blocked_window_patterns: Vec<String>,
+    pub allow_filesystem_read: bool,
+    pub allowed_fs_roots: Vec<String>,
 }
 
 impl Default for ObservationPermissions {
@@ -164,6 +166,8 @@ impl Default for ObservationPermissions {
                 "KeePass".to_string(),
                 "LastPass".to_string(),
             ],
+            allow_filesystem_read: false,
+            allowed_fs_roots: Vec::new(),
         }
     }
 }
@@ -216,6 +220,7 @@ pub struct CaptureSettings {
     pub max_uia_elements: usize,
     pub uia_max_depth: usize,
     pub ocr_language: Option<String>,
+    pub annotate_screenshots_with_som: bool,
 }
 
 impl Default for CaptureSettings {
@@ -230,6 +235,7 @@ impl Default for CaptureSettings {
             max_uia_elements: 220,
             uia_max_depth: 10,
             ocr_language: None,
+            annotate_screenshots_with_som: true,
         }
     }
 }
@@ -513,4 +519,26 @@ pub struct SessionMetrics {
     pub coordinate_actions: u32,
     pub approvals_requested: u32,
     pub sensitive_regions_blurred: u32,
+}
+
+/// Persistent local user fact / preference stored in SQLite for agent memory (zero cloud sync).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryItemRecord {
+    pub id: String,
+    pub category: String,
+    pub content: String,
+    pub enabled: bool,
+    pub pinned: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A pending instruction waiting in the sequential Multi-Task Queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedTaskItem {
+    pub id: String,
+    pub instruction: String,
+    pub endpoint_id: Option<String>,
+    pub continue_context: bool,
+    pub enqueued_at: DateTime<Utc>,
 }

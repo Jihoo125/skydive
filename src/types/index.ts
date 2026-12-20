@@ -71,6 +71,8 @@ export interface ObservationPermissions {
   blur_sensitive_in_overlay: boolean;
   mask_sensitive_replies: boolean;
   blocked_window_patterns: string[];
+  allow_filesystem_read?: boolean;
+  allowed_fs_roots?: string[];
 }
 
 export interface ExecutionPermissions {
@@ -97,6 +99,7 @@ export interface CaptureSettings {
   max_uia_elements: number;
   uia_max_depth: number;
   ocr_language: string | null;
+  annotate_screenshots_with_som?: boolean;
 }
 
 export interface ShortcutSettings {
@@ -264,6 +267,7 @@ export interface DesktopObservation {
   ui_elements: UiElementNode[];
   ocr: OcrOutput | null;
   sensitive_regions?: SensitiveRegion[];
+  som_annotated_count?: number;
   blocked_window_detected: string | null;
   changed_since_previous: boolean;
 }
@@ -329,6 +333,24 @@ export interface DiscoveredLocalModel {
   likely_vision: boolean;
 }
 
+export interface MemoryItemRecord {
+  id: string;
+  category: string;
+  content: string;
+  enabled: boolean;
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QueuedTaskItem {
+  id: string;
+  instruction: string;
+  endpoint_id: string | null;
+  continue_context: boolean;
+  enqueued_at: string;
+}
+
 export interface SessionMetrics {
   elapsed_ms: number;
   prompt_tokens: number;
@@ -379,6 +401,7 @@ export interface AgentStateSnapshot {
   error_message: string | null;
   paused: boolean;
   metrics?: SessionMetrics;
+  queued_tasks?: QueuedTaskItem[];
 }
 
 export interface StreamDeltaPayload {
@@ -435,6 +458,10 @@ export interface OverlayUpdatePayload {
   sensitive_regions?: SensitiveRegion[];
   elements: OverlayElementBox[];
   ripple_nonce: number;
+  step_number?: number;
+  max_steps?: number;
+  dry_run?: boolean;
+  queued_count?: number;
 }
 
 export interface DiagnosticLogEntry {
