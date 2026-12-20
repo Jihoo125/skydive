@@ -59,6 +59,9 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Full Headless CLI Endpoint & Workflow Control**: Configure endpoints directly from the terminal with `skydive endpoints add --name ... --url ... --model ... --api-key-env ... --default`, switch/delete endpoints (`endpoints default`, `endpoints delete`), execute parameterized saved workflows (`skydive workflows run "<name>" --var key=value`), inspect recent task sessions (`skydive history --limit 10`), and emit machine-readable `--json` output (including `skydive run - --json` reading instructions from `stdin`).
     - **1-Click GUI PATH Manager & Desktop Backend Readiness**: Toggle `skydive` on your user `PATH` directly inside **Settings → Logs & Diagnostics**, and inspect live readiness for every platform backend (with exact `sudo apt install ...` hints on Linux and WinRT OCR pack checks on Windows).
     - **OS-Aware Agent Prompts & Wayland Enhancements**: Automatically adapts system prompts and tool examples for Linux (X11/Wayland, `/home/...`, `xdg-open`) vs. Windows 10/11, adds `wlr-randr` Wayland multi-monitor parsing, and expands Wayland `ydotool`/`wtype` click, Enter, and key-press fallbacks.
+  - **Unattended CLI Execution Flag (`--dangerously-skip-permissions`) & Terminal Permission Manager (v0.3.5)**:
+    - **`--dangerously-skip-permissions`** on `skydive run` and `skydive workflows run`: Explicitly unlocks all desktop execution permissions (including app launching, URL opening, shell commands, and workspace file reads) and auto-approves confirmation gates **for that single run only**, while keeping sensitive-region pixel blur & password redaction active and automatically restoring your saved SQLite permissions on exit, error, or `Ctrl+C`.
+    - **`skydive permissions show | set <key> <true|false>`**: Inspect or permanently toggle individual desktop permissions right from your terminal (e.g., `skydive permissions set allow_app_launch true`).
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -95,12 +98,12 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 ### Installation (Windows x64 & Linux x64)
 
 #### Windows 10/11 x64 (GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.3.4_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.4_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `Open-Skydive_0.3.5_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.5_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also toggle it anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints**.
 
 #### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
-1. Download `open-skydive_0.3.4_amd64.deb`, `open-skydive-0.3.4-1.x86_64.rpm`, or `Open-Skydive_0.3.4_amd64.AppImage` (plus standalone `skydive-0.3.4-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive_0.3.5_amd64.deb`, `open-skydive-0.3.5-1.x86_64.rpm`, or `Open-Skydive_0.3.5_amd64.AppImage` (plus standalone `skydive-0.3.5-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -109,7 +112,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.4_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.5_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

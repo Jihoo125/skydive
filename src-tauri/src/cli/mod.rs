@@ -3,7 +3,8 @@ use crate::ai::EndpointManager;
 use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    ApiProtocol, EndpointConfig, EndpointUpsertRequest, MemoryItemRecord, TaskEventRecord,
+    ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest, MemoryItemRecord,
+    TaskEventRecord,
 };
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
@@ -71,6 +72,14 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         as_json: bool,
+        dangerously_skip_permissions: bool,
+    },
+    PermissionsShow {
+        as_json: bool,
+    },
+    PermissionsSet {
+        key: String,
+        value: bool,
     },
     History {
         limit: usize,
@@ -91,6 +100,7 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         as_json: bool,
+        dangerously_skip_permissions: bool,
     },
     PathInstall {
         dir: Option<String>,
@@ -115,7 +125,12 @@ COMMANDS:
       --dry-run                    Simulate planning & safety gates without OS input
       --max-steps <n>              Override max steps for this run
       --json                       Print machine-readable JSON run summary on completion
+      --dangerously-skip-permissions
+                                   Unlock all execution permissions (including app launch & shell)
+                                   and auto-approve confirmations for THIS run only
   observe [--ocr] [--json]         Inspect active window, monitors, UI elements, and optional OCR
+  permissions show [--json]        Show current desktop observation & execution permissions
+  permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
   endpoints list                   List configured AI endpoints (secrets are never printed)
   endpoints add                    Add a new AI endpoint from the terminal (key stored securely)
       --name <label>               Display name (required)
@@ -136,6 +151,8 @@ COMMANDS:
       --dry-run                    Simulate without OS input
       --max-steps <n>              Override max steps
       --json                       Print machine-readable JSON result
+      --dangerously-skip-permissions
+                                   Unlock all execution permissions & auto-approve for THIS run only
   history [--limit <n>] [--json]   List recent local SQLite task sessions
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
@@ -155,6 +172,8 @@ EXAMPLES:
   skydive endpoints test
   skydive observe --ocr
   skydive run "Summarize the active window" --json
+  skydive run --dangerously-skip-permissions "open notepad, make a new file, enter hi"
+  skydive permissions set allow_app_launch true
   skydive workflows run "Research Topic" --var topic="Rust Tauri 2" --dry-run
   skydive history --limit 10
   skydive path install"#
@@ -342,6 +361,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     let mut dry_run = false;
                     let mut max_steps = None;
                     let mut as_json = false;
+                    let mut dangerously_skip_permissions = false;
                     let mut i = 2;
                     while i < args.len() {
                         match args[i].as_str() {
@@ -370,6 +390,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                                 dry_run = true;
                                 i += 1;
                             }
+                            "--dangerously-skip-permissions" => {
+                                dangerously_skip_permissions = true;
+                                i += 1;
+                            }
                             "--max-steps" => {
                                 let val = args
                                     .get(i + 1)
@@ -393,7 +417,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     let name_or_id = name_parts.join(" ").trim().to_string();
                     if name_or_id.is_empty() {
                         return Err(
-                            "Usage: skydive workflows run <name-or-id> [--var key=value] [--dry-run]"
+                            "Usage: skydive workflows run <name-or-id> [--var key=value] [--dry-run] [--dangerously-skip-permissions]"
                                 .into(),
                         );
                     }
@@ -404,10 +428,48 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         dry_run,
                         max_steps,
                         as_json,
+                        dangerously_skip_permissions,
                     })
                 }
                 other => Err(format!(
                     "Unknown 'workflows' subcommand '{}'. Use 'list' or 'run <name-or-id>'.",
+                    other
+                )),
+            }
+        }
+        "permissions" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("show");
+            match sub {
+                "show" | "list" | "status" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::PermissionsShow { as_json })
+                }
+                "set" => {
+                    let key = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| {
+                            "Usage: skydive permissions set <permission_key> <true|false>".to_string()
+                        })?;
+                    let raw_val = args
+                        .get(3)
+                        .ok_or_else(|| {
+                            "Usage: skydive permissions set <permission_key> <true|false>".to_string()
+                        })?;
+                    let value = match raw_val.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" | "enable" => true,
+                        "false" | "0" | "no" | "off" | "disable" => false,
+                        other => {
+                            return Err(format!(
+                                "Invalid boolean value '{}'. Use true or false.",
+                                other
+                            ))
+                        }
+                    };
+                    Ok(CliCommand::PermissionsSet { key, value })
+                }
+                other => Err(format!(
+                    "Unknown 'permissions' subcommand '{}'. Use 'show' or 'set <key> <true|false>'.",
                     other
                 )),
             }
@@ -489,6 +551,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut dry_run = false;
             let mut max_steps = None;
             let mut as_json = false;
+            let mut dangerously_skip_permissions = false;
             let mut prompt_parts = Vec::new();
             let mut i = 1;
             while i < args.len() {
@@ -502,6 +565,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     }
                     "--dry-run" => {
                         dry_run = true;
+                        i += 1;
+                    }
+                    "--dangerously-skip-permissions" => {
+                        dangerously_skip_permissions = true;
                         i += 1;
                     }
                     "--json" => {
@@ -527,7 +594,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let instruction = prompt_parts.join(" ").trim().to_string();
             if instruction.is_empty() {
                 return Err(
-                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--json]"
+                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--json] [--dangerously-skip-permissions]"
                         .into(),
                 );
             }
@@ -537,6 +604,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dry_run,
                 max_steps,
                 as_json,
+                dangerously_skip_permissions,
             })
         }
         "path" => {
@@ -1144,6 +1212,84 @@ pub async fn run_cli(cmd: CliCommand) -> i32 {
     }
 }
 
+/// Temporarily unlocks all execution & read-only observation permissions for a single CLI run
+/// when `--dangerously-skip-permissions` is explicitly passed. Privacy blur & password redaction stay intact.
+pub fn apply_dangerously_skip_permissions(settings: &mut AppSettings) {
+    settings.observation.allow_screen_capture = true;
+    settings.observation.allow_uia_inspection = true;
+    settings.observation.allow_ocr = true;
+    settings.observation.allow_filesystem_read = true;
+
+    settings.execution.allow_mouse_control = true;
+    settings.execution.allow_keyboard_input = true;
+    settings.execution.allow_app_switching = true;
+    settings.execution.allow_app_launch = true;
+    settings.execution.allow_shell_commands = true;
+    settings.execution.require_confirmation_for_consequential = false;
+    settings.execution.require_confirmation_for_all_actions = false;
+    settings.execution.require_confirmation_for_sensitive_windows = false;
+    settings.execution.require_confirmation_for_form_submit = false;
+    settings.execution.require_confirmation_for_file_deletion = false;
+    settings.execution.allowed_window_patterns.clear();
+}
+
+/// Applies a single named permission boolean from `skydive permissions set <key> <true|false>`.
+pub fn apply_permission_flag(settings: &mut AppSettings, key: &str, value: bool) -> AppResult<()> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "allow_screen_capture" => settings.observation.allow_screen_capture = value,
+        "allow_uia_inspection" => settings.observation.allow_uia_inspection = value,
+        "allow_ocr" => settings.observation.allow_ocr = value,
+        "allow_filesystem_read" => settings.observation.allow_filesystem_read = value,
+        "redact_password_fields" => settings.observation.redact_password_fields = value,
+        "blur_sensitive_regions_in_capture" => {
+            settings.observation.blur_sensitive_regions_in_capture = value
+        }
+        "allow_mouse_control" => settings.execution.allow_mouse_control = value,
+        "allow_keyboard_input" => settings.execution.allow_keyboard_input = value,
+        "allow_app_switching" => settings.execution.allow_app_switching = value,
+        "allow_app_launch" => settings.execution.allow_app_launch = value,
+        "allow_shell_commands" => settings.execution.allow_shell_commands = value,
+        "require_confirmation_for_consequential" => {
+            settings.execution.require_confirmation_for_consequential = value
+        }
+        "require_confirmation_for_all_actions" => {
+            settings.execution.require_confirmation_for_all_actions = value
+        }
+        "require_confirmation_for_sensitive_windows" => {
+            settings.execution.require_confirmation_for_sensitive_windows = value
+        }
+        "require_confirmation_for_form_submit" => {
+            settings.execution.require_confirmation_for_form_submit = value
+        }
+        "require_confirmation_for_file_deletion" => {
+            settings.execution.require_confirmation_for_file_deletion = value
+        }
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unknown permission key '{}'. Run 'skydive permissions show' to list valid keys.",
+                other
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// RAII guard ensuring temporary per-run CLI overrides (dry-run, max-steps, --dangerously-skip-permissions)
+/// are always restored in SQLite even on error, early return, or cancellation.
+struct SettingsRestoreGuard {
+    db: Database,
+    original: AppSettings,
+    active: bool,
+}
+
+impl Drop for SettingsRestoreGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.db.save_settings(&self.original);
+        }
+    }
+}
+
 async fn execute_interactive_task(
     db: &Database,
     endpoints: &EndpointManager,
@@ -1154,6 +1300,7 @@ async fn execute_interactive_task(
     dry_run: bool,
     max_steps: Option<u32>,
     as_json: bool,
+    dangerously_skip_permissions: bool,
 ) -> AppResult<i32> {
     let resolved_instruction = if instruction == "-" {
         let mut buf = String::new();
@@ -1171,15 +1318,24 @@ async fn execute_interactive_task(
 
     let original_settings = db.load_settings()?;
     let mut effective_settings = original_settings.clone();
+    let needs_override = dry_run || max_steps.is_some() || dangerously_skip_permissions;
     if dry_run {
         effective_settings.agent.dry_run_mode = true;
     }
     if let Some(ms) = max_steps {
         effective_settings.agent.max_steps_per_task = ms;
     }
-    if dry_run || max_steps.is_some() {
+    if dangerously_skip_permissions {
+        apply_dangerously_skip_permissions(&mut effective_settings);
+    }
+    if needs_override {
         db.save_settings(&effective_settings)?;
     }
+    let _restore_guard = SettingsRestoreGuard {
+        db: db.clone(),
+        original: original_settings,
+        active: needs_override,
+    };
 
     let orchestrator = TaskOrchestrator::new(db.clone(), endpoints.clone(), logger);
     orchestrator.attach_vault(vault);
@@ -1193,11 +1349,23 @@ async fn execute_interactive_task(
         }
     });
 
+    if dangerously_skip_permissions {
+        eprintln!(
+            "[WARNING] --dangerously-skip-permissions active: all execution permissions unlocked and confirmations auto-approved for this run only. Press Ctrl+C anytime to stop."
+        );
+    }
+
     if !as_json {
+        let mode_badge = match (dry_run, dangerously_skip_permissions) {
+            (true, true) => " [DRY RUN | SKIP PERMISSIONS]",
+            (true, false) => " [DRY RUN]",
+            (false, true) => " [SKIP PERMISSIONS]",
+            (false, false) => "",
+        };
         println!(
             "Open Skydive CLI v{} — Starting task{}...",
             env!("CARGO_PKG_VERSION"),
-            if dry_run { " [DRY RUN]" } else { "" }
+            mode_badge
         );
     }
 
@@ -1213,27 +1381,36 @@ async fn execute_interactive_task(
         if let Some(appr) = st.pending_approval.clone() {
             if appr.id != handled_approval_id {
                 handled_approval_id = appr.id.clone();
-                eprintln!("\n=== CONFIRMATION REQUIRED (Risk: {:?}) ===", appr.risk_level);
-                eprintln!("Action: {}", appr.action_label);
-                for r in &appr.reasons {
-                    eprintln!("  - {}", r);
-                }
-                let prompt = if appr.can_trust_window_for_session {
-                    "Approve? [a]pprove / [t]rust window for session / [d]eny: "
-                } else {
-                    "Approve? [a]pprove / [d]eny: "
-                };
-                let answer = read_line_prompt_stderr(prompt);
-                let dec = match answer.trim().to_ascii_lowercase().as_str() {
-                    "a" | "y" | "yes" | "approve" => ApprovalDecision::Approve,
-                    "t" | "trust" if appr.can_trust_window_for_session => {
-                        ApprovalDecision::ApproveForSession
+                if dangerously_skip_permissions {
+                    if as_json {
+                        eprintln!("[AUTO-APPROVED] {} (Risk: {:?})", appr.action_label, appr.risk_level);
+                    } else {
+                        println!("[AUTO-APPROVED] {} (Risk: {:?})", appr.action_label, appr.risk_level);
                     }
-                    _ => ApprovalDecision::Deny {
-                        reason: Some("Denied in CLI".into()),
-                    },
-                };
-                let _ = orchestrator.submit_approval(&appr.id, dec);
+                    let _ = orchestrator.submit_approval(&appr.id, ApprovalDecision::Approve);
+                } else {
+                    eprintln!("\n=== CONFIRMATION REQUIRED (Risk: {:?}) ===", appr.risk_level);
+                    eprintln!("Action: {}", appr.action_label);
+                    for r in &appr.reasons {
+                        eprintln!("  - {}", r);
+                    }
+                    let prompt = if appr.can_trust_window_for_session {
+                        "Approve? [a]pprove / [t]rust window for session / [d]eny: "
+                    } else {
+                        "Approve? [a]pprove / [d]eny: "
+                    };
+                    let answer = read_line_prompt_stderr(prompt);
+                    let dec = match answer.trim().to_ascii_lowercase().as_str() {
+                        "a" | "y" | "yes" | "approve" => ApprovalDecision::Approve,
+                        "t" | "trust" if appr.can_trust_window_for_session => {
+                            ApprovalDecision::ApproveForSession
+                        }
+                        _ => ApprovalDecision::Deny {
+                            reason: Some("Denied in CLI".into()),
+                        },
+                    };
+                    let _ = orchestrator.submit_approval(&appr.id, dec);
+                }
             }
         }
 
@@ -1258,9 +1435,7 @@ async fn execute_interactive_task(
         }
     };
 
-    if dry_run || max_steps.is_some() {
-        let _ = db.save_settings(&original_settings);
-    }
+    drop(_restore_guard);
 
     if as_json {
         let summary = serde_json::json!({
@@ -1268,6 +1443,7 @@ async fn execute_interactive_task(
             "instruction": resolved_instruction,
             "status": final_state.status,
             "dry_run": dry_run,
+            "dangerously_skip_permissions": dangerously_skip_permissions,
             "steps": final_state.step_number,
             "model_id": final_state.model_id,
             "final_message": final_state.final_message,
@@ -1586,6 +1762,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             dry_run,
             max_steps,
             as_json,
+            dangerously_skip_permissions,
         } => {
             let wfs = db.list_workflows()?;
             let needle = name_or_id.to_ascii_lowercase();
@@ -1630,8 +1807,46 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 dry_run,
                 max_steps,
                 as_json,
+                dangerously_skip_permissions,
             )
             .await
+        }
+        CliCommand::PermissionsShow { as_json } => {
+            let settings = db.load_settings()?;
+            if as_json {
+                let payload = serde_json::json!({
+                    "observation": settings.observation,
+                    "execution": settings.execution,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+            println!("Observation Permissions:");
+            println!("  allow_screen_capture                 = {}", settings.observation.allow_screen_capture);
+            println!("  allow_uia_inspection                 = {}", settings.observation.allow_uia_inspection);
+            println!("  allow_ocr                            = {}", settings.observation.allow_ocr);
+            println!("  allow_filesystem_read                = {}", settings.observation.allow_filesystem_read);
+            println!("  redact_password_fields               = {}", settings.observation.redact_password_fields);
+            println!("  blur_sensitive_regions_in_capture    = {}", settings.observation.blur_sensitive_regions_in_capture);
+            println!("Execution Permissions:");
+            println!("  allow_mouse_control                  = {}", settings.execution.allow_mouse_control);
+            println!("  allow_keyboard_input                 = {}", settings.execution.allow_keyboard_input);
+            println!("  allow_app_switching                  = {}", settings.execution.allow_app_switching);
+            println!("  allow_app_launch                     = {}", settings.execution.allow_app_launch);
+            println!("  allow_shell_commands                 = {}", settings.execution.allow_shell_commands);
+            println!("  require_confirmation_for_consequential      = {}", settings.execution.require_confirmation_for_consequential);
+            println!("  require_confirmation_for_all_actions        = {}", settings.execution.require_confirmation_for_all_actions);
+            println!("  require_confirmation_for_sensitive_windows  = {}", settings.execution.require_confirmation_for_sensitive_windows);
+            println!("  require_confirmation_for_form_submit        = {}", settings.execution.require_confirmation_for_form_submit);
+            println!("  require_confirmation_for_file_deletion      = {}", settings.execution.require_confirmation_for_file_deletion);
+            Ok(0)
+        }
+        CliCommand::PermissionsSet { key, value } => {
+            let mut settings = db.load_settings()?;
+            apply_permission_flag(&mut settings, &key, value)?;
+            db.save_settings(&settings)?;
+            println!("Updated permission '{}' = {}", key, value);
+            Ok(0)
         }
         CliCommand::History { limit, as_json } => {
             let sessions = db.list_sessions(limit)?;
@@ -1736,6 +1951,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             dry_run,
             max_steps,
             as_json,
+            dangerously_skip_permissions,
         } => {
             execute_interactive_task(
                 &db,
@@ -1747,6 +1963,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 dry_run,
                 max_steps,
                 as_json,
+                dangerously_skip_permissions,
             )
             .await
         }
@@ -1848,6 +2065,7 @@ mod tests {
                 "run".into(),
                 "--dry-run".into(),
                 "--json".into(),
+                "--dangerously-skip-permissions".into(),
                 "--max-steps".into(),
                 "10".into(),
                 "--endpoint".into(),
@@ -1861,6 +2079,7 @@ mod tests {
                 dry_run: true,
                 max_steps: Some(10),
                 as_json: true,
+                dangerously_skip_permissions: true,
             })
         );
         let mut expected_vars = HashMap::new();
@@ -1872,7 +2091,8 @@ mod tests {
                 "Research".into(),
                 "--var".into(),
                 "topic=Rust".into(),
-                "--dry-run".into()
+                "--dry-run".into(),
+                "--dangerously-skip-permissions".into()
             ]),
             Ok(CliCommand::WorkflowsRun {
                 name_or_id: "Research".into(),
@@ -1881,6 +2101,23 @@ mod tests {
                 dry_run: true,
                 max_steps: None,
                 as_json: false,
+                dangerously_skip_permissions: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["permissions".into(), "show".into(), "--json".into()]),
+            Ok(CliCommand::PermissionsShow { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "permissions".into(),
+                "set".into(),
+                "allow_app_launch".into(),
+                "true".into()
+            ]),
+            Ok(CliCommand::PermissionsSet {
+                key: "allow_app_launch".into(),
+                value: true,
             })
         );
         assert_eq!(
@@ -1935,5 +2172,62 @@ mod tests {
         assert!(!tools.is_empty());
         assert!(tools.iter().any(|t| t.role == "Screen Capture"));
         assert!(tools.iter().any(|t| t.role == "Secret Storage"));
+    }
+
+    #[test]
+    fn dangerously_skip_permissions_unlocks_execution_while_preserving_privacy_blur() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.execution.allow_app_launch);
+        assert!(!settings.execution.allow_shell_commands);
+        assert!(settings.execution.require_confirmation_for_consequential);
+        settings.execution.allowed_window_patterns = vec!["Notepad".into()];
+
+        apply_dangerously_skip_permissions(&mut settings);
+
+        assert!(settings.execution.allow_app_launch);
+        assert!(settings.execution.allow_shell_commands);
+        assert!(settings.execution.allow_mouse_control);
+        assert!(settings.execution.allow_keyboard_input);
+        assert!(settings.execution.allow_app_switching);
+        assert!(settings.observation.allow_filesystem_read);
+        assert!(!settings.execution.require_confirmation_for_consequential);
+        assert!(!settings.execution.require_confirmation_for_all_actions);
+        assert!(!settings.execution.require_confirmation_for_sensitive_windows);
+        assert!(!settings.execution.require_confirmation_for_form_submit);
+        assert!(!settings.execution.require_confirmation_for_file_deletion);
+        assert!(settings.execution.allowed_window_patterns.is_empty());
+        // Privacy protections remain intact
+        assert!(settings.observation.redact_password_fields);
+        assert!(settings.observation.blur_sensitive_regions_in_capture);
+    }
+
+    #[test]
+    fn sets_individual_permissions_and_restores_via_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("test.db")).unwrap();
+
+        let mut settings = db.load_settings().unwrap();
+        assert!(!settings.execution.allow_app_launch);
+        apply_permission_flag(&mut settings, "allow_app_launch", true).unwrap();
+        assert!(settings.execution.allow_app_launch);
+        assert!(apply_permission_flag(&mut settings, "nonexistent_flag", true).is_err());
+
+        // Verify RAII restore guard restores original safe settings on Drop
+        let original = db.load_settings().unwrap();
+        assert!(!original.execution.allow_app_launch);
+        {
+            let mut overridden = original.clone();
+            apply_dangerously_skip_permissions(&mut overridden);
+            db.save_settings(&overridden).unwrap();
+            let _guard = SettingsRestoreGuard {
+                db: db.clone(),
+                original: original.clone(),
+                active: true,
+            };
+            assert!(db.load_settings().unwrap().execution.allow_app_launch);
+        }
+        // After guard drops, original permissions MUST be restored cleanly!
+        assert!(!db.load_settings().unwrap().execution.allow_app_launch);
+        assert!(db.load_settings().unwrap().execution.require_confirmation_for_consequential);
     }
 }
