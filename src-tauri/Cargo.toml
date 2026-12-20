@@ -1,16 +1,25 @@
 [package]
 name = "open-skydive"
-version = "0.3.2"
+version = "0.3.3"
 description = "Independent open-source AI desktop agent for Windows with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
 repository = "https://github.com/Jihoo125/skydive"
 edition = "2021"
 rust-version = "1.78"
+default-run = "open-skydive"
 
 [lib]
 name = "open_skydive_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "open-skydive"
+path = "src/main.rs"
+
+[[bin]]
+name = "skydive"
+path = "src/bin/skydive.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -55,6 +64,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_WinRT",
     "Win32_Security",
     "Win32_Security_Credentials",

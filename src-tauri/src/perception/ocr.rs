@@ -218,7 +218,154 @@ pub fn recognize_bgra_image(
     })
 }
 
-#[cfg(not(windows))]
+/// Parses Tesseract TSV output into grouped OCR lines with physical desktop coordinates.
+pub fn parse_tesseract_tsv(
+    tsv: &str,
+    origin_x: i32,
+    origin_y: i32,
+    scale_x: f64,
+    scale_y: f64,
+) -> (String, Vec<OcrLineResult>) {
+    use std::collections::BTreeMap;
+
+    // Group words by (block_num, par_num, line_num)
+    let mut groups: BTreeMap<(i32, i32, i32), (Vec<String>, i32, i32, i32, i32)> = BTreeMap::new();
+    for (idx, line) in tsv.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let block: i32 = cols[2].parse().unwrap_or(0);
+        let par: i32 = cols[3].parse().unwrap_or(0);
+        let lnum: i32 = cols[4].parse().unwrap_or(0);
+        let left: i32 = cols[6].parse().unwrap_or(0);
+        let top: i32 = cols[7].parse().unwrap_or(0);
+        let width: i32 = cols[8].parse().unwrap_or(0);
+        let height: i32 = cols[9].parse().unwrap_or(0);
+        let entry = groups
+            .entry((block, par, lnum))
+            .or_insert_with(|| (Vec::new(), i32::MAX, i32::MAX, i32::MIN, i32::MIN));
+        entry.0.push(text.to_string());
+        entry.1 = entry.1.min(left);
+        entry.2 = entry.2.min(top);
+        entry.3 = entry.3.max(left + width);
+        entry.4 = entry.4.max(top + height);
+    }
+
+    let mut lines_out = Vec::new();
+    let mut full_lines = Vec::new();
+    for (_key, (words, min_x, min_y, max_x, max_y)) in groups {
+        let joined = words.join(" ");
+        full_lines.push(joined.clone());
+        lines_out.push(OcrLineResult {
+            text: joined,
+            x: origin_x + (min_x as f64 * scale_x).round() as i32,
+            y: origin_y + (min_y as f64 * scale_y).round() as i32,
+            width: ((max_x - min_x).max(1) as f64 * scale_x).round().max(1.0) as i32,
+            height: ((max_y - min_y).max(1) as f64 * scale_y).round().max(1.0) as i32,
+        });
+    }
+    (full_lines.join("\n"), lines_out)
+}
+
+#[cfg(target_os = "linux")]
+pub fn recognize_bgra_image(
+    bgra: &[u8],
+    img_width: u32,
+    img_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    physical_width: u32,
+    physical_height: u32,
+    preferred_language: Option<&str>,
+) -> AppResult<OcrOutput> {
+    if bgra.is_empty() || img_width == 0 || img_height == 0 {
+        return Ok(OcrOutput {
+            available: false,
+            note: Some("Empty image buffer supplied to OCR".into()),
+            ..Default::default()
+        });
+    }
+
+    let mut rgba = bgra.to_vec();
+    for chunk in rgba.chunks_exact_mut(4) {
+        chunk.swap(0, 2);
+    }
+    let Some(img_buf) =
+        image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(img_width, img_height, rgba)
+    else {
+        return Ok(OcrOutput {
+            available: false,
+            note: Some("Invalid BGRA buffer size for Linux OCR".into()),
+            ..Default::default()
+        });
+    };
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "open-skydive-ocr-{}.png",
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(e) = img_buf.save(&tmp_path) {
+        return Ok(OcrOutput {
+            available: false,
+            note: Some(format!("Failed writing temp PNG for Tesseract OCR: {}", e)),
+            ..Default::default()
+        });
+    }
+
+    let lang = preferred_language
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.split('-').next().unwrap_or("eng"))
+        .map(|s| if s.eq_ignore_ascii_case("en") { "eng" } else { s })
+        .unwrap_or("eng");
+
+    let out = std::process::Command::new("tesseract")
+        .arg(&tmp_path)
+        .arg("stdout")
+        .args(["-l", lang, "tsv"])
+        .output();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let output = match out {
+        Ok(o) if o.status.success() => o,
+        _ => {
+            return Ok(OcrOutput {
+                available: false,
+                note: Some(
+                    "Linux OCR uses Tesseract. Install with: sudo apt install tesseract-ocr".into(),
+                ),
+                ..Default::default()
+            });
+        }
+    };
+
+    let scale_x = physical_width as f64 / img_width as f64;
+    let scale_y = physical_height as f64 / img_height as f64;
+    let (full_text, lines) = parse_tesseract_tsv(
+        &String::from_utf8_lossy(&output.stdout),
+        origin_x,
+        origin_y,
+        scale_x,
+        scale_y,
+    );
+
+    Ok(OcrOutput {
+        available: true,
+        language: Some(lang.to_string()),
+        full_text,
+        lines,
+        note: None,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn recognize_bgra_image(
     _bgra: &[u8],
     _img_width: u32,
@@ -231,7 +378,7 @@ pub fn recognize_bgra_image(
 ) -> AppResult<OcrOutput> {
     Ok(OcrOutput {
         available: false,
-        note: Some("Windows OCR is only available on Windows 10/11".into()),
+        note: Some("Local OCR is not available on this platform".into()),
         ..Default::default()
     })
 }
@@ -255,7 +402,46 @@ pub fn available_ocr_languages() -> Vec<String> {
     tags
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn available_ocr_languages() -> Vec<String> {
+    let Ok(out) = std::process::Command::new("tesseract")
+        .arg("--list-langs")
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn available_ocr_languages() -> Vec<String> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_tesseract_tsv_lines() {
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext
+5\t1\t1\t1\t1\t1\t10\t20\t40\t15\t95\tHello
+5\t1\t1\t1\t1\t2\t55\t20\t50\t15\t94\tLinux
+5\t1\t1\t1\t2\t1\t10\t50\t60\t15\t92\tSkydive
+";
+        let (full, lines) = parse_tesseract_tsv(tsv, 0, 0, 2.0, 2.0);
+        assert_eq!(full, "Hello Linux\nSkydive");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "Hello Linux");
+        assert_eq!((lines[0].x, lines[0].y, lines[0].width), (20, 40, 190));
+    }
 }

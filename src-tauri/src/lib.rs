@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod ai;
+pub mod cli;
 pub mod commands;
 pub mod error;
 pub mod interaction;

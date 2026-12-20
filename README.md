@@ -1,9 +1,9 @@
 # Open Skydive
 
-**An independent, open-source AI desktop agent for Windows 10/11 x64 — built with Tauri 2, Rust, React, TypeScript, and native Windows APIs.**
+**An independent, open-source AI desktop agent for Windows 10/11 & Linux x64 (GUI + CLI) — built with Tauri 2, Rust, React, TypeScript, and native OS desktop APIs.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#installation)
+[![Platform: Windows & Linux x64](https://img.shields.io/badge/Platform-Windows%20%26%20Linux%20x64-0078D6.svg)](#installation)
 
 Open Skydive lets you observe, understand, and control your Windows desktop using natural-language text or voice instructions, powered by **any compatible AI model and custom API endpoint you choose** — cloud or 100% local — with zero vendor lock-in.
 
@@ -50,6 +50,10 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Upgraded Desktop HUD & Structured JSON Audit Export**: Floating desktop HUD now displays a live step progress bar, `DRY RUN` indicator, and queue depth pill, alongside 1-click JSON audit trail export and UIA/coordinate grounding analytics.
   - **Smart Screen-Change Wait, Approval Payload Inspector & Lightbox Polish (v0.3.1)**: Adaptive `wait_for_change` perceptual polling action that returns early as soon as the desktop updates, live per-call model latency telemetry, dynamic Windows System Tray status tooltips, collapsible **Inspect Action Payload** JSON preview inside confirmation gates, live timeline event filters (`All` / `Actions` / `Reasoning` / `Warnings & Errors`), 1-click **Retry Task** on errors, and a fullscreen Desktop Visualizer lightbox with 1-click **Copy OCR Text**.
   - **Session Window Trust, Workspace Text Search, Step Filmstrip & Attention Chimes (v0.3.2)**: **Trust Window (Session)** approval option that streamlines non-destructive actions in the current sensitive window while strictly preserving confirmation gates on High-risk actions (shell/delete/submit/close), sandboxed recursive `search_in_files` workspace search (skipping `.git`/`node_modules`/sensitive files with secret redaction), **Step Frame Filmstrip Scrubber** (`Live` + last 10 observed frames) in Desktop Visualizer, toggleable **Web Audio Attention Chimes** for approvals/replies/completion, average model latency telemetry, and inline `/memory <fact>` & `/clearqueue` slash commands.
+  - **Bundled `skydive` CLI with Installer PATH Setup & Native Linux x64 Edition (v0.3.3)**:
+    - **`skydive` CLI (`skydive.exe` on Windows, `/usr/bin/skydive` on Linux)**: Full terminal interface sharing the same SQLite database, endpoints, memory, workflows, and safety gates (`skydive run`, `skydive observe`, `skydive endpoints list|test`, `skydive workflows list`, `skydive memory list|add`, `skydive doctor`, `skydive path install|uninstall|status`).
+    - **Windows NSIS & MSI PATH Integration**: Both Windows installers bundle `skydive.exe` right beside `open-skydive.exe`. The NSIS installer interactively prompts to add Open Skydive CLI to your User `PATH` (using safe Win32 `REG_EXPAND_SZ` registry updates + automatic uninstall cleanup), and the MSI installer registers `PATH` automatically (opt-out with `msiexec /i ... ADDTOPATH=0`).
+    - **Native Linux x64 Edition (`.deb`, `.rpm`, `.AppImage` + `skydive` CLI)**: Native Linux screen capture (`grim` on Wayland; `maim`/`scrot`/`import`/`gnome-screenshot` on X11), multi-monitor `xrandr` geometry, EWMH window management (`wmctrl`/`xdotool`), local Tesseract OCR, `xdotool`/`ydotool`/`wtype` input, `wl-copy`/`xclip`/`xsel` clipboard, `xdg-open` safe URLs, and Freedesktop Secret Service (`secret-tool`) with `0600` encrypted local credential fallback.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -83,11 +87,24 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 
 ## Quick Start
 
-### Installation (Prebuilt Windows x64 Installer)
+### Installation (Windows x64 & Linux x64)
 
-1. Download the latest Windows x64 installer (`.exe` NSIS setup or `.msi`) from the [GitHub Releases](https://github.com/Jihoo125/skydive/releases) page (or build locally using [docs/BUILDING.md](docs/BUILDING.md)).
-2. Run the installer (requires Windows 10/11 x64; WebView2 Runtime is included on Windows 11 and bootstrapped automatically on Windows 10).
-3. Launch **Open Skydive**, open **Settings → AI Endpoints**, and configure your model provider.
+#### Windows 10/11 x64 (GUI + `skydive` CLI)
+1. Download `Open-Skydive_0.3.3_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.3_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also run `skydive path install` / `skydive path uninstall` anytime.
+3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints**.
+
+#### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
+1. Download `open-skydive_0.3.3_amd64.deb`, `open-skydive-0.3.3-1.x86_64.rpm`, or `Open-Skydive_0.3.3_amd64.AppImage` (plus standalone `skydive-0.3.3-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
+   ```bash
+   # X11 (Ubuntu / Debian)
+   sudo apt install scrot xdotool wmctrl xclip tesseract-ocr libsecret-tools
+
+   # Wayland (Ubuntu / Debian)
+   sudo apt install grim wl-clipboard wtype tesseract-ocr libsecret-tools
+   ```
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.3_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

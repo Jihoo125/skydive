@@ -186,7 +186,83 @@ pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
     Ok(ctx.windows)
 }
 
-#[cfg(not(windows))]
+/// Parses `wmctrl -lpG` lines into `WindowInfo` records.
+pub fn parse_wmctrl_windows(output: &str, active_wid: Option<isize>) -> Vec<WindowInfo> {
+    let mut list = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(wid_str) = parts.next() else { continue };
+        let Some(_desk) = parts.next() else { continue };
+        let Some(pid_str) = parts.next() else { continue };
+        let Some(x_str) = parts.next() else { continue };
+        let Some(y_str) = parts.next() else { continue };
+        let Some(w_str) = parts.next() else { continue };
+        let Some(h_str) = parts.next() else { continue };
+        let Some(_host) = parts.next() else { continue };
+        let title = parts.collect::<Vec<_>>().join(" ");
+        if title.trim().is_empty() || title == "Open Skydive Overlay" {
+            continue;
+        }
+
+        let wid = isize::from_str_radix(wid_str.trim_start_matches("0x"), 16).unwrap_or(0);
+        if wid == 0 {
+            continue;
+        }
+        let pid: u32 = pid_str.parse().unwrap_or(0);
+        let x: i32 = x_str.parse().unwrap_or(0);
+        let y: i32 = y_str.parse().unwrap_or(0);
+        let width: i32 = w_str.parse().unwrap_or(0);
+        let height: i32 = h_str.parse().unwrap_or(0);
+
+        let process_name = if pid > 0 {
+            std::fs::read_to_string(format!("/proc/{}/comm", pid))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        list.push(WindowInfo {
+            hwnd: wid,
+            title,
+            class_name: String::new(),
+            process_id: pid,
+            process_name,
+            x,
+            y,
+            width,
+            height,
+            is_foreground: active_wid.map(|a| a == wid).unwrap_or(false),
+            is_minimized: false,
+        });
+    }
+    list
+}
+
+#[cfg(target_os = "linux")]
+fn linux_active_window_id() -> Option<isize> {
+    let out = std::process::Command::new("xdotool")
+        .arg("getactivewindow")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<isize>().ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
+    let active_wid = linux_active_window_id();
+    if let Ok(out) = std::process::Command::new("wmctrl").arg("-lpG").output() {
+        if out.status.success() {
+            return Ok(parse_wmctrl_windows(&String::from_utf8_lossy(&out.stdout), active_wid));
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
     Ok(Vec::new())
 }
@@ -201,7 +277,54 @@ pub fn get_foreground_window() -> Option<WindowInfo> {
         }
         inspect_hwnd(hwnd, hwnd.0 as isize)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let active_wid = linux_active_window_id()?;
+        if let Ok(windows) = list_visible_windows() {
+            if let Some(found) = windows.into_iter().find(|w| w.hwnd == active_wid) {
+                return Some(found);
+            }
+        }
+        let wid_s = active_wid.to_string();
+        let title = std::process::Command::new("xdotool")
+            .args(["getwindowname", &wid_s])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        if title.is_empty() {
+            return None;
+        }
+        let pid = std::process::Command::new("xdotool")
+            .args(["getwindowpid", &wid_s])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let process_name = if pid > 0 {
+            std::fs::read_to_string(format!("/proc/{}/comm", pid))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        Some(WindowInfo {
+            hwnd: active_wid,
+            title,
+            class_name: String::new(),
+            process_id: pid,
+            process_name,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            is_foreground: true,
+            is_minimized: false,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
@@ -267,14 +390,65 @@ pub fn focus_window(
     Ok(target)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn focus_window(
+    hwnd: Option<isize>,
+    title_contains: Option<&str>,
+    process_name: Option<&str>,
+) -> AppResult<WindowInfo> {
+    let windows = list_visible_windows()?;
+    let target = if let Some(h) = hwnd {
+        windows.into_iter().find(|w| w.hwnd == h)
+    } else {
+        let title_q = title_contains.map(|s| s.to_ascii_lowercase());
+        let proc_q = process_name.map(|s| s.to_ascii_lowercase());
+        windows.into_iter().find(|w| {
+            let title_ok = title_q
+                .as_ref()
+                .map(|q| w.title.to_ascii_lowercase().contains(q))
+                .unwrap_or(true);
+            let proc_ok = proc_q
+                .as_ref()
+                .map(|q| w.process_name.to_ascii_lowercase().contains(q))
+                .unwrap_or(true);
+            (title_q.is_some() || proc_q.is_some()) && title_ok && proc_ok
+        })
+    }
+    .ok_or_else(|| {
+        AppError::Interaction(format!(
+            "Could not find Linux window matching hwnd={:?}, title={:?}, process={:?} (install wmctrl/xdotool)",
+            hwnd, title_contains, process_name
+        ))
+    })?;
+
+    let hex_id = format!("0x{:x}", target.hwnd);
+    let ok = std::process::Command::new("wmctrl")
+        .args(["-i", "-a", &hex_id])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || std::process::Command::new("xdotool")
+            .args(["windowactivate", "--sync", &target.hwnd.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if !ok {
+        return Err(AppError::Interaction(
+            "Failed focusing Linux window (install wmctrl or xdotool on X11)".into(),
+        ));
+    }
+    Ok(target)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn focus_window(
     _hwnd: Option<isize>,
     _title_contains: Option<&str>,
     _process_name: Option<&str>,
 ) -> AppResult<WindowInfo> {
     Err(AppError::Interaction(
-        "Window focus is only supported on Windows".into(),
+        "Window focus is not supported on this platform".into(),
     ))
 }
 
@@ -382,7 +556,75 @@ pub fn perform_window_action(
     Ok(target)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn perform_window_action(
+    operation: WindowOperation,
+    hwnd: Option<isize>,
+    title_contains: Option<&str>,
+    process_name: Option<&str>,
+) -> AppResult<WindowInfo> {
+    use std::process::Command;
+
+    let target = if hwnd.is_none() && title_contains.is_none() && process_name.is_none() {
+        get_foreground_window().ok_or_else(|| {
+            AppError::Interaction("No active foreground Linux window detected".into())
+        })?
+    } else {
+        focus_window(hwnd, title_contains, process_name)?
+    };
+
+    let hex_id = format!("0x{:x}", target.hwnd);
+    let dec_id = target.hwnd.to_string();
+
+    match operation {
+        WindowOperation::Maximize => {
+            let _ = Command::new("wmctrl")
+                .args(["-i", "-r", &hex_id, "-b", "add,maximized_vert,maximized_horz"])
+                .status();
+        }
+        WindowOperation::Restore => {
+            let _ = Command::new("wmctrl")
+                .args(["-i", "-r", &hex_id, "-b", "remove,maximized_vert,maximized_horz"])
+                .status();
+        }
+        WindowOperation::Minimize => {
+            let _ = Command::new("xdotool")
+                .args(["windowminimize", &dec_id])
+                .status();
+        }
+        WindowOperation::SnapLeft | WindowOperation::SnapRight => {
+            let _ = Command::new("wmctrl")
+                .args(["-i", "-r", &hex_id, "-b", "remove,maximized_vert,maximized_horz"])
+                .status();
+            let mons = crate::perception::capture::list_monitors().unwrap_or_default();
+            let mon = mons
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| mons.first());
+            let (mx, my, mw, mh) = mon
+                .map(|m| (m.work_x, m.work_y, m.work_width as i32, m.work_height as i32))
+                .unwrap_or((0, 0, 1920, 1040));
+            let half = (mw / 2).max(200);
+            let (nx, nw) = if operation == WindowOperation::SnapLeft {
+                (mx, half)
+            } else {
+                (mx + half, mw - half)
+            };
+            let geom = format!("0,{},{},{},{}", nx, my, nw, mh.max(200));
+            let _ = Command::new("wmctrl")
+                .args(["-i", "-r", &hex_id, "-e", &geom])
+                .status();
+        }
+        WindowOperation::Close => {
+            let _ = Command::new("wmctrl")
+                .args(["-i", "-c", &hex_id])
+                .status();
+        }
+    }
+    Ok(target)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn perform_window_action(
     _operation: WindowOperation,
     _hwnd: Option<isize>,
@@ -390,6 +632,26 @@ pub fn perform_window_action(
     _process_name: Option<&str>,
 ) -> AppResult<WindowInfo> {
     Err(AppError::Interaction(
-        "Window management actions are only supported on Windows".into(),
+        "Window management actions are not supported on this platform".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_wmctrl_window_list() {
+        let sample = "\
+0x03400007  0 12345  100  80  1280 720  ubuntu-host Visual Studio Code
+0x04200010  0 22334  0    0   1920 1040 ubuntu-host Firefox - Open Skydive
+";
+        let wins = parse_wmctrl_windows(sample, Some(0x04200010));
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].title, "Visual Studio Code");
+        assert!(!wins[0].is_foreground);
+        assert_eq!(wins[1].title, "Firefox - Open Skydive");
+        assert!(wins[1].is_foreground);
+        assert_eq!((wins[1].width, wins[1].height), (1920, 1040));
+    }
 }

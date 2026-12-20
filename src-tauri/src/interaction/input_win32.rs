@@ -116,7 +116,74 @@ pub fn get_cursor_position() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
-#[cfg(not(windows))]
+/// Maps human-readable key names to X11 keysyms for Linux `xdotool` input.
+pub fn to_x11_keysym(key: &str) -> String {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "enter" | "return" => "Return".into(),
+        "tab" => "Tab".into(),
+        "esc" | "escape" => "Escape".into(),
+        "backspace" | "back" => "BackSpace".into(),
+        "delete" | "del" => "Delete".into(),
+        "insert" | "ins" => "Insert".into(),
+        "space" | "spacebar" | " " => "space".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "pageup" | "pgup" | "page_up" => "Prior".into(),
+        "pagedown" | "pgdn" | "page_down" => "Next".into(),
+        "up" | "arrowup" => "Up".into(),
+        "down" | "arrowdown" => "Down".into(),
+        "left" | "arrowleft" => "Left".into(),
+        "right" | "arrowright" => "Right".into(),
+        "ctrl" | "control" | "lctrl" => "ctrl".into(),
+        "rctrl" => "Control_R".into(),
+        "shift" | "lshift" => "shift".into(),
+        "rshift" => "Shift_R".into(),
+        "alt" | "menu" | "lalt" => "alt".into(),
+        "ralt" => "Alt_R".into(),
+        "win" | "lwin" | "super" | "meta" | "windows" => "Super_L".into(),
+        "rwin" => "Super_R".into(),
+        "capslock" => "Caps_Lock".into(),
+        "printscreen" | "prtsc" => "Print".into(),
+        "-" | "minus" => "minus".into(),
+        "=" | "equal" | "plus" => "equal".into(),
+        "[" => "bracketleft".into(),
+        "]" => "bracketright".into(),
+        ";" => "semicolon".into(),
+        "'" => "apostrophe".into(),
+        "," => "comma".into(),
+        "." => "period".into(),
+        "/" => "slash".into(),
+        "\\" => "backslash".into(),
+        "`" => "grave".into(),
+        other if other.starts_with('f') && other.len() <= 3 => other.to_ascii_uppercase(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_cursor_position() -> (i32, i32) {
+    if let Ok(out) = std::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut x = 0i32;
+            let mut y = 0i32;
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("X=") {
+                    x = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("Y=") {
+                    y = v.trim().parse().unwrap_or(0);
+                }
+            }
+            return (x, y);
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn get_cursor_position() -> (i32, i32) {
     (0, 0)
 }
@@ -164,7 +231,27 @@ pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
+    let ok = std::process::Command::new("xdotool")
+        .args(["mousemove", "--sync", &x.to_string(), &y.to_string()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || std::process::Command::new("ydotool")
+            .args(["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if !ok {
+        return Err(AppError::Interaction(
+            "Linux mouse movement requires 'xdotool' (X11) or 'ydotool' (Wayland).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn move_mouse_instant(_x: i32, _y: i32) -> AppResult<()> {
     Ok(())
 }
@@ -254,7 +341,43 @@ pub async fn click_mouse(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn click_mouse(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    click_count: u8,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    move_mouse(x, y, smooth, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let btn = match button {
+        MouseButton::Left => "1",
+        MouseButton::Middle => "2",
+        MouseButton::Right => "3",
+    };
+    let count = click_count.clamp(1, 3).to_string();
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("xdotool")
+            .args(["click", "--repeat", &count, "--delay", "60", btn])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Linux mouse click requires 'xdotool' (install with: sudo apt install xdotool)".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn click_mouse(
     _x: i32,
     _y: i32,
@@ -293,7 +416,33 @@ pub async fn drag_mouse(
     move_res
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn drag_mouse(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: MouseButton,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    move_mouse(from_x, from_y, smooth, cancel).await?;
+    let btn = match button {
+        MouseButton::Left => "1",
+        MouseButton::Middle => "2",
+        MouseButton::Right => "3",
+    };
+    let _ = std::process::Command::new("xdotool")
+        .args(["mousedown", btn])
+        .status();
+    let move_res = move_mouse(to_x, to_y, true, cancel).await;
+    let _ = std::process::Command::new("xdotool")
+        .args(["mouseup", btn])
+        .status();
+    move_res
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn drag_mouse(
     _from_x: i32,
     _from_y: i32,
@@ -329,7 +478,36 @@ pub async fn scroll_mouse(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn scroll_mouse(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_x: i32,
+    delta_y: i32,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if let (Some(px), Some(py)) = (x, y) {
+        move_mouse(px, py, smooth, cancel).await?;
+    }
+    if delta_y != 0 {
+        let btn = if delta_y > 0 { "4" } else { "5" };
+        let steps = ((delta_y.abs() / 120).max(1)).min(10).to_string();
+        let _ = std::process::Command::new("xdotool")
+            .args(["click", "--repeat", &steps, btn])
+            .status();
+    }
+    if delta_x != 0 {
+        let btn = if delta_x < 0 { "6" } else { "7" };
+        let steps = ((delta_x.abs() / 120).max(1)).min(10).to_string();
+        let _ = std::process::Command::new("xdotool")
+            .args(["click", "--repeat", &steps, btn])
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn scroll_mouse(
     _x: Option<i32>,
     _y: Option<i32>,
@@ -457,7 +635,45 @@ pub async fn type_text(
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn type_text(
+    text: &str,
+    press_enter: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let payload = text.to_string();
+    let ok = tokio::task::spawn_blocking(move || {
+        let typed = std::process::Command::new("xdotool")
+            .args(["type", "--clearmodifiers", "--delay", "8", "--", &payload])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            || std::process::Command::new("wtype")
+                .args(["--", &payload])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if typed && press_enter {
+            let _ = std::process::Command::new("xdotool")
+                .args(["key", "--clearmodifiers", "Return"])
+                .status();
+        }
+        typed
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Linux text typing requires 'xdotool' (X11) or 'wtype' (Wayland).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn type_text(
     _text: &str,
     _press_enter: bool,
@@ -485,7 +701,32 @@ pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let _ = parse_virtual_key(key)
+        .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
+    let sym = to_x11_keysym(key);
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", &sym])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Linux key press requires 'xdotool' (X11).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn press_key(key: &str, _cancel: &CancellationToken) -> AppResult<()> {
     let _ = parse_virtual_key(key)
         .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
@@ -527,7 +768,39 @@ pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResu
     res
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResult<()> {
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut syms = Vec::with_capacity(keys.len());
+    for k in keys {
+        parse_virtual_key(k)
+            .ok_or_else(|| AppError::InvalidInput(format!("Unsupported hotkey token: '{}'", k)))?;
+        syms.push(to_x11_keysym(k));
+    }
+    let combo = syms.join("+");
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", &combo])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Linux hotkey execution requires 'xdotool' (X11).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub async fn send_hotkey(keys: &[String], _cancel: &CancellationToken) -> AppResult<()> {
     if keys.is_empty() {
         return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
@@ -584,7 +857,40 @@ pub fn write_clipboard_text(text: &str) -> AppResult<()> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn write_clipboard_text(text: &str) -> AppResult<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(status) = child.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(AppError::Interaction(
+        "Linux clipboard write requires 'wl-copy' (Wayland) or 'xclip'/'xsel' (X11).".into(),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn write_clipboard_text(_text: &str) -> AppResult<()> {
     Ok(())
 }
@@ -631,7 +937,26 @@ pub fn read_clipboard_text() -> AppResult<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn read_clipboard_text() -> AppResult<String> {
+    use std::process::Command;
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["-n"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(out) = Command::new(bin).args(*args).output() {
+            if out.status.success() {
+                return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+            }
+        }
+    }
+    Ok(String::new())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn read_clipboard_text() -> AppResult<String> {
     Ok(String::new())
 }
@@ -693,7 +1018,17 @@ pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     Ok(safe_url)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
+    let safe_url = validate_safe_url(raw_url)?;
+    std::process::Command::new("xdg-open")
+        .arg(&safe_url)
+        .spawn()
+        .map_err(|e| AppError::Interaction(format!("xdg-open failed for '{}': {}", safe_url, e)))?;
+    Ok(safe_url)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     validate_safe_url(raw_url)
 }
@@ -706,7 +1041,33 @@ pub fn is_corner_failsafe_active() -> bool {
     cx <= vx + 2 && cy <= vy + 2
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn is_corner_failsafe_active() -> bool {
+    if std::env::var("DISPLAY").is_err() {
+        return false;
+    }
+    if let Ok(out) = std::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut x = 999i32;
+            let mut y = 999i32;
+            for line in txt.lines() {
+                if let Some(v) = line.strip_prefix("X=") {
+                    x = v.trim().parse().unwrap_or(999);
+                } else if let Some(v) = line.strip_prefix("Y=") {
+                    y = v.trim().parse().unwrap_or(999);
+                }
+            }
+            return x <= 2 && y <= 2;
+        }
+    }
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_corner_failsafe_active() -> bool {
     false
 }
@@ -744,5 +1105,14 @@ mod tests {
         assert!(validate_safe_url("ms-msdt:/id PCWDiagnostic").is_err());
         assert!(validate_safe_url("https://example.com\r\nEvil").is_err());
         assert!(validate_safe_url("").is_err());
+    }
+
+    #[test]
+    fn maps_human_keys_to_x11_keysyms() {
+        assert_eq!(to_x11_keysym("Enter"), "Return");
+        assert_eq!(to_x11_keysym("Ctrl"), "ctrl");
+        assert_eq!(to_x11_keysym("Backspace"), "BackSpace");
+        assert_eq!(to_x11_keysym("f12"), "F12");
+        assert_eq!(to_x11_keysym("Win"), "Super_L");
     }
 }

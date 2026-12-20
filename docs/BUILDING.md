@@ -42,9 +42,31 @@ npm run test
 
 After running `npm run tauri build`, production artifacts are generated in:
 
-- Standalone executable: `src-tauri/target/release/open-skydive.exe`
-- NSIS Windows Installer: `src-tauri/target/release/bundle/nsis/Open Skydive_0.1.0_x64-setup.exe`
-- Windows MSI Installer: `src-tauri/target/release/bundle/msi/Open Skydive_0.1.0_x64_en-US.msi`
+- Standalone GUI executable: `src-tauri/target/release/open-skydive.exe`
+- Standalone CLI executable: `src-tauri/target/release/skydive.exe` (also bundled inside NSIS & MSI)
+- NSIS Windows Installer (with optional Add-to-PATH prompt): `src-tauri/target/release/bundle/nsis/Open Skydive_<version>_x64-setup.exe`
+- Windows MSI Installer (adds to System PATH by default; `ADDTOPATH=0` to skip): `src-tauri/target/release/bundle/msi/Open Skydive_<version>_x64_en-US.msi`
+
+## Building on Linux x64 (Ubuntu / Debian)
+
+```bash
+# 1. Install Tauri 2 build dependencies + desktop runtime tools
+sudo apt-get update
+sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
+  librsvg2-dev patchelf libgtk-3-dev libssl-dev libxdo-dev rpm \
+  scrot xdotool wmctrl xclip tesseract-ocr libsecret-tools
+
+# 2. Install frontend dependencies & run tests
+npm ci
+npm run typecheck
+npm run test
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# 3. Build GUI + CLI sidecar + .deb / .rpm / .AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri build
+```
+
+Linux artifacts are output to `src-tauri/target/release/bundle/{deb,rpm,appimage}/`, and installing the `.deb` or `.rpm` places both `open-skydive` and `skydive` directly in `/usr/bin`.
 
 ## Regenerating App Icons
 

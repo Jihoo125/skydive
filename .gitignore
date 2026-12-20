@@ -16,6 +16,7 @@ coverage
 
 # Rust / Tauri
 src-tauri/target
+src-tauri/binaries
 src-tauri/gen/schemas
 *.rs.bk
 *.pdb

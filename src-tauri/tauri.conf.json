@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Open Skydive",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "identifier": "org.openskydive.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:all",
     "frontendDist": "../dist"
   },
   "app": {
@@ -48,7 +48,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": "all",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -57,15 +57,29 @@
     ],
     "copyright": "Copyright (c) 2026 Open Skydive Contributors",
     "category": "Productivity",
-    "shortDescription": "Independent Open-Source AI Desktop Agent for Windows",
-    "longDescription": "Open Skydive is a provider-independent, open-source AI desktop agent for Windows that observes your screen, understands UI interfaces, and executes safe user-approved actions using your own AI endpoints.",
+    "shortDescription": "Independent Open-Source AI Desktop Agent for Windows & Linux",
+    "longDescription": "Open Skydive is a provider-independent, open-source AI desktop agent for Windows and Linux (GUI + CLI) that observes your screen, understands UI interfaces, and executes safe user-approved actions using your own AI endpoints.",
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
       },
       "nsis": {
         "installMode": "currentUser",
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installerHooks": "./nsis/hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": ["./wix/path.wxs"],
+        "componentRefs": ["SkydiveCliPath"]
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"],
+        "section": "utility"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
       }
     }
   }

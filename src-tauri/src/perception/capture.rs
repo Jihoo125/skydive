@@ -281,7 +281,73 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(monitors)
 }
 
-#[cfg(not(windows))]
+/// Parses `xrandr --query` connected display lines into `MonitorInfo` entries.
+pub fn parse_xrandr_monitors(output: &str) -> Vec<MonitorInfo> {
+    let re = regex::Regex::new(r"^(\S+)\s+connected\s+(?:(primary)\s+)?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+        .expect("valid xrandr regex");
+    let mut monitors = Vec::new();
+    for line in output.lines() {
+        if let Some(cap) = re.captures(line.trim()) {
+            let dev = cap.get(1).map(|m| m.as_str()).unwrap_or("Display");
+            let is_primary = cap.get(2).is_some();
+            let width: u32 = cap.get(3).and_then(|m| m.as_str().parse().ok()).unwrap_or(1920);
+            let height: u32 = cap.get(4).and_then(|m| m.as_str().parse().ok()).unwrap_or(1080);
+            let x: i32 = cap.get(5).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            let y: i32 = cap.get(6).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+            let idx = monitors.len() + 1;
+            monitors.push(MonitorInfo {
+                id: format!("monitor-{}", idx),
+                name: if is_primary {
+                    format!("Display {} (Primary) [{}]", idx, dev)
+                } else {
+                    format!("Display {} [{}]", idx, dev)
+                },
+                x,
+                y,
+                width,
+                height,
+                work_x: x,
+                work_y: y,
+                work_width: width,
+                work_height: height,
+                scale_factor: 1.0,
+                is_primary,
+            });
+        }
+    }
+    if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+        monitors[0].is_primary = true;
+    }
+    monitors
+}
+
+#[cfg(target_os = "linux")]
+pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
+    if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
+        if out.status.success() {
+            let parsed = parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+    Ok(vec![MonitorInfo {
+        id: "monitor-1".into(),
+        name: "Primary Display [Linux]".into(),
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        work_x: 0,
+        work_y: 0,
+        work_width: 1920,
+        work_height: 1040,
+        scale_factor: 1.0,
+        is_primary: true,
+    }])
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(vec![MonitorInfo {
         id: "monitor-1".into(),
@@ -399,7 +465,127 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
+    use std::process::Command;
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Perception(
+            "Capture region width and height must be > 0".into(),
+        ));
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "open-skydive-cap-{}.png",
+        uuid::Uuid::new_v4()
+    ));
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    let wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    let mut captured_full = false;
+    let mut ok = false;
+
+    if wayland {
+        let geom = format!("{},{} {}x{}", x, y, width, height);
+        if Command::new("grim")
+            .args(["-g", &geom, &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+        } else if Command::new("grim")
+            .arg(&tmp_str)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+            captured_full = true;
+        }
+    }
+
+    if !ok {
+        let maim_geom = format!("{}x{}+{}+{}", width, height, x, y);
+        if Command::new("maim")
+            .args(["-g", &maim_geom, &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+        } else if Command::new("scrot")
+            .args(["-o", &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+            captured_full = true;
+        } else if Command::new("import")
+            .args(["-window", "root", &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+            captured_full = true;
+        } else if Command::new("gnome-screenshot")
+            .args(["-f", &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+            captured_full = true;
+        } else if Command::new("spectacle")
+            .args(["-b", "-n", "-o", &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.exists()
+        {
+            ok = true;
+            captured_full = true;
+        }
+    }
+
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::Perception(
+            "Linux screen capture requires a screenshot tool: install 'scrot' or 'maim' (X11), or 'grim' (Wayland).".into(),
+        ));
+    }
+
+    let img_res = image::open(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut img = img_res.map_err(|e| {
+        AppError::Perception(format!("Failed decoding Linux screenshot PNG: {}", e))
+    })?;
+
+    if captured_full {
+        let cx = (x.max(0) as u32).min(img.width().saturating_sub(1));
+        let cy = (y.max(0) as u32).min(img.height().saturating_sub(1));
+        let cw = width.min(img.width().saturating_sub(cx)).max(1);
+        let ch = height.min(img.height().saturating_sub(cy)).max(1);
+        img = img.crop_imm(cx, cy, cw, ch);
+    }
+
+    if img.width() != width || img.height() != height {
+        img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
+    }
+    Ok(img.to_rgba8().into_raw())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn capture_desktop_region_rgba(_x: i32, _y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
     Ok(vec![24u8; (width as usize) * (height as usize) * 4])
 }
@@ -523,5 +709,21 @@ mod tests {
         assert!(bundle.frame.physical_width > 0);
         assert!(bundle.frame.encoded_width <= 640);
         assert!(!bundle.frame.base64_data.is_empty());
+    }
+
+    #[test]
+    fn parses_linux_xrandr_multi_monitor_output() {
+        let sample = "\
+Screen 0: minimum 8 x 8, current 4480 x 1440, maximum 32767 x 32767
+DP-1 connected primary 2560x1440+0+0 (normal left inverted right x axis y axis) 597mm x 336mm
+HDMI-1 connected 1920x1080+2560+180 (normal left inverted right x axis y axis) 527mm x 296mm
+DP-2 disconnected (normal left inverted right x axis y axis)
+";
+        let mons = parse_xrandr_monitors(sample);
+        assert_eq!(mons.len(), 2);
+        assert!(mons[0].is_primary);
+        assert_eq!((mons[0].width, mons[0].height, mons[0].x, mons[0].y), (2560, 1440, 0, 0));
+        assert!(!mons[1].is_primary);
+        assert_eq!((mons[1].width, mons[1].height, mons[1].x, mons[1].y), (1920, 1080, 2560, 180));
     }
 }

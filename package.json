@@ -1,7 +1,7 @@
 {
   "name": "open-skydive",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Independent open-source AI desktop agent for Windows with custom AI endpoint support",
   "author": "Jihoo Lee <jihoo.lee@jihoo125.it.kr>",
   "license": "MIT",
@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:cli": "node scripts/build-cli-sidecar.mjs",
+    "build:all": "npm run build && npm run build:cli",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "vitest run",
