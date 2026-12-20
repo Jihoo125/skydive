@@ -1,10 +1,11 @@
 use crate::agent::{AgentStateSnapshot, TaskOrchestrator};
-use crate::ai::EndpointManager;
-use crate::error::AppResult;
+use crate::ai::{discover_local_models as scan_local_servers, EndpointManager};
+use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    AppSettings, DiagnosticLogEntry, EndpointConfig, EndpointExportBundle, EndpointTestResult,
-    EndpointUpsertRequest, TaskEventRecord, TaskSessionRecord,
+    AppSettings, DiagnosticLogEntry, DiscoveredLocalModel, EndpointConfig, EndpointExportBundle,
+    EndpointTestResult, EndpointUpsertRequest, TaskEventRecord, TaskSessionRecord,
+    VaultEntryMetadata, VaultUpsertRequest, WorkflowRecord,
 };
 use crate::perception::capture::{list_monitors, MonitorInfo};
 use crate::perception::ocr::available_ocr_languages;
@@ -12,9 +13,11 @@ use crate::perception::windows_info::{list_visible_windows, WindowInfo};
 use crate::perception::{observe_desktop, DesktopObservation};
 use crate::safety::ApprovalDecision;
 use crate::storage::Database;
+use crate::vault::CredentialVault;
 use crate::voice::{SpeechSynthesisResult, TranscriptionResult, VoiceService};
+use chrono::Utc;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, LogicalSize, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +26,7 @@ pub struct AppState {
     pub db: Database,
     pub endpoints: EndpointManager,
     pub orchestrator: TaskOrchestrator,
+    pub vault: CredentialVault,
     pub voice: VoiceService,
     pub logger: DiagnosticLogger,
 }
@@ -141,6 +145,149 @@ pub async fn test_endpoint_vision(
 ) -> AppResult<EndpointTestResult> {
     let cancel = CancellationToken::new();
     state.endpoints.test_vision(&endpoint_id, &cancel).await
+}
+
+#[tauri::command]
+pub async fn discover_local_models() -> Vec<DiscoveredLocalModel> {
+    scan_local_servers().await
+}
+
+// ---- Saved Workflows ----
+
+#[tauri::command]
+pub fn list_workflows(state: State<'_, AppState>) -> AppResult<Vec<WorkflowRecord>> {
+    state.db.list_workflows()
+}
+
+#[tauri::command]
+pub fn upsert_workflow(
+    state: State<'_, AppState>,
+    mut workflow: WorkflowRecord,
+) -> AppResult<WorkflowRecord> {
+    if workflow.name.trim().is_empty() || workflow.instruction.trim().is_empty() {
+        return Err(AppError::InvalidInput(
+            "Workflow name and instruction are required".into(),
+        ));
+    }
+    let now = Utc::now();
+    if workflow.id.trim().is_empty() {
+        workflow.id = uuid::Uuid::new_v4().to_string();
+        workflow.created_at = now;
+    }
+    workflow.updated_at = now;
+    state.db.upsert_workflow(&workflow)?;
+    state.logger.info(
+        "workflows",
+        format!("Saved workflow '{}'", workflow.name),
+    );
+    Ok(workflow)
+}
+
+#[tauri::command]
+pub fn delete_workflow(state: State<'_, AppState>, workflow_id: String) -> AppResult<()> {
+    state.db.delete_workflow(&workflow_id)?;
+    state.logger.info("workflows", format!("Deleted workflow {}", workflow_id));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_workflow(
+    state: State<'_, AppState>,
+    workflow_id: String,
+    endpoint_override: Option<String>,
+) -> AppResult<String> {
+    let wf = state
+        .db
+        .list_workflows()?
+        .into_iter()
+        .find(|w| w.id == workflow_id)
+        .ok_or_else(|| AppError::InvalidInput(format!("Workflow '{}' not found", workflow_id)))?;
+    let _ = state.db.increment_workflow_run(&wf.id);
+    let ep = endpoint_override.or(wf.endpoint_id);
+    state.orchestrator.start_task(wf.instruction, ep)
+}
+
+// ---- Encrypted Credential Vault ----
+
+#[tauri::command]
+pub fn list_vault_entries(state: State<'_, AppState>) -> AppResult<Vec<VaultEntryMetadata>> {
+    state.vault.list_entries()
+}
+
+#[tauri::command]
+pub fn upsert_vault_entry(
+    state: State<'_, AppState>,
+    request: VaultUpsertRequest,
+) -> AppResult<VaultEntryMetadata> {
+    state.vault.upsert_entry(request)
+}
+
+#[tauri::command]
+pub fn delete_vault_entry(state: State<'_, AppState>, entry_id: String) -> AppResult<()> {
+    state.vault.delete_entry(&entry_id)
+}
+
+#[tauri::command]
+pub fn reply_with_vault_secret(state: State<'_, AppState>, entry_id: String) -> AppResult<()> {
+    let secret = state.vault.resolve_secret(&entry_id)?;
+    state.orchestrator.submit_user_reply(secret, true)
+}
+
+// ---- Window Mode (Full Workspace vs Floating Mini Command HUD) ----
+
+#[tauri::command]
+pub fn set_mini_mode(app: AppHandle, enabled: bool) -> AppResult<()> {
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_clone.get_webview_window("main") {
+            if enabled {
+                let _ = win.set_min_size(Some(LogicalSize::new(560.0, 130.0)));
+                let _ = win.set_size(LogicalSize::new(720.0, 175.0));
+                let _ = win.set_always_on_top(true);
+            } else {
+                let _ = win.set_always_on_top(false);
+                let _ = win.set_min_size(Some(LogicalSize::new(900.0, 620.0)));
+                let _ = win.set_size(LogicalSize::new(1220.0, 780.0));
+            }
+        }
+    });
+    Ok(())
+}
+
+// ---- Markdown Session Report Export ----
+
+#[tauri::command]
+pub fn export_session_markdown(state: State<'_, AppState>, session_id: String) -> AppResult<String> {
+    let session = state
+        .db
+        .list_sessions(200)?
+        .into_iter()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| AppError::InvalidInput(format!("Session '{}' not found", session_id)))?;
+    let events = state.db.list_session_events(&session_id)?;
+
+    let mut md = format!(
+        "# Open Skydive Task Report\n\n- **Instruction:** {}\n- **Status:** `{}`\n- **Model:** `{}`\n- **Steps:** {}\n- **Created:** {}\n\n",
+        session.instruction,
+        session.status,
+        session.model_id.as_deref().unwrap_or("unknown"),
+        session.step_count,
+        session.created_at.to_rfc3339()
+    );
+    if let Some(summary) = &session.summary {
+        md.push_str(&format!("## Summary\n\n{}\n\n", summary));
+    }
+    md.push_str("## Activity Timeline\n\n");
+    for ev in events {
+        md.push_str(&format!(
+            "- `{}` **[{}]** {} — {}\n",
+            ev.timestamp.format("%H:%M:%S"),
+            ev.kind,
+            ev.title,
+            ev.detail.replace('\n', " ")
+        ));
+    }
+    Ok(md)
 }
 
 // ---- Desktop Perception ----

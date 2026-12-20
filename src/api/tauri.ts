@@ -6,6 +6,7 @@ import type {
   ApprovalDecision,
   DesktopObservation,
   DiagnosticLogEntry,
+  DiscoveredLocalModel,
   EndpointConfig,
   EndpointExportBundle,
   EndpointTestResult,
@@ -18,7 +19,10 @@ import type {
   TaskEventRecord,
   TaskSessionRecord,
   TranscriptionResult,
+  VaultEntryMetadata,
+  VaultUpsertRequest,
   WindowInfo,
+  WorkflowRecord,
 } from "@/types";
 
 export function formatError(err: unknown): string {
@@ -55,6 +59,30 @@ export const api = {
     invoke<EndpointTestResult>("test_endpoint_connection", { endpointId }),
   testEndpointVision: (endpointId: string) =>
     invoke<EndpointTestResult>("test_endpoint_vision", { endpointId }),
+  discoverLocalModels: () => invoke<DiscoveredLocalModel[]>("discover_local_models"),
+
+  // Saved Workflows
+  listWorkflows: () => invoke<WorkflowRecord[]>("list_workflows"),
+  upsertWorkflow: (workflow: WorkflowRecord) =>
+    invoke<WorkflowRecord>("upsert_workflow", { workflow }),
+  deleteWorkflow: (workflowId: string) =>
+    invoke<void>("delete_workflow", { workflowId }),
+  runWorkflow: (workflowId: string, endpointOverride: string | null) =>
+    invoke<string>("run_workflow", { workflowId, endpointOverride }),
+
+  // Encrypted Credential Vault
+  listVaultEntries: () => invoke<VaultEntryMetadata[]>("list_vault_entries"),
+  upsertVaultEntry: (request: VaultUpsertRequest) =>
+    invoke<VaultEntryMetadata>("upsert_vault_entry", { request }),
+  deleteVaultEntry: (entryId: string) =>
+    invoke<void>("delete_vault_entry", { entryId }),
+  replyWithVaultSecret: (entryId: string) =>
+    invoke<void>("reply_with_vault_secret", { entryId }),
+
+  // Window Mode & Report Export
+  setMiniMode: (enabled: boolean) => invoke<void>("set_mini_mode", { enabled }),
+  exportSessionMarkdown: (sessionId: string) =>
+    invoke<string>("export_session_markdown", { sessionId }),
 
   // Perception
   getMonitors: () => invoke<MonitorInfo[]>("get_monitors"),
@@ -104,4 +132,6 @@ export const api = {
     listen<DesktopObservation>("agent://observation", (e) => cb(e.payload)),
   onOverlayUpdate: (cb: (payload: OverlayUpdatePayload) => void): Promise<UnlistenFn> =>
     listen<OverlayUpdatePayload>("overlay://update", (e) => cb(e.payload)),
+  onToggleMiniMode: (cb: () => void): Promise<UnlistenFn> =>
+    listen("ui://toggle-mini-mode", () => cb()),
 };

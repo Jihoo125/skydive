@@ -7,7 +7,8 @@ use crate::interaction::{
 };
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    AppSettings, CaptureSettings, ObservationPermissions, TaskEventRecord, TaskSessionRecord,
+    AppSettings, CaptureSettings, ObservationPermissions, SessionMetrics, TaskEventRecord,
+    TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
 use crate::perception::privacy_blur::is_sensitive_question;
@@ -17,12 +18,13 @@ use crate::safety::{
     PauseController, RiskLevel,
 };
 use crate::storage::Database;
+use crate::vault::CredentialVault;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +61,8 @@ pub struct AgentStateSnapshot {
     pub pending_question: Option<UserQuestionPayload>,
     pub error_message: Option<String>,
     pub paused: bool,
+    #[serde(default)]
+    pub metrics: SessionMetrics,
 }
 
 impl Default for AgentStateSnapshot {
@@ -79,6 +83,7 @@ impl Default for AgentStateSnapshot {
             pending_question: None,
             error_message: None,
             paused: false,
+            metrics: SessionMetrics::default(),
         }
     }
 }
@@ -91,6 +96,8 @@ pub struct UserQuestionPayload {
     pub options: Vec<String>,
     #[serde(default)]
     pub is_sensitive: bool,
+    #[serde(default)]
+    pub suggested_vault_entries: Vec<VaultEntryMetadata>,
 }
 
 #[derive(Debug, Clone)]
@@ -256,6 +263,7 @@ struct ActiveRunControl {
 pub struct TaskOrchestrator {
     db: Database,
     endpoints: EndpointManager,
+    vault: Arc<Mutex<Option<CredentialVault>>>,
     perception: Arc<dyn PerceptionProvider>,
     interaction: Arc<dyn InteractionBackend>,
     approval_gate: ApprovalGate,
@@ -291,6 +299,7 @@ impl TaskOrchestrator {
         Self {
             db,
             endpoints,
+            vault: Arc::new(Mutex::new(None)),
             perception,
             interaction,
             approval_gate: ApprovalGate::new(),
@@ -300,6 +309,10 @@ impl TaskOrchestrator {
             logger,
             ripple_counter: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub fn attach_vault(&self, vault: CredentialVault) {
+        *self.vault.lock().unwrap() = Some(vault);
     }
 
     pub fn attach_sink(&self, sink: Arc<dyn AgentEventSink>) {
@@ -570,8 +583,11 @@ impl TaskOrchestrator {
                 pending_question: None,
                 error_message: None,
                 paused: false,
+                metrics: SessionMetrics::default(),
             };
         });
+
+        let task_started = Instant::now();
 
         self.record_event(
             &session_id,
@@ -621,6 +637,14 @@ impl TaskOrchestrator {
 
                 if let Some(sink) = self.sink.lock().unwrap().clone() {
                     sink.emit_observation(&obs);
+                }
+
+                if !obs.sensitive_regions.is_empty() {
+                    let count = obs.sensitive_regions.len() as u32;
+                    self.update_state(|s| {
+                        s.metrics.sensitive_regions_blurred += count;
+                        s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
+                    });
                 }
 
                 // Privacy guard: sensitive/blocked window detected
@@ -807,6 +831,22 @@ impl TaskOrchestrator {
                     .complete(Some(&endpoint.id), &ai_req, delta_cb, &cancel)
                     .await?;
 
+                if let Some(u) = &ai_resp.usage {
+                    let pt = u.prompt_tokens.unwrap_or(0);
+                    let ct = u.completion_tokens.unwrap_or(0);
+                    let tt = u.total_tokens.unwrap_or(pt + ct);
+                    self.update_state(|s| {
+                        s.metrics.prompt_tokens += pt;
+                        s.metrics.completion_tokens += ct;
+                        s.metrics.total_tokens += tt;
+                        s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
+                    });
+                } else {
+                    self.update_state(|s| {
+                        s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
+                    });
+                }
+
                 let plan: AgentPlanResponse = match parse_agent_plan(&ai_resp.text) {
                     Ok(p) => p,
                     Err(parse_err) => {
@@ -911,6 +951,16 @@ impl TaskOrchestrator {
                     let q_id = uuid::Uuid::new_v4().to_string();
                     let question_is_sensitive =
                         settings.observation.mask_sensitive_replies && is_sensitive_question(&question);
+                    let suggested_vault_entries = if question_is_sensitive {
+                        self.vault
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|v| v.find_matching_entries(&question))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let (tx, rx) = oneshot::channel::<UserReplyInput>();
                     {
                         let mut active = self.active_run.lock().unwrap();
@@ -936,6 +986,7 @@ impl TaskOrchestrator {
                             question: question.clone(),
                             options,
                             is_sensitive: question_is_sensitive,
+                            suggested_vault_entries,
                         });
                     });
 
@@ -1108,6 +1159,8 @@ impl TaskOrchestrator {
                             s.status = AgentStatus::AwaitingApproval;
                             s.current_action = Some(format!("Waiting for approval: {}", safe_action_label));
                             s.pending_approval = Some(payload);
+                            s.metrics.approvals_requested += 1;
+                            s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                         });
 
                         let decision = self
@@ -1173,6 +1226,17 @@ impl TaskOrchestrator {
                             &cancel,
                         )
                         .await?;
+
+                    let is_uia = report.method.starts_with("uia_");
+                    self.update_state(|s| {
+                        s.metrics.actions_executed += 1;
+                        if is_uia {
+                            s.metrics.uia_actions += 1;
+                        } else {
+                            s.metrics.coordinate_actions += 1;
+                        }
+                        s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
+                    });
 
                     let safe_detail = scrub_session_secrets(&report.detail, &session_secrets);
                     self.record_event(
@@ -1248,6 +1312,7 @@ impl TaskOrchestrator {
                     s.pending_approval = None;
                     s.pending_question = None;
                     s.paused = false;
+                    s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                 });
             }
             Err(AppError::Cancelled) => {

@@ -1,4 +1,8 @@
-export type ApiProtocol = "chat_completions" | "responses";
+export type ApiProtocol =
+  | "chat_completions"
+  | "responses"
+  | "anthropic_messages"
+  | "gemini_generate_content";
 
 export interface ModelCapabilities {
   supports_vision: boolean;
@@ -277,12 +281,67 @@ export type ApprovalDecision =
   | { decision: "approve_and_pause" }
   | { decision: "deny"; reason?: string };
 
+export interface VaultEntryMetadata {
+  id: string;
+  label: string;
+  username: string | null;
+  match_hints: string[];
+  notes: string;
+  has_secret: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VaultUpsertRequest {
+  id: string | null;
+  label: string;
+  username: string | null;
+  match_hints: string[];
+  notes: string;
+  secret: string | null;
+}
+
+export interface WorkflowRecord {
+  id: string;
+  name: string;
+  description: string;
+  instruction: string;
+  category: string;
+  endpoint_id: string | null;
+  pinned: boolean;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DiscoveredLocalModel {
+  server_name: string;
+  base_url: string;
+  api_path: string;
+  model_id: string;
+  protocol: ApiProtocol;
+  likely_vision: boolean;
+}
+
+export interface SessionMetrics {
+  elapsed_ms: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  actions_executed: number;
+  uia_actions: number;
+  coordinate_actions: number;
+  approvals_requested: number;
+  sensitive_regions_blurred: number;
+}
+
 export interface UserQuestionPayload {
   id: string;
   session_id: string;
   question: string;
   options: string[];
   is_sensitive?: boolean;
+  suggested_vault_entries?: VaultEntryMetadata[];
 }
 
 export type AgentStatus =
@@ -313,6 +372,7 @@ export interface AgentStateSnapshot {
   pending_question: UserQuestionPayload | null;
   error_message: string | null;
   paused: boolean;
+  metrics?: SessionMetrics;
 }
 
 export interface StreamDeltaPayload {

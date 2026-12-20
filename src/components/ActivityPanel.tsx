@@ -4,11 +4,13 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock,
+  Download,
   Eye,
   EyeOff,
   HelpCircle,
   History,
   Info,
+  KeyRound,
   Lock,
   ShieldAlert,
   Sparkles,
@@ -29,6 +31,8 @@ interface ActivityPanelProps {
   privacyBlurMode?: boolean;
   onApprove: (approvalId: string, decision: ApprovalDecision) => void;
   onReplyToQuestion: (reply: string, isSensitive: boolean) => void;
+  onReplyWithVault?: (vaultEntryId: string) => void;
+  onExportMarkdown?: (sessionId: string) => void;
   onSelectHistorySession: (sessionId: string) => void;
   selectedHistoryId: string | null;
   historyEvents: TaskEventRecord[];
@@ -75,6 +79,8 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   privacyBlurMode = false,
   onApprove,
   onReplyToQuestion,
+  onReplyWithVault,
+  onExportMarkdown,
   onSelectHistorySession,
   selectedHistoryId,
   historyEvents,
@@ -222,6 +228,30 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                   )}
                 </div>
                 <div>{question.question}</div>
+                {question.suggested_vault_entries &&
+                  question.suggested_vault_entries.length > 0 &&
+                  onReplyWithVault && (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--warning)" }}>
+                        1-Click Encrypted Vault Fill:
+                      </span>
+                      {question.suggested_vault_entries.map((entry) => (
+                        <button
+                          key={entry.id}
+                          type="button"
+                          className="btn btn-warning btn-sm"
+                          onClick={() => onReplyWithVault(entry.id)}
+                          title="Fill directly from Windows Credential Manager without showing secret on screen"
+                        >
+                          <KeyRound size={12} />
+                          <span>
+                            Fill from Vault: {entry.label}
+                            {entry.username ? ` (${entry.username})` : ""}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 {question.options.length > 0 && (
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     {question.options.map((opt) => (
@@ -319,6 +349,36 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                 )}
               </div>
             )}
+
+            {/* Live Telemetry & Metrics Strip */}
+            {agentState.metrics &&
+              (agentState.metrics.actions_executed > 0 || agentState.metrics.total_tokens > 0) && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <span className="badge badge-neutral">
+                    Actions: {agentState.metrics.actions_executed} (UIA: {agentState.metrics.uia_actions}, Coord: {agentState.metrics.coordinate_actions})
+                  </span>
+                  {agentState.metrics.total_tokens > 0 && (
+                    <span className="badge badge-purple">
+                      Tokens: {agentState.metrics.total_tokens.toLocaleString()} ({agentState.metrics.prompt_tokens.toLocaleString()} in / {agentState.metrics.completion_tokens.toLocaleString()} out)
+                    </span>
+                  )}
+                  {agentState.metrics.sensitive_regions_blurred > 0 && (
+                    <span className="badge badge-warning">
+                      Blurred Regions: {agentState.metrics.sensitive_regions_blurred}
+                    </span>
+                  )}
+                  {agentState.session_id && onExportMarkdown && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ marginLeft: "auto" }}
+                      onClick={() => onExportMarkdown(agentState.session_id!)}
+                    >
+                      <Download size={12} /> Export MD
+                    </button>
+                  )}
+                </div>
+              )}
 
             {/* Final Answer / Error Card */}
             {agentState.final_message && agentState.status === "completed" && (
@@ -419,8 +479,20 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                       {s.status} ({s.step_count} steps)
                     </span>
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                    {s.model_id ?? "Unknown model"} • {new Date(s.created_at).toLocaleString()}
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--text-muted)" }}>
+                    <span>
+                      {s.model_id ?? "Unknown model"} • {new Date(s.created_at).toLocaleString()}
+                    </span>
+                    {onExportMarkdown && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => onExportMarkdown(s.id)}
+                        title="Export session report as Markdown"
+                      >
+                        <Download size={12} /> MD
+                      </button>
+                    )}
                   </div>
                   {s.summary && (
                     <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{s.summary}</div>

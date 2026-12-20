@@ -539,6 +539,56 @@ pub async fn send_hotkey(keys: &[String], _cancel: &CancellationToken) -> AppRes
     Ok(())
 }
 
+/// Copies UTF-16 text into the Windows system clipboard cleanly using Win32 Clipboard APIs.
+#[cfg(windows)]
+pub fn write_clipboard_text(text: &str) -> AppResult<()> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        OpenClipboard(HWND::default())
+            .map_err(|e| AppError::Interaction(format!("OpenClipboard failed: {}", e.message())))?;
+
+        let res = (|| -> AppResult<()> {
+            EmptyClipboard().map_err(|e| {
+                AppError::Interaction(format!("EmptyClipboard failed: {}", e.message()))
+            })?;
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| {
+                AppError::Interaction(format!("GlobalAlloc for clipboard failed: {}", e.message()))
+            })?;
+            let ptr = GlobalLock(hglobal) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(hglobal);
+                return Err(AppError::Interaction("GlobalLock for clipboard failed".into()));
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hglobal);
+
+            if SetClipboardData(CF_UNICODETEXT, HANDLE(hglobal.0)).is_err() {
+                let _ = GlobalFree(hglobal);
+                return Err(AppError::Interaction("SetClipboardData failed".into()));
+            }
+            Ok(())
+        })();
+
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(not(windows))]
+pub fn write_clipboard_text(_text: &str) -> AppResult<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

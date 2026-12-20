@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod perception;
 pub mod safety;
 pub mod storage;
+pub mod vault;
 pub mod voice;
 
 use crate::agent::{TaskOrchestrator, TauriEventSink};
@@ -17,9 +18,12 @@ use crate::commands::{register_global_shortcuts, AppState};
 use crate::logging::DiagnosticLogger;
 use crate::storage::credentials::default_credential_store;
 use crate::storage::Database;
+use crate::vault::CredentialVault;
 use crate::voice::VoiceService;
 use std::sync::Arc;
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -63,8 +67,10 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
             let credentials = default_credential_store();
             let endpoints = EndpointManager::new(db.clone(), credentials.clone(), logger.clone());
+            let vault = CredentialVault::new(db.clone(), credentials.clone(), logger.clone());
             let orchestrator =
                 TaskOrchestrator::new(db.clone(), endpoints.clone(), logger.clone());
+            orchestrator.attach_vault(vault.clone());
             let voice = VoiceService::new(credentials, logger.clone());
 
             orchestrator.attach_sink(Arc::new(TauriEventSink::new(app.handle().clone())));
@@ -75,6 +81,71 @@ pub fn run() {
             if let Some(overlay_win) = app.get_webview_window("overlay") {
                 let _ = overlay_win.set_ignore_cursor_events(true);
                 let _ = overlay_win.hide();
+            }
+
+            // Build native Windows System Tray icon & menu
+            if let (Ok(show_i), Ok(mini_i), Ok(stop_i), Ok(quit_i)) = (
+                MenuItem::with_id(app, "tray_show", "Show / Focus Open Skydive", true, None::<&str>),
+                MenuItem::with_id(app, "tray_mini", "Toggle Mini Command Bar", true, None::<&str>),
+                MenuItem::with_id(app, "tray_stop", "Emergency Stop Active Task", true, None::<&str>),
+                MenuItem::with_id(app, "tray_quit", "Quit Open Skydive", true, None::<&str>),
+            ) {
+                if let Ok(menu) = Menu::with_items(app, &[&show_i, &mini_i, &stop_i, &quit_i]) {
+                    let mut tray_builder = TrayIconBuilder::with_id("open-skydive-tray")
+                        .menu(&menu)
+                        .tooltip("Open Skydive — AI Desktop Agent")
+                        .show_menu_on_left_click(false)
+                        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+                            "tray_show" => {
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                            "tray_mini" => {
+                                let _ = app_handle.emit("ui://toggle-mini-mode", ());
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                            "tray_stop" => {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    st.orchestrator.cancel_current_task();
+                                    st.voice.interrupt();
+                                }
+                            }
+                            "tray_quit" => {
+                                if let Some(st) = app_handle.try_state::<AppState>() {
+                                    st.orchestrator.cancel_current_task();
+                                }
+                                app_handle.exit(0);
+                            }
+                            _ => {}
+                        })
+                        .on_tray_icon_event(|tray, event| {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } = event
+                            {
+                                let app_handle = tray.app_handle();
+                                if let Some(win) = app_handle.get_webview_window("main") {
+                                    let _ = win.unminimize();
+                                    let _ = win.show();
+                                    let _ = win.set_focus();
+                                }
+                            }
+                        });
+
+                    if let Some(icon) = app.default_window_icon().cloned() {
+                        tray_builder = tray_builder.icon(icon);
+                    }
+                    let _ = tray_builder.build(app);
+                }
             }
 
             logger.info(
@@ -90,6 +161,7 @@ pub fn run() {
                 db,
                 endpoints,
                 orchestrator,
+                vault,
                 voice,
                 logger,
             });
@@ -110,6 +182,17 @@ pub fn run() {
             commands::import_endpoints,
             commands::test_endpoint_connection,
             commands::test_endpoint_vision,
+            commands::discover_local_models,
+            commands::list_workflows,
+            commands::upsert_workflow,
+            commands::delete_workflow,
+            commands::run_workflow,
+            commands::list_vault_entries,
+            commands::upsert_vault_entry,
+            commands::delete_vault_entry,
+            commands::reply_with_vault_secret,
+            commands::set_mini_mode,
+            commands::export_session_markdown,
             commands::get_monitors,
             commands::get_visible_windows,
             commands::capture_desktop_preview,

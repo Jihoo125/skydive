@@ -24,13 +24,20 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 
 ## Key Features
 
-- **Provider-Independent Custom AI Endpoint Manager**
-  - Configure OpenAI, OpenAI-compatible gateways, local inference servers (Ollama, LM Studio, vLLM, llama.cpp), or custom HTTP providers without editing source code.
-  - Explicit protocol selection per endpoint: **OpenAI Chat Completions API** (`/chat/completions`) and **OpenAI Responses API** (`/responses`).
+- **Provider-Independent Multi-Protocol AI Endpoint Manager (4 Native Protocols + Local Discovery)**
+  - Connect OpenAI, Anthropic Claude, Google Gemini, OpenAI-compatible gateways, local inference servers (Ollama, LM Studio, vLLM, llama.cpp), or custom HTTP providers without editing source code.
+  - Explicit wire-protocol selection per endpoint: **OpenAI Chat Completions** (`/chat/completions`), **OpenAI Responses** (`/responses`), **Anthropic Messages** (`/v1/messages`), and **Google Gemini** (`/models/{model}:generateContent`).
+  - **Scan Local Servers**: 1-click discovery of running Ollama, LM Studio, vLLM, and llama.cpp models on localhost.
   - Full control over Base URL, API path, Model ID, custom auth headers, custom HTTP headers, timeout, retries, optional temperature, custom JSON parameters, and explicit capability toggles (Vision, Streaming, Structured JSON, Tool Calling, Context Window, Max Output Tokens).
-  - Switch endpoints and models live without restarting.
-  - Built-in **Test Connection** and **Test Vision Support** diagnostics.
+  - Switch endpoints and models live without restarting, with built-in **Test Connection** and **Test Vision Support** diagnostics.
   - Secure API key storage in **Windows Credential Manager** (with Windows DPAPI support); secrets are never written to SQLite, logs, error messages, or exported JSON configs.
+
+- **Saved Workflows, Encrypted Credential Vault & System Tray HUD (v0.2.0)**
+  - **Saved Workflows & Macros**: Create, edit, pin, and launch reusable multi-step natural-language tasks from SQLite with run-count tracking.
+  - **Encrypted Credential Vault**: Store desktop/`sudo`/app passwords in Windows Credential Manager with match hints; when the agent requests a credential, click **Fill from Vault** to inject it inside Rust without ever displaying or logging the secret.
+  - **Windows System Tray & Always-on-Top Mini Command Bar**: Collapse Open Skydive into a sleek floating Skydive-style command pill or control it directly from the Windows system tray.
+  - **Live Telemetry & Markdown Reports**: Real-time token usage, elapsed time, UIA vs. coordinate action breakdown, blurred-region counters, and 1-click **Export Markdown Report**.
+  - **Win32 Clipboard Paste Action**: Fast native clipboard copy/paste for multi-line code and text entry.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

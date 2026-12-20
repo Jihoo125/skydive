@@ -230,6 +230,7 @@ pub fn assess_action(
             }
         }
         ResolvedAction::TypeText { .. }
+        | ResolvedAction::ClipboardWrite { .. }
         | ResolvedAction::KeyPress { .. }
         | ResolvedAction::Hotkey { .. } => {
             if !perms.allow_keyboard_input {

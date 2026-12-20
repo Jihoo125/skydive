@@ -8,6 +8,8 @@ use std::collections::HashMap;
 pub enum ApiProtocol {
     ChatCompletions,
     Responses,
+    AnthropicMessages,
+    GeminiGenerateContent,
 }
 
 impl Default for ApiProtocol {
@@ -434,4 +436,69 @@ pub struct DiagnosticLogEntry {
     pub level: String,
     pub module: String,
     pub message: String,
+}
+
+/// Reusable saved natural-language desktop workflow / macro.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRecord {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub instruction: String,
+    pub category: String,
+    pub endpoint_id: Option<String>,
+    pub pinned: bool,
+    pub run_count: u32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Metadata for a user-saved desktop/sudo credential in the encrypted Vault.
+/// The secret value itself lives ONLY in Windows Credential Manager and is never serialized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultEntryMetadata {
+    pub id: String,
+    pub label: String,
+    pub username: Option<String>,
+    pub match_hints: Vec<String>,
+    pub notes: String,
+    pub has_secret: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Payload for creating or updating a Vault credential entry.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VaultUpsertRequest {
+    pub id: Option<String>,
+    pub label: String,
+    pub username: Option<String>,
+    pub match_hints: Vec<String>,
+    pub notes: String,
+    pub secret: Option<String>,
+}
+
+/// A locally discovered model from Ollama, LM Studio, or vLLM.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredLocalModel {
+    pub server_name: String,
+    pub base_url: String,
+    pub api_path: String,
+    pub model_id: String,
+    pub protocol: ApiProtocol,
+    pub likely_vision: bool,
+}
+
+/// Real-time execution & token usage telemetry for an active or completed task session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionMetrics {
+    pub elapsed_ms: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub actions_executed: u32,
+    pub uia_actions: u32,
+    pub coordinate_actions: u32,
+    pub approvals_requested: u32,
+    pub sensitive_regions_blurred: u32,
 }

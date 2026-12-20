@@ -3,6 +3,7 @@ import {
   Cpu,
   Eye,
   FileTerminal,
+  KeyRound,
   Keyboard,
   Lock,
   Mic,
@@ -16,6 +17,7 @@ import {
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import { EndpointManager } from "@/components/EndpointManager";
+import { VaultManager } from "@/components/VaultManager";
 import { listMicrophones, type AudioInputDevice } from "@/voice/voiceEngine";
 import type {
   AppSettings,
@@ -27,6 +29,7 @@ import type {
 
 export type SettingsTab =
   | "endpoints"
+  | "vault"
   | "permissions"
   | "general"
   | "capture"
@@ -128,6 +131,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const navItems: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: "endpoints", label: "AI Endpoints", icon: <Cpu size={15} /> },
+    { id: "vault", label: "Credential Vault", icon: <KeyRound size={15} /> },
     { id: "permissions", label: "Permissions & Safety", icon: <Shield size={15} /> },
     { id: "general", label: "General & Agent", icon: <Sliders size={15} /> },
     { id: "capture", label: "Capture & OCR", icon: <Eye size={15} /> },
@@ -171,6 +175,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onNotify={onNotify}
               />
             )}
+
+            {tab === "vault" && <VaultManager onNotify={onNotify} />}
 
             {tab === "permissions" && (
               <>

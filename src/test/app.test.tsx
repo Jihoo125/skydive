@@ -47,6 +47,8 @@ describe("Open Skydive Frontend", () => {
         case "list_endpoints":
           return [sampleEndpoint];
         case "list_task_sessions":
+        case "list_workflows":
+        case "list_vault_entries":
           return [];
         case "get_monitors":
           return [];
@@ -254,6 +256,73 @@ describe("Open Skydive Frontend", () => {
           }),
         })
       );
+    });
+  });
+
+  it("renders 1-click Encrypted Vault Fill chips for sensitive prompts and toggles Mini Command Bar", async () => {
+    const onVault = vi.fn();
+    const stateWithVault: AgentStateSnapshot = {
+      session_id: "s3",
+      status: "awaiting_user_input",
+      instruction: "Install package",
+      endpoint_id: "ep-1",
+      model_id: "my-vision-model",
+      step_number: 1,
+      max_steps: 25,
+      reasoning_summary: "Need sudo",
+      plan_steps: [],
+      current_action: null,
+      final_message: null,
+      pending_approval: null,
+      pending_question: {
+        id: "q-vault",
+        session_id: "s3",
+        question: "What is the sudo password for Ubuntu?",
+        options: [],
+        is_sensitive: true,
+        suggested_vault_entries: [
+          {
+            id: "v-1",
+            label: "Ubuntu WSL sudo",
+            username: "iris8",
+            match_hints: ["sudo", "ubuntu"],
+            notes: "",
+            has_secret: true,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ],
+      },
+      error_message: null,
+      paused: false,
+    };
+
+    render(
+      <ActivityPanel
+        agentState={stateWithVault}
+        events={[]}
+        streamBuffer=""
+        sessions={[]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={vi.fn()}
+        onReplyWithVault={onVault}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+
+    const vaultBtn = screen.getByRole("button", { name: /Fill from Vault: Ubuntu WSL sudo/i });
+    fireEvent.click(vaultBtn);
+    expect(onVault).toHaveBeenCalledWith("v-1");
+  });
+
+  it("switches to Mini Command Bar mode via header toggle", async () => {
+    render(<App />);
+    const miniBtn = await screen.findByRole("button", { name: /mini command bar/i });
+    fireEvent.click(miniBtn);
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith("set_mini_mode", { enabled: true });
     });
   });
 });

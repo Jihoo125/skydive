@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   Plug,
+  Radar,
   Save,
   Star,
   Trash2,
@@ -15,7 +16,12 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
-import type { ApiProtocol, EndpointConfig, EndpointTestResult } from "@/types";
+import type {
+  ApiProtocol,
+  DiscoveredLocalModel,
+  EndpointConfig,
+  EndpointTestResult,
+} from "@/types";
 
 interface EndpointManagerProps {
   endpoints: EndpointConfig[];
@@ -71,6 +77,30 @@ const TEMPLATES: ProviderTemplate[] = [
     protocol: "chat_completions",
     auth_header_name: "Authorization",
     auth_prefix: "Bearer ",
+    supports_vision: true,
+  },
+  {
+    label: "Anthropic Messages",
+    provider_name: "anthropic",
+    display_name: "Anthropic Claude",
+    base_url: "https://api.anthropic.com/v1",
+    api_path: "/messages",
+    model_id: "",
+    protocol: "anthropic_messages",
+    auth_header_name: "x-api-key",
+    auth_prefix: "",
+    supports_vision: true,
+  },
+  {
+    label: "Google Gemini",
+    provider_name: "google-gemini",
+    display_name: "Google Gemini",
+    base_url: "https://generativelanguage.googleapis.com/v1beta",
+    api_path: "/models/{model}:generateContent",
+    model_id: "",
+    protocol: "gemini_generate_content",
+    auth_header_name: "x-goog-api-key",
+    auth_prefix: "",
     supports_vision: true,
   },
   {
@@ -164,7 +194,53 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<"connection" | "vision" | null>(null);
   const [testResult, setTestResult] = useState<EndpointTestResult | null>(null);
+  const [scanningLocal, setScanningLocal] = useState(false);
+  const [discoveredLocal, setDiscoveredLocal] = useState<DiscoveredLocalModel[]>([]);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleScanLocal = async () => {
+    setScanningLocal(true);
+    try {
+      const models = await api.discoverLocalModels();
+      setDiscoveredLocal(models);
+      if (models.length === 0) {
+        onNotify(
+          "No running local inference servers detected on ports 11434 (Ollama), 1234 (LM Studio), 8000, or 8080.",
+          "info"
+        );
+      } else {
+        onNotify(`Discovered ${models.length} local model(s). Click one to import.`, "success");
+      }
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      setScanningLocal(false);
+    }
+  };
+
+  const handleImportDiscovered = async (m: DiscoveredLocalModel) => {
+    const ep = createBlankEndpoint({
+      label: m.server_name,
+      provider_name: "local-discovered",
+      display_name: `${m.server_name} — ${m.model_id}`,
+      base_url: m.base_url,
+      api_path: m.api_path,
+      model_id: m.model_id,
+      protocol: m.protocol,
+      auth_header_name: "Authorization",
+      auth_prefix: "Bearer ",
+      supports_vision: m.likely_vision,
+    });
+    try {
+      const saved = await api.upsertEndpoint({ config: ep, api_key: null });
+      await onRefresh();
+      setExplicitNew(false);
+      setSelectedId(saved.id);
+      onNotify(`Added local endpoint "${saved.display_name}".`, "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
 
   const loadIntoDraft = (ep: EndpointConfig) => {
     setDraft(structuredClone(ep));
@@ -371,7 +447,17 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
             Connect any OpenAI, OpenAI-compatible, local inference (Ollama/LM Studio/vLLM), or custom HTTP endpoint. API keys are stored encrypted via Windows Credential Manager and never exported.
           </p>
         </div>
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={scanningLocal}
+            onClick={() => void handleScanLocal()}
+            title="Scan localhost for running Ollama, LM Studio, vLLM, or llama.cpp models"
+          >
+            {scanningLocal ? <Loader2 size={13} /> : <Radar size={13} />}
+            <span>Scan Local Servers</span>
+          </button>
           <button type="button" className="btn btn-sm" onClick={handleExport}>
             <Download size={13} />
             <span>Export JSON</span>
@@ -412,6 +498,29 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
         ))}
       </div>
 
+      {discoveredLocal.length > 0 && (
+        <div className="section-card" style={{ padding: 10, gap: 6 }}>
+          <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+            Discovered Local Models ({discoveredLocal.length})
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {discoveredLocal.map((m, idx) => (
+              <button
+                key={`${m.base_url}-${m.model_id}-${idx}`}
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleImportDiscovered(m)}
+              >
+                <Plus size={12} />
+                <span>
+                  {m.server_name}: {m.model_id} {m.likely_vision ? "(Vision)" : ""}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="endpoints-grid">
         {/* Saved Endpoints List */}
         <div className="endpoint-list">
@@ -443,7 +552,13 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
                 </div>
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 2 }}>
                   <span className="badge badge-neutral">
-                    {ep.protocol === "responses" ? "Responses" : "Chat"}
+                    {ep.protocol === "responses"
+                      ? "Responses"
+                      : ep.protocol === "anthropic_messages"
+                      ? "Anthropic"
+                      : ep.protocol === "gemini_generate_content"
+                      ? "Gemini"
+                      : "Chat"}
                   </span>
                   {ep.capabilities.supports_vision && (
                     <span className="badge badge-purple">Vision</span>
@@ -544,17 +659,39 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
                 value={draft.protocol}
                 onChange={(e) => {
                   const proto = e.target.value as ApiProtocol;
-                  const nextPath =
-                    draft.api_path === "/chat/completions" && proto === "responses"
-                      ? "/responses"
-                      : draft.api_path === "/responses" && proto === "chat_completions"
-                      ? "/chat/completions"
-                      : draft.api_path;
-                  setDraft({ ...draft, protocol: proto, api_path: nextPath });
+                  let nextPath = draft.api_path;
+                  let nextAuthHeader = draft.auth_header_name;
+                  let nextAuthPrefix = draft.auth_prefix;
+                  if (proto === "responses") {
+                    nextPath = "/responses";
+                  } else if (proto === "chat_completions") {
+                    nextPath = "/chat/completions";
+                  } else if (proto === "anthropic_messages") {
+                    nextPath = "/messages";
+                    if (nextAuthHeader === "Authorization") {
+                      nextAuthHeader = "x-api-key";
+                      nextAuthPrefix = "";
+                    }
+                  } else if (proto === "gemini_generate_content") {
+                    nextPath = "/models/{model}:generateContent";
+                    if (nextAuthHeader === "Authorization") {
+                      nextAuthHeader = "x-goog-api-key";
+                      nextAuthPrefix = "";
+                    }
+                  }
+                  setDraft({
+                    ...draft,
+                    protocol: proto,
+                    api_path: nextPath,
+                    auth_header_name: nextAuthHeader,
+                    auth_prefix: nextAuthPrefix,
+                  });
                 }}
               >
                 <option value="chat_completions">OpenAI Chat Completions API (/chat/completions)</option>
                 <option value="responses">OpenAI Responses API (/responses)</option>
+                <option value="anthropic_messages">Anthropic Messages API (/v1/messages)</option>
+                <option value="gemini_generate_content">Google Gemini API (/models/&#123;model&#125;:generateContent)</option>
               </select>
             </div>
           </div>

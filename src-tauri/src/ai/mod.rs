@@ -1,16 +1,21 @@
+pub mod anthropic;
 pub mod chat_completions;
 pub mod client;
+pub mod gemini;
 pub mod parser;
 pub mod prompts;
 pub mod responses_api;
 
+use crate::ai::anthropic::AnthropicMessagesAdapter;
 use crate::ai::chat_completions::ChatCompletionsAdapter;
 use crate::ai::client::{build_endpoint_url, is_sensitive_header_name};
+use crate::ai::gemini::GeminiAdapter;
 use crate::ai::responses_api::ResponsesApiAdapter;
 use crate::error::{AppError, AppResult};
 use crate::logging::{redact_secrets, DiagnosticLogger};
 use crate::models::{
-    ApiProtocol, EndpointConfig, EndpointExportBundle, EndpointTestResult, EndpointUpsertRequest,
+    ApiProtocol, DiscoveredLocalModel, EndpointConfig, EndpointExportBundle, EndpointTestResult,
+    EndpointUpsertRequest,
 };
 use crate::storage::credentials::CredentialStore;
 use crate::storage::Database;
@@ -155,7 +160,15 @@ impl EndpointManager {
         );
         adapters.insert(
             ApiProtocol::Responses,
-            Arc::new(ResponsesApiAdapter::new(http_client)),
+            Arc::new(ResponsesApiAdapter::new(http_client.clone())),
+        );
+        adapters.insert(
+            ApiProtocol::AnthropicMessages,
+            Arc::new(AnthropicMessagesAdapter::new(http_client.clone())),
+        );
+        adapters.insert(
+            ApiProtocol::GeminiGenerateContent,
+            Arc::new(GeminiAdapter::new(http_client)),
         );
 
         Self {
@@ -573,4 +586,85 @@ pub fn generate_vision_probe_png_base64() -> AppResult<String> {
     img.write_to(&mut bytes, image::ImageFormat::Png)
         .map_err(|e| AppError::Internal(format!("Failed to encode probe PNG: {}", e)))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+}
+
+fn is_likely_vision_model(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("vl")
+        || lower.contains("vision")
+        || lower.contains("llava")
+        || lower.contains("minicpm-v")
+        || lower.contains("pixtral")
+        || lower.contains("moondream")
+        || lower.contains("gemma3")
+        || lower.contains("gpt-4o")
+        || lower.contains("claude")
+        || lower.contains("gemini")
+}
+
+/// Scans standard local inference servers (Ollama, LM Studio, vLLM/llama.cpp) on localhost
+/// and returns discovered models ready for 1-click endpoint creation.
+pub async fn discover_local_models() -> Vec<DiscoveredLocalModel> {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(900))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut discovered = Vec::new();
+
+    // 1. Ollama (http://127.0.0.1:11434/api/tags)
+    if let Ok(resp) = client.get("http://127.0.0.1:11434/api/tags").send().await {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>().await {
+                if let Some(models) = val.get("models").and_then(|m| m.as_array()) {
+                    for m in models {
+                        if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                            discovered.push(DiscoveredLocalModel {
+                                server_name: "Ollama (Local)".into(),
+                                base_url: "http://localhost:11434/v1".into(),
+                                api_path: "/chat/completions".into(),
+                                model_id: name.to_string(),
+                                protocol: ApiProtocol::ChatCompletions,
+                                likely_vision: is_likely_vision_model(name),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. OpenAI-compatible local servers (LM Studio :1234, vLLM/llama.cpp :8000, :8080)
+    for (label, base) in [
+        ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
+        ("vLLM / Local Server (:8000)", "http://127.0.0.1:8000/v1"),
+        ("llama.cpp Server (:8080)", "http://127.0.0.1:8080/v1"),
+    ] {
+        let url = format!("{}/models", base);
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(data) = val.get("data").and_then(|d| d.as_array()) {
+                        for item in data {
+                            if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
+                                discovered.push(DiscoveredLocalModel {
+                                    server_name: label.into(),
+                                    base_url: base.replace("127.0.0.1", "localhost"),
+                                    api_path: "/chat/completions".into(),
+                                    model_id: id.to_string(),
+                                    protocol: ApiProtocol::ChatCompletions,
+                                    likely_vision: is_likely_vision_model(id),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    discovered
 }

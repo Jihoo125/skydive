@@ -1,7 +1,10 @@
 pub mod credentials;
 
 use crate::error::{AppError, AppResult};
-use crate::models::{AppSettings, EndpointConfig, TaskEventRecord, TaskSessionRecord};
+use crate::models::{
+    AppSettings, EndpointConfig, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
+    WorkflowRecord,
+};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -85,8 +88,86 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_task_events_session ON task_events(session_id, timestamp);
+
+            CREATE TABLE IF NOT EXISTS workflows (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                instruction TEXT NOT NULL,
+                category TEXT NOT NULL,
+                endpoint_id TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                run_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vault_entries (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                username TEXT,
+                match_hints_json TEXT NOT NULL,
+                notes TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             ",
         )?;
+
+        // Seed starter workflows once on first initialization if table is empty
+        let wf_count: i64 = conn.query_row("SELECT COUNT(1) FROM workflows", [], |r| r.get(0))?;
+        if wf_count == 0 {
+            let now = Utc::now().to_rfc3339();
+            let starters = [
+                (
+                    "wf-summarize",
+                    "Summarize Active Window",
+                    "Read and summarize key information visible in the active window without modifying anything.",
+                    "Summarize the information displayed in the current active window.",
+                    "Productivity",
+                    1i64,
+                ),
+                (
+                    "wf-browser-search",
+                    "Web Search in Browser",
+                    "Open the browser and look up tutorials or documentation.",
+                    "Open Chrome and search for Python tutorials.",
+                    "Browser",
+                    1i64,
+                ),
+                (
+                    "wf-dark-mode",
+                    "Enable Dark Mode",
+                    "Find the active app's settings menu and switch to dark mode.",
+                    "Find the settings menu in the active application and enable dark mode.",
+                    "System",
+                    1i64,
+                ),
+                (
+                    "wf-organize-files",
+                    "Organize Folder by File Type",
+                    "Sort visible files in File Explorer into folders grouped by file type.",
+                    "Organize the files in the current File Explorer folder into subfolders by file type.",
+                    "Files",
+                    0i64,
+                ),
+                (
+                    "wf-notepad-checklist",
+                    "Draft Project Checklist",
+                    "Open Notepad and write a structured daily checklist.",
+                    "Open Notepad and draft a short project checklist.",
+                    "Productivity",
+                    1i64,
+                ),
+            ];
+            for (id, name, desc, instr, cat, pinned) in starters {
+                conn.execute(
+                    "INSERT INTO workflows (id, name, description, instruction, category, endpoint_id, pinned, run_count, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 0, ?7, ?7)",
+                    params![id, name, desc, instr, cat, pinned, now],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -365,6 +446,205 @@ impl Database {
         conn.execute("DELETE FROM task_events", [])?;
         conn.execute("DELETE FROM task_sessions", [])?;
         Ok(())
+    }
+
+    // ---- Saved Workflows ----
+
+    pub fn list_workflows(&self) -> AppResult<Vec<WorkflowRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, instruction, category, endpoint_id, pinned, run_count, created_at, updated_at
+             FROM workflows ORDER BY pinned DESC, run_count DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let created: String = row.get(8)?;
+            let updated: String = row.get(9)?;
+            Ok(WorkflowRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                description: row.get(2)?,
+                instruction: row.get(3)?,
+                category: row.get(4)?,
+                endpoint_id: row.get(5)?,
+                pinned: row.get::<_, i64>(6)? != 0,
+                run_count: row.get(7)?,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_workflow(&self, wf: &WorkflowRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO workflows (id, name, description, instruction, category, endpoint_id, pinned, run_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                instruction = excluded.instruction,
+                category = excluded.category,
+                endpoint_id = excluded.endpoint_id,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at",
+            params![
+                wf.id,
+                wf.name,
+                wf.description,
+                wf.instruction,
+                wf.category,
+                wf.endpoint_id,
+                if wf.pinned { 1 } else { 0 },
+                wf.run_count,
+                wf.created_at.to_rfc3339(),
+                wf.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_workflow(&self, id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let n = conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    pub fn increment_workflow_run(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "UPDATE workflows SET run_count = run_count + 1, updated_at = ?2 WHERE id = ?1",
+            params![id, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    // ---- Vault Entries Metadata (Secrets live ONLY in Windows Credential Manager) ----
+
+    pub fn list_vault_entries(&self) -> AppResult<Vec<VaultEntryMetadata>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, label, username, match_hints_json, notes, created_at, updated_at
+             FROM vault_entries ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let hints_json: String = row.get(3)?;
+            let created: String = row.get(5)?;
+            let updated: String = row.get(6)?;
+            Ok(VaultEntryMetadata {
+                id: row.get(0)?,
+                label: row.get(1)?,
+                username: row.get(2)?,
+                match_hints: serde_json::from_str(&hints_json).unwrap_or_default(),
+                notes: row.get(4)?,
+                has_secret: false,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_vault_entry(&self, id: &str) -> AppResult<Option<VaultEntryMetadata>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT id, label, username, match_hints_json, notes, created_at, updated_at
+                 FROM vault_entries WHERE id = ?1",
+                params![id],
+                |row| {
+                    let hints_json: String = row.get(3)?;
+                    let created: String = row.get(5)?;
+                    let updated: String = row.get(6)?;
+                    Ok(VaultEntryMetadata {
+                        id: row.get(0)?,
+                        label: row.get(1)?,
+                        username: row.get(2)?,
+                        match_hints: serde_json::from_str(&hints_json).unwrap_or_default(),
+                        notes: row.get(4)?,
+                        has_secret: false,
+                        created_at: DateTime::parse_from_rfc3339(&created)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                        updated_at: DateTime::parse_from_rfc3339(&updated)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_vault_entry(&self, entry: &VaultEntryMetadata) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let hints_json = serde_json::to_string(&entry.match_hints)?;
+        conn.execute(
+            "INSERT INTO vault_entries (id, label, username, match_hints_json, notes, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                username = excluded.username,
+                match_hints_json = excluded.match_hints_json,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at",
+            params![
+                entry.id,
+                entry.label,
+                entry.username,
+                hints_json,
+                entry.notes,
+                entry.created_at.to_rfc3339(),
+                entry.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_vault_entry(&self, id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let n = conn.execute("DELETE FROM vault_entries WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 }
 

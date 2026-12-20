@@ -9,16 +9,10 @@ import {
   VolumeX,
   Sparkles,
   Loader2,
+  Zap,
 } from "lucide-react";
-import type { AgentStateSnapshot, AppSettings } from "@/types";
+import type { AgentStateSnapshot, AppSettings, WorkflowRecord } from "@/types";
 import type { VoiceState } from "@/voice/voiceEngine";
-
-const EXAMPLE_PROMPTS = [
-  "Summarize the information displayed in this window.",
-  "Open Chrome and search for Python tutorials.",
-  "Find the settings menu and enable dark mode.",
-  "Open Notepad and draft a short project checklist.",
-];
 
 interface CommandBarProps {
   instruction: string;
@@ -30,6 +24,10 @@ interface CommandBarProps {
   agentState: AgentStateSnapshot;
   settings: AppSettings;
   hasEndpoint: boolean;
+  workflows: WorkflowRecord[];
+  miniMode?: boolean;
+  onRunWorkflow: (wf: WorkflowRecord) => void;
+  onOpenWorkflows: () => void;
   voiceState: VoiceState;
   voiceLevel: number;
   interimTranscript: string;
@@ -87,6 +85,10 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   agentState,
   settings,
   hasEndpoint,
+  workflows,
+  miniMode = false,
+  onRunWorkflow,
+  onOpenWorkflows,
   voiceState,
   voiceLevel,
   interimTranscript,
@@ -97,6 +99,8 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   const isRunning = ACTIVE_STATUSES.has(agentState.status);
   const badge = statusLabel(agentState.status);
   const isPtt = settings.voice.input_mode === "push_to_talk";
+  const pinnedWorkflows = workflows.filter((w) => w.pinned).slice(0, 5);
+  const metrics = agentState.metrics;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -239,6 +243,18 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             </span>
           )}
 
+          {metrics && metrics.total_tokens > 0 && (
+            <span className="badge badge-purple" title="Total model tokens used in this session">
+              {metrics.total_tokens.toLocaleString()} tok
+            </span>
+          )}
+
+          {metrics && metrics.elapsed_ms > 0 && (
+            <span className="badge badge-neutral">
+              {(metrics.elapsed_ms / 1000).toFixed(1)}s
+            </span>
+          )}
+
           {agentState.current_action && (
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
               {agentState.current_action}
@@ -253,19 +269,30 @@ export const CommandBar: React.FC<CommandBarProps> = ({
         </div>
       </div>
 
-      {!isRunning && (
+      {!isRunning && !miniMode && (
         <div className="example-chips">
           <Sparkles size={13} style={{ color: "var(--text-muted)" }} />
-          {EXAMPLE_PROMPTS.map((ex) => (
+          {pinnedWorkflows.map((wf) => (
             <button
-              key={ex}
+              key={wf.id}
               type="button"
               className="chip-btn"
-              onClick={() => onInstructionChange(ex)}
+              title={wf.instruction}
+              onClick={() => onInstructionChange(wf.instruction)}
+              onDoubleClick={() => hasEndpoint && onRunWorkflow(wf)}
             >
-              {ex}
+              {wf.name}
             </button>
           ))}
+          <button
+            type="button"
+            className="chip-btn"
+            style={{ borderColor: "var(--accent)", color: "var(--accent-hover)" }}
+            onClick={onOpenWorkflows}
+          >
+            <Zap size={11} style={{ verticalAlign: "-1px", marginRight: 3 }} />
+            All Workflows ({workflows.length})
+          </button>
         </div>
       )}
     </section>

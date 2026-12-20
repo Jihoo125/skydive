@@ -4,16 +4,20 @@ import {
   CheckCircle2,
   Cpu,
   EyeOff,
+  Maximize2,
+  Minimize2,
   Moon,
   Settings,
   Shield,
   Sun,
+  Zap,
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import { ActivityPanel } from "@/components/ActivityPanel";
 import { CommandBar } from "@/components/CommandBar";
 import { DesktopVisualizer } from "@/components/DesktopVisualizer";
 import { SettingsModal, type SettingsTab } from "@/components/SettingsModal";
+import { WorkflowsModal } from "@/components/WorkflowsModal";
 import { VoiceController, type VoiceState } from "@/voice/voiceEngine";
 import type {
   AgentStateSnapshot,
@@ -24,6 +28,7 @@ import type {
   OverlayUpdatePayload,
   TaskEventRecord,
   TaskSessionRecord,
+  WorkflowRecord,
 } from "@/types";
 
 const DEFAULT_AGENT_STATE: AgentStateSnapshot = {
@@ -142,6 +147,9 @@ export const App: React.FC = () => {
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [historyEvents, setHistoryEvents] = useState<TaskEventRecord[]>([]);
   const [capturing, setCapturing] = useState(false);
+  const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
+  const [workflowsOpen, setWorkflowsOpen] = useState(false);
+  const [miniMode, setMiniMode] = useState(false);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
@@ -205,6 +213,23 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshWorkflows = useCallback(async () => {
+    try {
+      const list = await api.listWorkflows();
+      if (Array.isArray(list)) setWorkflows(list);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleMiniMode = useCallback(() => {
+    setMiniMode((prev) => {
+      const next = !prev;
+      void api.setMiniMode(next).catch(() => {});
+      return next;
+    });
+  }, []);
+
   // Initial load & Tauri event subscriptions
   useEffect(() => {
     void api
@@ -215,6 +240,7 @@ export const App: React.FC = () => {
       .catch(() => {});
     void refreshEndpoints();
     void refreshSessions();
+    void refreshWorkflows();
     void api
       .getAgentState()
       .then((st) => {
@@ -255,10 +281,13 @@ export const App: React.FC = () => {
         const u5 = await api.onOverlayUpdate((ov) => {
           setOverlayState(ov);
         });
+        const u6 = await api.onToggleMiniMode(() => {
+          toggleMiniMode();
+        });
         if (mounted) {
-          unlisteners = [u1, u2, u3, u4, u5];
+          unlisteners = [u1, u2, u3, u4, u5, u6];
         } else {
-          [u1, u2, u3, u4, u5].forEach((fn) => fn());
+          [u1, u2, u3, u4, u5, u6].forEach((fn) => fn());
         }
       } catch {
         // Running inside non-Tauri browser/jsdom test context
@@ -271,7 +300,7 @@ export const App: React.FC = () => {
       unlisteners.forEach((fn) => fn());
       voiceCtrlRef.current?.interrupt();
     };
-  }, [refreshEndpoints, refreshSessions]);
+  }, [refreshEndpoints, refreshSessions, refreshWorkflows, toggleMiniMode]);
 
   // Apply Dark / Light / System theme
   const resolvedTheme = useMemo(() => {
@@ -368,6 +397,42 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleReplyWithVault = async (vaultEntryId: string) => {
+    try {
+      await api.replyWithVaultSecret(vaultEntryId);
+      notify("Filled secret securely from Windows Credential Manager.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleRunWorkflow = async (wf: WorkflowRecord) => {
+    setEvents([]);
+    setStreamBuffer("");
+    try {
+      await api.runWorkflow(wf.id, activeEndpointId || null);
+      void refreshWorkflows();
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
+  const handleExportMarkdown = async (sessionId: string) => {
+    try {
+      const md = await api.exportSessionMarkdown(sessionId);
+      const blob = new Blob([md], { type: "text/markdown" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `open-skydive-report-${sessionId.slice(0, 8)}.md`;
+      a.click();
+      URL.revokeObjectURL(url);
+      notify("Exported Markdown task report.", "success");
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
   const handleCapturePreview = async (withOcr: boolean) => {
     setCapturing(true);
     try {
@@ -441,7 +506,13 @@ export const App: React.FC = () => {
             {activeEndpoint && (
               <>
                 <span className="badge badge-neutral">
-                  {activeEndpoint.protocol === "responses" ? "Responses" : "Chat"}
+                  {activeEndpoint.protocol === "responses"
+                    ? "Responses"
+                    : activeEndpoint.protocol === "anthropic_messages"
+                    ? "Anthropic"
+                    : activeEndpoint.protocol === "gemini_generate_content"
+                    ? "Gemini"
+                    : "Chat"}
                 </span>
                 {activeEndpoint.capabilities.supports_vision ? (
                   <span className="badge badge-purple">Vision</span>
@@ -451,6 +522,28 @@ export const App: React.FC = () => {
               </>
             )}
           </div>
+
+          {!miniMode && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setWorkflowsOpen(true)}
+              title="Open Saved Workflows & Quick Macros"
+            >
+              <Zap size={15} style={{ color: "var(--accent)" }} />
+              <span>Workflows</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-icon"
+            onClick={toggleMiniMode}
+            title={miniMode ? "Expand to Full Workspace" : "Switch to Always-on-Top Mini Command Bar"}
+            aria-label={miniMode ? "Expand workspace" : "Mini command bar"}
+          >
+            {miniMode ? <Maximize2 size={15} /> : <Minimize2 size={15} />}
+          </button>
 
           <button
             type="button"
@@ -533,6 +626,10 @@ export const App: React.FC = () => {
           agentState={agentState}
           settings={settings}
           hasEndpoint={endpoints.length > 0}
+          workflows={workflows}
+          miniMode={miniMode}
+          onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
+          onOpenWorkflows={() => setWorkflowsOpen(true)}
           voiceState={voiceState}
           voiceLevel={voiceLevel}
           interimTranscript={interimTranscript}
@@ -541,42 +638,89 @@ export const App: React.FC = () => {
           onVoiceInterrupt={() => voiceCtrlRef.current?.interrupt()}
         />
 
-        {/* B. Activity Panel & C. Desktop Interaction Visualization */}
-        <div className="split-grid">
-          <ActivityPanel
-            agentState={agentState}
-            events={events}
-            streamBuffer={streamBuffer}
-            sessions={sessions}
-            privacyBlurMode={Boolean(settings.privacy.privacy_blur_mode)}
-            onApprove={(id, dec) => void handleApprove(id, dec)}
-            onReplyToQuestion={(ans, isSens) => void handleReplyToQuestion(ans, isSens)}
-            onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
-            selectedHistoryId={selectedHistoryId}
-            historyEvents={historyEvents}
-          />
+        {/* Compact inline approval banner when in Mini Command HUD mode */}
+        {miniMode && agentState.pending_approval && (
+          <div className="approval-card" style={{ padding: "8px 12px" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                Confirm: {agentState.pending_approval.action_label}
+              </span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void handleApprove(agentState.pending_approval!.id, { decision: "approve" })}
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  onClick={() =>
+                    void handleApprove(agentState.pending_approval!.id, {
+                      decision: "deny",
+                      reason: "Denied by user",
+                    })
+                  }
+                >
+                  Deny
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
-          <DesktopVisualizer
-            observation={observation}
-            overlayState={overlayState}
-            settings={settings}
-            capturing={capturing}
-            onCaptureNow={(withOcr) => void handleCapturePreview(withOcr)}
-            onToggleOverlaySetting={(enabled) =>
-              void handleSaveSettings({
-                ...settings,
-                appearance: { ...settings.appearance, show_desktop_overlay: enabled },
-              })
-            }
-            onToggleHighlightSetting={(enabled) =>
-              void handleSaveSettings({
-                ...settings,
-                appearance: { ...settings.appearance, highlight_ui_elements: enabled },
-              })
-            }
-          />
-        </div>
+        {/* B. Activity Panel & C. Desktop Interaction Visualization */}
+        {!miniMode && (
+          <div className="split-grid">
+            <ActivityPanel
+              agentState={agentState}
+              events={events}
+              streamBuffer={streamBuffer}
+              sessions={sessions}
+              privacyBlurMode={Boolean(settings.privacy.privacy_blur_mode)}
+              onApprove={(id, dec) => void handleApprove(id, dec)}
+              onReplyToQuestion={(ans, isSens) => void handleReplyToQuestion(ans, isSens)}
+              onReplyWithVault={(entryId) => void handleReplyWithVault(entryId)}
+              onExportMarkdown={(sid) => void handleExportMarkdown(sid)}
+              onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
+              selectedHistoryId={selectedHistoryId}
+              historyEvents={historyEvents}
+            />
+
+            <DesktopVisualizer
+              observation={observation}
+              overlayState={overlayState}
+              settings={settings}
+              capturing={capturing}
+              onCaptureNow={(withOcr) => void handleCapturePreview(withOcr)}
+              onToggleOverlaySetting={(enabled) =>
+                void handleSaveSettings({
+                  ...settings,
+                  appearance: { ...settings.appearance, show_desktop_overlay: enabled },
+                })
+              }
+              onToggleHighlightSetting={(enabled) =>
+                void handleSaveSettings({
+                  ...settings,
+                  appearance: { ...settings.appearance, highlight_ui_elements: enabled },
+                })
+              }
+            />
+          </div>
+        )}
       </main>
+
+      {/* Workflows Library Modal */}
+      <WorkflowsModal
+        open={workflowsOpen}
+        workflows={workflows}
+        hasEndpoint={endpoints.length > 0}
+        onClose={() => setWorkflowsOpen(false)}
+        onRefresh={refreshWorkflows}
+        onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
+        onNotify={notify}
+      />
 
       {/* D. Settings Modal */}
       <SettingsModal

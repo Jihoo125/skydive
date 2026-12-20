@@ -1260,5 +1260,319 @@ async fn test_sensitive_clarification_reply_is_masked_and_redacted_in_history() 
     }
 }
 
+#[tokio::test]
+async fn test_anthropic_messages_protocol_vision_and_streaming() {
+    let (base_url, recorded) = spawn_mock_server(|req, _| {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap_or_default();
+        if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+            MockHttpReply::sse(
+                "event: message_start\n\
+                 data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-mock\",\"usage\":{\"input_tokens\":18}}}\n\n\
+                 event: content_block_delta\n\
+                 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n\
+                 event: content_block_delta\n\
+                 data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Claude!\"}}\n\n\
+                 event: message_delta\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+            )
+        } else {
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "claude-mock",
+                    "stop_reason": "end_turn",
+                    "content": [{"type": "text", "text": "Blue with white square"}],
+                    "usage": {"input_tokens": 25, "output_tokens": 6}
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (_db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Anthropic Mock".into();
+    ep.base_url = format!("{}/v1", base_url);
+    ep.api_path = "/messages".into();
+    ep.model_id = "claude-mock".into();
+    ep.protocol = ApiProtocol::AnthropicMessages;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: Some("sk-ant-test-secret-12345".into()),
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let vis = mgr.test_vision(&ep.id, &cancel).await.unwrap();
+    assert!(vis.ok);
+    assert_eq!(vis.response_preview.as_deref(), Some("Blue with white square"));
+
+    // Verify x-api-key, anthropic-version header, and native Anthropic base64 image block
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(
+            reqs[0].headers.get("x-api-key").map(|s| s.as_str()),
+            Some("sk-ant-test-secret-12345")
+        );
+        assert_eq!(
+            reqs[0].headers.get("anthropic-version").map(|s| s.as_str()),
+            Some("2023-06-01")
+        );
+        let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let parts = sent["messages"][0]["content"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["type"] == "image"));
+    }
+
+    let streamed = mgr
+        .complete(
+            Some(&ep.id),
+            &AiRequest {
+                messages: vec![AiMessage::system("Be concise"), AiMessage::user("Hi")],
+                require_json: false,
+                stream: true,
+                max_output_tokens: Some(128),
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(streamed.text, "Hello Claude!");
+    assert_eq!(streamed.usage.unwrap().total_tokens, Some(23));
+}
+
+#[tokio::test]
+async fn test_gemini_protocol_vision_json_and_streaming() {
+    let (base_url, recorded) = spawn_mock_server(|req, _| {
+        if req.path.contains("streamGenerateContent") {
+            MockHttpReply::sse(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Gem\"}]}}]}\n\n\
+                 data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ini OK\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":4,\"totalTokenCount\":16}}\n\n",
+            )
+        } else {
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "modelVersion": "gemini-2.5-mock",
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": "{\"ok\":true}"}]}
+                    }],
+                    "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5, "totalTokenCount": 35}
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (_db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Gemini Mock".into();
+    ep.base_url = format!("{}/v1beta", base_url);
+    ep.api_path = "/models/{model}:generateContent".into();
+    ep.model_id = "gemini-2.5-mock".into();
+    ep.protocol = ApiProtocol::GeminiGenerateContent;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: Some("AIzaTestMockKey12345678".into()),
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let vis = mgr.test_vision(&ep.id, &cancel).await.unwrap();
+    assert!(vis.ok);
+
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs[0].path, "/v1beta/models/gemini-2.5-mock:generateContent");
+        assert_eq!(
+            reqs[0].headers.get("x-goog-api-key").map(|s| s.as_str()),
+            Some("AIzaTestMockKey12345678")
+        );
+        let sent: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let parts = sent["contents"][0]["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p.get("inlineData").is_some()));
+    }
+
+    let streamed = mgr
+        .complete(
+            Some(&ep.id),
+            &AiRequest {
+                messages: vec![AiMessage::system("JSON"), AiMessage::user("Go")],
+                require_json: true,
+                stream: true,
+                max_output_tokens: Some(64),
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(streamed.text, "Gemini OK");
+    assert_eq!(streamed.usage.unwrap().total_tokens, Some(16));
+}
+
+#[tokio::test]
+async fn test_vault_auto_suggest_metrics_and_saved_workflows() {
+    use open_skydive_lib::models::{VaultUpsertRequest, WorkflowRecord};
+    use open_skydive_lib::vault::CredentialVault;
+
+    let (base_url, _) = spawn_mock_server(|_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Need Ubuntu sudo secret",
+                "plan_steps": ["Request sudo secret"],
+                "goal_status": "needs_user",
+                "actions": [{
+                    "type": "ask_user",
+                    "question": "Enter sudo password for Ubuntu WSL",
+                    "options": []
+                }]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "vault-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 25, "total_tokens": 125}
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Completed with clipboard paste",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Vault workflow complete",
+                "actions": [{
+                    "type": "clipboard_write",
+                    "text": "hello clipboard",
+                    "paste_immediately": true,
+                    "description": "Paste snippet"
+                }]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "vault-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}],
+                    "usage": {"prompt_tokens": 110, "completion_tokens": 30, "total_tokens": 140}
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, creds, mgr) = make_endpoint_manager();
+    // Starter workflows seeded automatically
+    let starters = db.list_workflows().unwrap();
+    assert!(starters.len() >= 4);
+
+    // Custom workflow CRUD & run count
+    let now = Utc::now();
+    let wf = WorkflowRecord {
+        id: "wf-custom-1".into(),
+        name: "My Custom Macro".into(),
+        description: "Test macro".into(),
+        instruction: "Do test".into(),
+        category: "Dev".into(),
+        endpoint_id: None,
+        pinned: true,
+        run_count: 0,
+        created_at: now,
+        updated_at: now,
+    };
+    db.upsert_workflow(&wf).unwrap();
+    db.increment_workflow_run("wf-custom-1").unwrap();
+    assert_eq!(
+        db.list_workflows()
+            .unwrap()
+            .into_iter()
+            .find(|w| w.id == "wf-custom-1")
+            .unwrap()
+            .run_count,
+        1
+    );
+    assert!(db.delete_workflow("wf-custom-1").unwrap());
+
+    // Vault integration with orchestrator
+    let vault = CredentialVault::new(db.clone(), creds.clone(), DiagnosticLogger::new(None));
+    let entry = vault
+        .upsert_entry(VaultUpsertRequest {
+            id: None,
+            label: "Ubuntu WSL sudo".into(),
+            username: Some("iris8".into()),
+            match_hints: vec!["sudo".into(), "ubuntu".into()],
+            notes: "".into(),
+            secret: Some("VaultOnlySecret#2026".into()),
+        })
+        .unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Vault Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "vault-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Notepad"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+    orch.attach_vault(vault.clone());
+
+    let sid = orch
+        .start_task("Run vault test".into(), Some(ep.id))
+        .unwrap();
+
+    let mut matched_id = None;
+    for _ in 0..50 {
+        if let Some(q) = orch.current_state().pending_question {
+            if let Some(first) = q.suggested_vault_entries.first() {
+                matched_id = Some(first.id.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(matched_id.as_deref(), Some(entry.id.as_str()));
+
+    let resolved = vault.resolve_secret(&entry.id).unwrap();
+    orch.submit_user_reply(resolved, true).unwrap();
+
+    let mut final_st = None;
+    for _ in 0..80 {
+        let st = orch.current_state();
+        if st.status == AgentStatus::Completed {
+            final_st = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let st = final_st.expect("task should complete");
+    assert_eq!(st.metrics.total_tokens, 265);
+    assert_eq!(st.metrics.actions_executed, 1);
+
+    // Ensure vault secret was NEVER saved in SQLite task_events
+    for ev in db.list_session_events(&sid).unwrap() {
+        assert!(!ev.detail.contains("VaultOnlySecret#2026"));
+    }
+}
+
+
 
 

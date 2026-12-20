@@ -70,6 +70,13 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    ClipboardWrite {
+        text: String,
+        #[serde(default = "default_true")]
+        paste_immediately: bool,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -118,6 +125,10 @@ fn default_left_button() -> String {
 
 fn default_wait_ms() -> u64 {
     800
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ProposedAction {
@@ -184,6 +195,19 @@ impl ProposedAction {
                 } else {
                     let preview: String = text.chars().take(40).collect();
                     format!("Type \"{}\"", preview)
+                }
+            }
+            ProposedAction::ClipboardWrite {
+                paste_immediately,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else if *paste_immediately {
+                    "Copy to clipboard and paste".into()
+                } else {
+                    "Copy text to clipboard".into()
                 }
             }
             ProposedAction::KeyPress { key, description } => {

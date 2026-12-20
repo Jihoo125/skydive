@@ -20,6 +20,7 @@ Respond strictly with a single valid JSON object matching this schema:
   "actions": [
     { "type": "click", "x": 640, "y": 400, "button": "left", "double_click": false, "element_id": "e12", "description": "Click the Search box" },
     { "type": "type_text", "text": "Python tutorials", "press_enter": true, "element_id": "e12", "description": "Type search query" },
+    { "type": "clipboard_write", "text": "Multi-line code or text to paste", "paste_immediately": true, "description": "Paste text via clipboard" },
     { "type": "hotkey", "keys": ["Ctrl", "L"], "description": "Focus address bar" },
     { "type": "key_press", "key": "Enter", "description": "Confirm" },
     { "type": "scroll", "x": 640, "y": 400, "delta_x": 0, "delta_y": -360, "description": "Scroll down" },

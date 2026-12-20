@@ -69,6 +69,11 @@ pub enum ResolvedAction {
         target_element: Option<UiElementNode>,
         label: String,
     },
+    ClipboardWrite {
+        text: String,
+        paste_immediately: bool,
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -107,6 +112,7 @@ impl ResolvedAction {
             | ResolvedAction::Drag { label, .. }
             | ResolvedAction::Scroll { label, .. }
             | ResolvedAction::TypeText { label, .. }
+            | ResolvedAction::ClipboardWrite { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -252,6 +258,15 @@ pub fn resolve_proposed_action(
                 label,
             })
         }
+        ProposedAction::ClipboardWrite {
+            text,
+            paste_immediately,
+            ..
+        } => Ok(ResolvedAction::ClipboardWrite {
+            text: text.clone(),
+            paste_immediately: *paste_immediately,
+            label,
+        }),
         ProposedAction::KeyPress { key, .. } => {
             if input_win32::parse_virtual_key(key).is_none() {
                 return Err(AppError::InvalidInput(format!("Unsupported key '{}'", key)));
@@ -486,6 +501,29 @@ impl InteractionBackend for Win32InteractionBackend {
                     method: "win32_unicode_input".into(),
                     detail: format!("Typed {} character(s)", text.chars().count()),
                     target_point: target_element.as_ref().map(|e| (e.center_x, e.center_y)),
+                })
+            }
+            ResolvedAction::ClipboardWrite {
+                text,
+                paste_immediately,
+                ..
+            } => {
+                let payload = text.clone();
+                tokio::task::spawn_blocking(move || input_win32::write_clipboard_text(&payload))
+                    .await
+                    .map_err(|e| AppError::Interaction(e.to_string()))??;
+                if *paste_immediately {
+                    let keys = vec!["Ctrl".to_string(), "V".to_string()];
+                    input_win32::send_hotkey(&keys, cancel).await?;
+                }
+                Ok(ActionExecutionReport {
+                    method: "win32_clipboard".into(),
+                    detail: if *paste_immediately {
+                        format!("Copied and pasted {} character(s)", text.chars().count())
+                    } else {
+                        format!("Copied {} character(s) to clipboard", text.chars().count())
+                    },
+                    target_point: None,
                 })
             }
             ResolvedAction::KeyPress { key, .. } => {

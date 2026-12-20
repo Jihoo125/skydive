@@ -14,6 +14,14 @@ Open Skydive never assumes an endpoint supports both OpenAI protocols. Select th
    - Default path: `/responses`
    - Sends `instructions` + `input` array (`input_text` and `input_image` parts when Vision is enabled).
    - Supports non-streaming `output_text` / `output[].content[]` and SSE streaming (`response.output_text.delta`, `response.completed`).
+3. **Anthropic Messages API** (`anthropic_messages`)
+   - Default base URL: `https://api.anthropic.com/v1`, path: `/messages`
+   - Uses `x-api-key` + `anthropic-version: 2023-06-01`, native base64 `image` content blocks, and SSE `content_block_delta` streaming.
+4. **Google Gemini API** (`gemini_generate_content`)
+   - Default base URL: `https://generativelanguage.googleapis.com/v1beta`, path: `/models/{model}:generateContent`
+   - Uses `x-goog-api-key`, `systemInstruction`, `inlineData` vision images, `responseMimeType: "application/json"`, and `streamGenerateContent?alt=sse` streaming.
+
+> **Local Model Discovery:** Click **Scan Local Servers** in **Settings → AI Endpoints** to automatically probe Ollama (`:11434`), LM Studio (`:1234`), vLLM (`:8000`), and llama.cpp (`:8080`) on localhost and import discovered models in 1 click.
 
 ## Example Configurations
 
