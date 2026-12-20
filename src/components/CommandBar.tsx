@@ -26,6 +26,8 @@ interface CommandBarProps {
   hasEndpoint: boolean;
   workflows: WorkflowRecord[];
   miniMode?: boolean;
+  continueContext?: boolean;
+  onContinueContextChange?: (val: boolean) => void;
   onRunWorkflow: (wf: WorkflowRecord) => void;
   onOpenWorkflows: () => void;
   voiceState: VoiceState;
@@ -87,6 +89,8 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   hasEndpoint,
   workflows,
   miniMode = false,
+  continueContext = false,
+  onContinueContextChange,
   onRunWorkflow,
   onOpenWorkflows,
   voiceState,
@@ -118,8 +122,9 @@ export const CommandBar: React.FC<CommandBarProps> = ({
     >
       <div className="command-input-row">
         <textarea
+          id="skydive-command-input"
           className="command-textarea"
-          rows={2}
+          rows={miniMode ? 1 : 2}
           placeholder={
             hasEndpoint
               ? "Tell Open Skydive what to do on your Windows desktop… (Enter to run, Shift+Enter for new line)"
@@ -262,7 +267,27 @@ export const CommandBar: React.FC<CommandBarProps> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {!isRunning && agentState.session_id && onContinueContextChange && (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                fontSize: 11.5,
+                color: "var(--text-secondary)",
+                cursor: "pointer",
+              }}
+              title="Carry over the previous task's summary as follow-up context"
+            >
+              <input
+                type="checkbox"
+                checked={continueContext}
+                onChange={(e) => onContinueContextChange(e.target.checked)}
+              />
+              Follow-up context
+            </label>
+          )}
           <span className="badge badge-neutral" title="Global emergency stop shortcut">
             Emergency Stop: {settings.shortcuts.global_stop_shortcut}
           </span>

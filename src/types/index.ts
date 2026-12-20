@@ -457,3 +457,11 @@ export interface SpeechSynthesisResult {
   mime_type: string;
   audio_base64: string;
 }
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+}

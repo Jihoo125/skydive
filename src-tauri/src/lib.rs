@@ -192,6 +192,7 @@ pub fn run() {
             commands::delete_vault_entry,
             commands::reply_with_vault_secret,
             commands::set_mini_mode,
+            commands::check_for_updates,
             commands::export_session_markdown,
             commands::get_monitors,
             commands::get_visible_windows,

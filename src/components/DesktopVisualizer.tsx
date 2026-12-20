@@ -14,6 +14,7 @@ import {
 import type {
   AppSettings,
   DesktopObservation,
+  MonitorInfo,
   OverlayUpdatePayload,
   UiElementNode,
 } from "@/types";
@@ -21,9 +22,12 @@ import type {
 interface DesktopVisualizerProps {
   observation: DesktopObservation | null;
   overlayState: OverlayUpdatePayload | null;
+  monitors?: MonitorInfo[];
   settings: AppSettings;
   capturing: boolean;
   onCaptureNow: (withOcr: boolean) => void;
+  onSelectMonitor?: (monitorValue: string) => void;
+  onInsertElementIntoPrompt?: (snippet: string) => void;
   onToggleOverlaySetting: (enabled: boolean) => void;
   onToggleHighlightSetting: (enabled: boolean) => void;
 }
@@ -31,19 +35,29 @@ interface DesktopVisualizerProps {
 export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   observation,
   overlayState,
+  monitors = [],
   settings,
   capturing,
   onCaptureNow,
+  onSelectMonitor,
+  onInsertElementIntoPrompt,
   onToggleOverlaySetting,
   onToggleHighlightSetting,
 }) => {
   const [hoveredEl, setHoveredEl] = useState<UiElementNode | null>(null);
+  const [selectedEl, setSelectedEl] = useState<UiElementNode | null>(null);
   const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
 
   const shot = observation?.screenshot ?? null;
   const elements = observation?.ui_elements ?? [];
   const sensitiveRegions = observation?.sensitive_regions ?? [];
   const privacyBlur = Boolean(settings.privacy.privacy_blur_mode);
+  const availableMonitors =
+    monitors.length > 0 ? monitors : observation?.monitors ?? [];
+  const monitorSelectValue = settings.capture.capture_all_monitors
+    ? "__all__"
+    : settings.capture.target_monitor_id ?? "";
+  const activeInspectEl = selectedEl ?? hoveredEl;
 
   // Project physical desktop coords into viewBox [0..physical_width, 0..physical_height]
   const vbWidth = shot?.physical_width ?? 1920;
@@ -59,7 +73,25 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
           <span>Desktop Perception &amp; Target View</span>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {availableMonitors.length > 0 && onSelectMonitor && (
+            <select
+              className="select"
+              style={{ width: "auto", padding: "4px 8px", fontSize: 12 }}
+              aria-label="Target monitor"
+              value={monitorSelectValue}
+              onChange={(e) => onSelectMonitor(e.target.value)}
+              title="Choose which display Open Skydive observes"
+            >
+              <option value="">Primary Display</option>
+              {availableMonitors.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name.split("[")[0].trim()} ({m.width}×{m.height})
+                </option>
+              ))}
+              {availableMonitors.length > 1 && <option value="__all__">All Monitors</option>}
+            </select>
+          )}
           <button
             type="button"
             className={`btn btn-sm ${settings.appearance.highlight_ui_elements ? "btn-primary" : ""}`}
@@ -160,7 +192,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                   elements.slice(0, 65).map((el) => {
                     const rx = el.x - originX;
                     const ry = el.y - originY;
-                    const isHover = hoveredEl?.id === el.id;
+                    const isHover = activeInspectEl?.id === el.id;
                     return (
                       <g key={el.id}>
                         <rect
@@ -278,27 +310,68 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
 
         {/* Semantic Perception Inspector */}
         {inspectTab === "elements" && (
-          <div className="element-pill-list">
-            {elements.length === 0 ? (
-              <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                No UI Automation elements captured yet.
-              </span>
-            ) : (
-              elements.slice(0, 50).map((el) => (
-                <button
-                  key={el.id}
-                  type="button"
-                  className={`element-pill ${hoveredEl?.id === el.id ? "active" : ""}`}
-                  onMouseEnter={() => setHoveredEl(el)}
-                  onMouseLeave={() => setHoveredEl(null)}
-                  onClick={() => setHoveredEl(hoveredEl?.id === el.id ? null : el)}
-                >
-                  <strong>{el.id}</strong> {el.control_type}
-                  {el.name ? `: ${el.name.slice(0, 26)}` : ""}
-                </button>
-              ))
+          <>
+            {selectedEl && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "6px 9px",
+                  borderRadius: 8,
+                  background: "var(--accent-soft)",
+                  border: "1px solid var(--accent)",
+                  fontSize: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <span>
+                  <strong>[{selectedEl.id}]</strong> {selectedEl.control_type}
+                  {selectedEl.name ? ` "${selectedEl.name}"` : ""} • Center ({selectedEl.center_x},{" "}
+                  {selectedEl.center_y})
+                </span>
+                {onInsertElementIntoPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() =>
+                      onInsertElementIntoPrompt(
+                        `element ${selectedEl.id} (${selectedEl.control_type}${
+                          selectedEl.name ? ` "${selectedEl.name}"` : ""
+                        } at ${selectedEl.center_x},${selectedEl.center_y})`
+                      )
+                    }
+                  >
+                    Reference in Prompt
+                  </button>
+                )}
+              </div>
             )}
-          </div>
+            <div className="element-pill-list">
+              {elements.length === 0 ? (
+                <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
+                  No UI Automation elements captured yet.
+                </span>
+              ) : (
+                elements.slice(0, 50).map((el) => (
+                  <button
+                    key={el.id}
+                    type="button"
+                    className={`element-pill ${
+                      selectedEl?.id === el.id || hoveredEl?.id === el.id ? "active" : ""
+                    }`}
+                    onMouseEnter={() => setHoveredEl(el)}
+                    onMouseLeave={() => setHoveredEl(null)}
+                    onClick={() => setSelectedEl(selectedEl?.id === el.id ? null : el)}
+                  >
+                    <strong>{el.id}</strong> {el.control_type}
+                    {el.name ? `: ${el.name.slice(0, 26)}` : ""}
+                  </button>
+                ))
+              )}
+            </div>
+          </>
         )}
 
         {inspectTab === "ocr" && (

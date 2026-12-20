@@ -42,6 +42,31 @@ pub struct SystemDiagnostics {
     pub endpoint_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub release_notes: String,
+}
+
+/// Parses a `vX.Y.Z` or `X.Y.Z` version string into `(major, minor, patch)` for semver comparison.
+pub fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let cleaned = v.trim().trim_start_matches('v').trim_start_matches('V');
+    let main_part = cleaned.split('-').next().unwrap_or(cleaned);
+    let mut nums = main_part.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+        nums.next().unwrap_or(0),
+    )
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    parse_semver_tuple(latest) > parse_semver_tuple(current)
+}
+
 // ---- Settings ----
 
 #[tauri::command]
@@ -236,13 +261,14 @@ pub fn reply_with_vault_secret(state: State<'_, AppState>, entry_id: String) -> 
 // ---- Window Mode (Full Workspace vs Floating Mini Command HUD) ----
 
 #[tauri::command]
-pub fn set_mini_mode(app: AppHandle, enabled: bool) -> AppResult<()> {
+pub fn set_mini_mode(app: AppHandle, enabled: bool, expanded_height: Option<f64>) -> AppResult<()> {
     let app_clone = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(win) = app_clone.get_webview_window("main") {
             if enabled {
+                let h = expanded_height.unwrap_or(178.0).clamp(150.0, 340.0);
                 let _ = win.set_min_size(Some(LogicalSize::new(560.0, 130.0)));
-                let _ = win.set_size(LogicalSize::new(720.0, 175.0));
+                let _ = win.set_size(LogicalSize::new(720.0, h));
                 let _ = win.set_always_on_top(true);
             } else {
                 let _ = win.set_always_on_top(false);
@@ -252,6 +278,73 @@ pub fn set_mini_mode(app: AppHandle, enabled: bool) -> AppResult<()> {
         }
     });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, AppState>) -> AppResult<UpdateCheckResult> {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let client = reqwest::Client::builder()
+        .user_agent(format!("OpenSkydive/{}", current))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    let resp = client
+        .get("https://api.github.com/repos/Jihoo125/skydive/releases/latest")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| AppError::AiProvider {
+            status: None,
+            message: format!("Update check failed: {}", e),
+        })?;
+
+    if !resp.status().is_success() {
+        return Err(AppError::AiProvider {
+            status: Some(resp.status().as_u16()),
+            message: format!("GitHub Releases returned HTTP {}", resp.status().as_u16()),
+        });
+    }
+
+    let val: serde_json::Value = resp.json().await.map_err(|e| AppError::AiProvider {
+        status: None,
+        message: format!("Invalid GitHub release payload: {}", e),
+    })?;
+
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&current);
+    let latest_clean = tag.trim_start_matches('v').trim_start_matches('V').to_string();
+    let release_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/Jihoo125/skydive/releases")
+        .to_string();
+    let release_notes = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(400)
+        .collect::<String>();
+
+    let update_available = is_newer_version(&current, &latest_clean);
+    state.logger.info(
+        "updates",
+        format!(
+            "Checked for updates: current=v{}, latest=v{}, available={}",
+            current, latest_clean, update_available
+        ),
+    );
+
+    Ok(UpdateCheckResult {
+        current_version: current,
+        latest_version: latest_clean,
+        update_available,
+        release_url,
+        release_notes,
+    })
 }
 
 // ---- Markdown Session Report Export ----
@@ -330,8 +423,13 @@ pub async fn start_agent_task(
     state: State<'_, AppState>,
     instruction: String,
     endpoint_id: Option<String>,
+    continue_context: Option<bool>,
 ) -> AppResult<String> {
-    state.orchestrator.start_task(instruction, endpoint_id)
+    state.orchestrator.start_task_with_options(
+        instruction,
+        endpoint_id,
+        continue_context.unwrap_or(false),
+    )
 }
 
 #[tauri::command]

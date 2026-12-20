@@ -25,6 +25,7 @@ import type {
   EndpointConfig,
   MonitorInfo,
   SystemDiagnostics,
+  UpdateCheckResult,
 } from "@/types";
 
 export type SettingsTab =
@@ -71,6 +72,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [logLevel, setLogLevel] = useState("ALL");
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
   const [blockedInput, setBlockedInput] = useState("");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+
+  const handleCheckUpdates = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkForUpdates();
+      setUpdateInfo(res);
+      onNotify(
+        res.update_available
+          ? `Open Skydive v${res.latest_version} is available!`
+          : `You are on the latest version (v${res.current_version}).`,
+        res.update_available ? "info" : "success"
+      );
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   useEffect(() => {
     setTab(initialTab);
@@ -453,6 +474,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       void commitSettings({
                         ...draft,
                         agent: { ...draft.agent, stream_responses: e.target.checked },
+                      })
+                    }
+                  />
+                </div>
+                <div className="toggle-row">
+                  <div className="toggle-info">
+                    <span className="toggle-label">Auto-Hide Open Skydive Window During Capture</span>
+                    <span className="toggle-hint">Briefly hides Open Skydive while capturing screenshots so single-monitor setups see cleanly underneath.</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.agent.auto_hide_window_during_capture}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          auto_hide_window_during_capture: e.target.checked,
+                        },
                       })
                     }
                   />
@@ -965,6 +1005,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                 </div>
+
+                <div style={{ marginTop: 6 }}>
+                  <div style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
+                    In-App Quick Shortcuts
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, fontSize: 12, color: "var(--text-secondary)" }}>
+                    <div><span className="badge badge-neutral">Ctrl+K</span> Focus Command Bar</div>
+                    <div><span className="badge badge-neutral">Ctrl+M</span> Toggle Mini Command Bar</div>
+                    <div><span className="badge badge-neutral">Ctrl+B</span> Toggle Privacy Blur Mode</div>
+                    <div><span className="badge badge-neutral">Ctrl+,</span> Open Settings</div>
+                    <div><span className="badge badge-neutral">Esc</span> Stop Active Task (when focused)</div>
+                    <div><span className="badge badge-neutral">Enter</span> Run Instruction</div>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -1094,6 +1148,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 )}
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 12.5 }}>
+                    {updateInfo ? (
+                      updateInfo.update_available ? (
+                        <span style={{ color: "var(--accent-hover)", fontWeight: 600 }}>
+                          Update available: v{updateInfo.latest_version} (current v{updateInfo.current_version}) —{" "}
+                          <a href={updateInfo.release_url} target="_blank" rel="noreferrer" style={{ color: "var(--accent-hover)" }}>
+                            Open GitHub Release
+                          </a>
+                        </span>
+                      ) : (
+                        <span style={{ color: "var(--success)" }}>
+                          Up to date (v{updateInfo.current_version})
+                        </span>
+                      )
+                    ) : (
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        Check GitHub Releases for newer Open Skydive versions (manual, zero telemetry).
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw size={12} /> {checkingUpdate ? "Checking…" : "Check for Updates"}
+                  </button>
+                </div>
 
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", gap: 6, alignItems: "center" }}>

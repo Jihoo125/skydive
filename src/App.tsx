@@ -150,6 +150,9 @@ export const App: React.FC = () => {
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [workflowsOpen, setWorkflowsOpen] = useState(false);
   const [miniMode, setMiniMode] = useState(false);
+  const [monitors, setMonitors] = useState<import("@/types").MonitorInfo[]>([]);
+  const [continueContext, setContinueContext] = useState(false);
+  const [miniReplyText, setMiniReplyText] = useState("");
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
@@ -242,6 +245,12 @@ export const App: React.FC = () => {
     void refreshSessions();
     void refreshWorkflows();
     void api
+      .getMonitors()
+      .then((m) => {
+        if (Array.isArray(m)) setMonitors(m);
+      })
+      .catch(() => {});
+    void api
       .getAgentState()
       .then((st) => {
         if (st) setAgentState(st);
@@ -316,10 +325,17 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute("data-theme", resolvedTheme);
   }, [resolvedTheme]);
 
-  // Escape key cancels active task when main window has focus
+  // Auto-resize Mini Command Bar cleanly when an approval or clarification prompt appears
+  useEffect(() => {
+    if (!miniMode) return;
+    const needsExtra = Boolean(agentState.pending_approval || agentState.pending_question);
+    void api.setMiniMode(true, needsExtra ? 285 : 178).catch(() => {});
+  }, [miniMode, agentState.pending_approval, agentState.pending_question]);
+
+  // In-app keyboard shortcuts (Esc to stop, Ctrl+K focus input, Ctrl+M mini bar, Ctrl+B privacy blur, Ctrl+, settings)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !settingsOpen) {
+      if (e.key === "Escape" && !settingsOpen && !workflowsOpen) {
         if (
           ["observing", "thinking", "executing", "paused", "awaiting_approval"].includes(
             agentState.status
@@ -327,11 +343,32 @@ export const App: React.FC = () => {
         ) {
           void api.stopAgentTask();
         }
+        return;
+      }
+      if (e.ctrlKey && !e.shiftKey && !e.altKey) {
+        const key = e.key.toLowerCase();
+        if (key === "k") {
+          e.preventDefault();
+          document.getElementById("skydive-command-input")?.focus();
+        } else if (key === "m") {
+          e.preventDefault();
+          toggleMiniMode();
+        } else if (key === ",") {
+          e.preventDefault();
+          setSettingsOpen((prev) => !prev);
+        } else if (key === "b") {
+          e.preventDefault();
+          const cur = settingsRef.current;
+          void handleSaveSettings({
+            ...cur,
+            privacy: { ...cur.privacy, privacy_blur_mode: !cur.privacy.privacy_blur_mode },
+          });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [agentState.status, settingsOpen]);
+  }, [agentState.status, settingsOpen, workflowsOpen, toggleMiniMode]);
 
   const handleSaveSettings = async (next: AppSettings) => {
     setSettings(next);
@@ -349,8 +386,9 @@ export const App: React.FC = () => {
     setEvents([]);
     setStreamBuffer("");
     try {
-      await api.startAgentTask(prompt, activeEndpointId || null);
+      await api.startAgentTask(prompt, activeEndpointId || null, continueContext);
       setInstruction("");
+      setContinueContext(false);
     } catch (err) {
       notify(formatError(err), "error");
     }
@@ -628,6 +666,8 @@ export const App: React.FC = () => {
           hasEndpoint={endpoints.length > 0}
           workflows={workflows}
           miniMode={miniMode}
+          continueContext={continueContext}
+          onContinueContextChange={setContinueContext}
           onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
           onOpenWorkflows={() => setWorkflowsOpen(true)}
           voiceState={voiceState}
@@ -670,6 +710,68 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {/* Compact inline clarification & Vault fill banner when in Mini Command HUD mode */}
+        {miniMode && agentState.pending_question && (
+          <div className="question-card" style={{ padding: "8px 12px", gap: 6 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+              {agentState.pending_question.question}
+            </div>
+            {agentState.pending_question.suggested_vault_entries &&
+              agentState.pending_question.suggested_vault_entries.length > 0 && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {agentState.pending_question.suggested_vault_entries.map((entry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      className="btn btn-warning btn-sm"
+                      onClick={() => void handleReplyWithVault(entry.id)}
+                    >
+                      Fill from Vault: {entry.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className={`input ${
+                  agentState.pending_question.is_sensitive ? "sensitive-input-blurred" : ""
+                }`}
+                type={agentState.pending_question.is_sensitive ? "password" : "text"}
+                placeholder={
+                  agentState.pending_question.is_sensitive
+                    ? "Enter sensitive reply (masked)…"
+                    : "Type reply…"
+                }
+                value={miniReplyText}
+                onChange={(e) => setMiniReplyText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && miniReplyText.trim()) {
+                    void handleReplyToQuestion(
+                      miniReplyText.trim(),
+                      Boolean(agentState.pending_question?.is_sensitive)
+                    );
+                    setMiniReplyText("");
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  if (!miniReplyText.trim()) return;
+                  void handleReplyToQuestion(
+                    miniReplyText.trim(),
+                    Boolean(agentState.pending_question?.is_sensitive)
+                  );
+                  setMiniReplyText("");
+                }}
+              >
+                Reply
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* B. Activity Panel & C. Desktop Interaction Visualization */}
         {!miniMode && (
           <div className="split-grid">
@@ -691,9 +793,24 @@ export const App: React.FC = () => {
             <DesktopVisualizer
               observation={observation}
               overlayState={overlayState}
+              monitors={monitors}
               settings={settings}
               capturing={capturing}
               onCaptureNow={(withOcr) => void handleCapturePreview(withOcr)}
+              onSelectMonitor={(val) => {
+                const capture =
+                  val === "__all__"
+                    ? { ...settings.capture, capture_all_monitors: true, target_monitor_id: null }
+                    : {
+                        ...settings.capture,
+                        capture_all_monitors: false,
+                        target_monitor_id: val || null,
+                      };
+                void handleSaveSettings({ ...settings, capture });
+              }}
+              onInsertElementIntoPrompt={(snippet) =>
+                setInstruction((prev) => (prev.trim() ? `${prev.trim()} ${snippet}` : snippet))
+              }
               onToggleOverlaySetting={(enabled) =>
                 void handleSaveSettings({
                   ...settings,

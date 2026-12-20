@@ -19,6 +19,7 @@ import type {
   TaskEventRecord,
   TaskSessionRecord,
   TranscriptionResult,
+  UpdateCheckResult,
   VaultEntryMetadata,
   VaultUpsertRequest,
   WindowInfo,
@@ -79,8 +80,10 @@ export const api = {
   replyWithVaultSecret: (entryId: string) =>
     invoke<void>("reply_with_vault_secret", { entryId }),
 
-  // Window Mode & Report Export
-  setMiniMode: (enabled: boolean) => invoke<void>("set_mini_mode", { enabled }),
+  // Window Mode, Updates & Report Export
+  setMiniMode: (enabled: boolean, expandedHeight?: number) =>
+    invoke<void>("set_mini_mode", { enabled, expandedHeight }),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
   exportSessionMarkdown: (sessionId: string) =>
     invoke<string>("export_session_markdown", { sessionId }),
 
@@ -92,8 +95,11 @@ export const api = {
 
   // Agent Control
   getAgentState: () => invoke<AgentStateSnapshot>("get_agent_state"),
-  startAgentTask: (instruction: string, endpointId: string | null) =>
-    invoke<string>("start_agent_task", { instruction, endpointId }),
+  startAgentTask: (
+    instruction: string,
+    endpointId: string | null,
+    continueContext = false
+  ) => invoke<string>("start_agent_task", { instruction, endpointId, continueContext }),
   stopAgentTask: () => invoke<void>("stop_agent_task"),
   pauseAgentTask: () => invoke<void>("pause_agent_task"),
   resumeAgentTask: () => invoke<void>("resume_agent_task"),

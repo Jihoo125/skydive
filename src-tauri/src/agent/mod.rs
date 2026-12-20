@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -173,6 +173,7 @@ pub trait AgentEventSink: Send + Sync {
         payload: OverlayUpdatePayload,
     );
     fn hide_overlay(&self);
+    fn set_main_window_hidden_for_capture(&self, _hidden: bool) {}
 }
 
 pub struct TauriEventSink {
@@ -220,6 +221,19 @@ impl AgentEventSink for TauriEventSink {
 
     fn hide_overlay(&self) {
         hide_overlay(&self.app);
+    }
+
+    fn set_main_window_hidden_for_capture(&self, hidden: bool) {
+        let app_handle = self.app.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            if let Some(win) = app_handle.get_webview_window("main") {
+                if hidden {
+                    let _ = win.hide();
+                } else {
+                    let _ = win.show();
+                }
+            }
+        });
     }
 }
 
@@ -467,10 +481,20 @@ impl TaskOrchestrator {
     }
 
     /// Starts a desktop task in a background Tokio task and returns the new session ID.
+    /// When `continue_context` is true, carries over the previous session's instruction and summary.
     pub fn start_task(
         &self,
         instruction: String,
         endpoint_id: Option<String>,
+    ) -> AppResult<String> {
+        self.start_task_with_options(instruction, endpoint_id, false)
+    }
+
+    pub fn start_task_with_options(
+        &self,
+        instruction: String,
+        endpoint_id: Option<String>,
+        continue_context: bool,
     ) -> AppResult<String> {
         let trimmed = instruction.trim().to_string();
         if trimmed.is_empty() {
@@ -478,6 +502,23 @@ impl TaskOrchestrator {
                 "Please enter an instruction for Open Skydive.".into(),
             ));
         }
+
+        let prior_context = if continue_context {
+            let prev = self.current_state();
+            match (prev.instruction, prev.final_message) {
+                (Some(prev_instr), Some(prev_summary)) => Some(format!(
+                    "Previous task: \"{}\"\nPrevious result: \"{}\"",
+                    prev_instr, prev_summary
+                )),
+                (Some(prev_instr), None) if !prev.reasoning_summary.is_empty() => Some(format!(
+                    "Previous task: \"{}\"\nLast progress: \"{}\"",
+                    prev_instr, prev.reasoning_summary
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
 
         // Cancel any previously active run cleanly before starting a new one
         self.cancel_current_task();
@@ -491,6 +532,11 @@ impl TaskOrchestrator {
                         .into(),
                 )
             })?,
+        };
+
+        let effective_instruction = match prior_context {
+            Some(ctx) => format!("FOLLOW-UP CONTEXT:\n{}\n\nNEW INSTRUCTION:\n{}", ctx, trimmed),
+            None => trimmed,
         };
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -512,7 +558,7 @@ impl TaskOrchestrator {
 
         let task_future = async move {
             if let Err(err) = orchestrator
-                .execute_task_loop(sid, trimmed, ep_id, cancel, pause)
+                .execute_task_loop(sid, effective_instruction, ep_id, cancel, pause)
                 .await
             {
                 let msg = err.to_string();
@@ -623,8 +669,24 @@ impl TaskOrchestrator {
                     s.current_action = Some("Observing desktop state".into());
                 });
 
-                // 1. Observe Desktop
-                let obs = self
+                // 1. Observe Desktop (optionally auto-hiding main window briefly so single-screen capture sees underneath)
+                let auto_hide = settings.agent.auto_hide_window_during_capture;
+                if auto_hide {
+                    if let Some(sink) = self.sink.lock().unwrap().clone() {
+                        sink.set_main_window_hidden_for_capture(true);
+                    }
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            if let Some(sink) = self.sink.lock().unwrap().clone() {
+                                sink.set_main_window_hidden_for_capture(false);
+                            }
+                            return Err(AppError::Cancelled);
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(140)) => {}
+                    }
+                }
+
+                let obs_res = self
                     .perception
                     .observe(
                         settings.capture.clone(),
@@ -633,7 +695,14 @@ impl TaskOrchestrator {
                         previous_hash.clone(),
                         settings.observation.allow_ocr,
                     )
-                    .await?;
+                    .await;
+
+                if auto_hide {
+                    if let Some(sink) = self.sink.lock().unwrap().clone() {
+                        sink.set_main_window_hidden_for_capture(false);
+                    }
+                }
+                let obs = obs_res?;
 
                 if let Some(sink) = self.sink.lock().unwrap().clone() {
                     sink.emit_observation(&obs);
@@ -744,7 +813,24 @@ impl TaskOrchestrator {
 
                 // 2. Format observation and scan for prompt injection
                 let (mut obs_text, coord_note) = format_observation_for_model(&obs, using_vision);
-                if unchanged_streak >= 1 {
+                if unchanged_streak >= 3 {
+                    let stuck_msg = format!(
+                        "Desktop screen remained visually unchanged for {} consecutive steps; nudging model to adapt strategy.",
+                        unchanged_streak
+                    );
+                    self.record_event(
+                        &session_id,
+                        "warning",
+                        "Stuck-loop recovery hint",
+                        &stuck_msg,
+                        Some(RiskLevel::Low),
+                        save_history,
+                    );
+                    obs_text.push_str(&format!(
+                        "\nWARNING: Screen visual state has NOT changed for {} consecutive steps! Your previous approach did not take effect. Try focusing the target window explicitly, using a keyboard shortcut, clicking a verified UI Automation element_id, or asking the user for clarification.\n",
+                        unchanged_streak
+                    ));
+                } else if unchanged_streak >= 1 {
                     obs_text.push_str(&format!(
                         "\nNOTE: Screen visual state appears unchanged for {} consecutive step(s). Consider verifying focus or trying an alternative approach.\n",
                         unchanged_streak

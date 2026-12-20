@@ -1573,6 +1573,93 @@ async fn test_vault_auto_suggest_metrics_and_saved_workflows() {
     }
 }
 
+#[tokio::test]
+async fn test_semver_comparison_and_followup_context_carryover() {
+    use open_skydive_lib::commands::{is_newer_version, parse_semver_tuple};
+
+    assert_eq!(parse_semver_tuple("v0.2.1"), (0, 2, 1));
+    assert!(is_newer_version("0.2.0", "0.2.1"));
+    assert!(is_newer_version("0.2.1", "v0.10.0"));
+    assert!(!is_newer_version("0.2.1", "0.2.1"));
+    assert!(!is_newer_version("0.2.1", "0.2.0"));
+
+    // Verify follow-up context carries prior instruction and summary into next prompt
+    let (base_url, recorded) = spawn_mock_server(|_req, idx| {
+        let msg = if idx == 0 {
+            "Installed neofetch successfully."
+        } else {
+            "Installed htop too."
+        };
+        let plan = serde_json::json!({
+            "reasoning_summary": msg,
+            "plan_steps": ["Done"],
+            "goal_status": "completed",
+            "user_message": msg,
+            "actions": []
+        });
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "followup-mock",
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "FollowUp Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "followup-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Terminal"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db,
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    orch.start_task_with_options("Install neofetch".into(), Some(ep.id.clone()), false)
+        .unwrap();
+    for _ in 0..60 {
+        if orch.current_state().status == AgentStatus::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    orch.start_task_with_options("Also install htop".into(), Some(ep.id), true)
+        .unwrap();
+    for _ in 0..60 {
+        if recorded.lock().unwrap().len() >= 2
+            && orch.current_state().status == AgentStatus::Completed
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.len() >= 2);
+    assert!(reqs[1].body.contains("FOLLOW-UP CONTEXT"));
+    assert!(reqs[1].body.contains("Installed neofetch successfully."));
+}
+
+
 
 
 
