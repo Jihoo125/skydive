@@ -38,6 +38,8 @@ pub struct ApprovalRequestPayload {
     pub target_x: Option<i32>,
     pub target_y: Option<i32>,
     pub window_title: Option<String>,
+    #[serde(default)]
+    pub can_trust_window_for_session: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -46,6 +48,7 @@ pub enum ApprovalDecision {
     Approve,
     Deny { reason: Option<String> },
     ApproveAndPause,
+    ApproveForSession,
 }
 
 const SHELL_EXECUTABLES: &[&str] = &[
@@ -224,7 +227,9 @@ pub fn assess_action_full(
     // Sandboxed read-only filesystem inspection requires opt-in observation permission
     if matches!(
         action,
-        ResolvedAction::ListDirectory { .. } | ResolvedAction::ReadTextFile { .. }
+        ResolvedAction::ListDirectory { .. }
+            | ResolvedAction::ReadTextFile { .. }
+            | ResolvedAction::SearchInFiles { .. }
     ) {
         if !obs_perms.allow_filesystem_read {
             return SafetyAssessment {
@@ -361,7 +366,8 @@ pub fn assess_action_full(
         | ResolvedAction::AskUser { .. }
         | ResolvedAction::ClipboardRead { .. }
         | ResolvedAction::ListDirectory { .. }
-        | ResolvedAction::ReadTextFile { .. } => {}
+        | ResolvedAction::ReadTextFile { .. }
+        | ResolvedAction::SearchInFiles { .. } => {}
     }
 
     if !permitted {

@@ -20,6 +20,7 @@ import { CommandPalette, type PaletteCommand } from "@/components/CommandPalette
 import { DesktopVisualizer } from "@/components/DesktopVisualizer";
 import { SettingsModal, type SettingsTab } from "@/components/SettingsModal";
 import { WorkflowsModal } from "@/components/WorkflowsModal";
+import { playAttentionChime } from "@/utils/chimes";
 import { VoiceController, type VoiceState } from "@/voice/voiceEngine";
 import type {
   AgentStateSnapshot,
@@ -121,6 +122,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     highlight_ui_elements: true,
     show_cursor_annotations: true,
     reduce_motion: false,
+    play_attention_chimes: true,
   },
   privacy: {
     save_task_history: true,
@@ -153,6 +155,7 @@ export const App: React.FC = () => {
   const [events, setEvents] = useState<TaskEventRecord[]>([]);
   const [streamBuffer, setStreamBuffer] = useState("");
   const [observation, setObservation] = useState<DesktopObservation | null>(null);
+  const [observationHistory, setObservationHistory] = useState<DesktopObservation[]>([]);
   const [overlayState, setOverlayState] = useState<OverlayUpdatePayload | null>(null);
   const [sessions, setSessions] = useState<TaskSessionRecord[]>([]);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
@@ -192,6 +195,7 @@ export const App: React.FC = () => {
   const voiceStateRef = useRef(voiceState);
   voiceStateRef.current = voiceState;
   const lastSpokenSessionRef = useRef<string | null>(null);
+  const prevStatusRef = useRef<AgentStateSnapshot["status"]>("idle");
 
   const notify = useCallback((msg: string, kind: "info" | "success" | "error" = "info") => {
     setToast({ msg, kind });
@@ -288,7 +292,15 @@ export const App: React.FC = () => {
     const subscribe = async () => {
       try {
         const u1 = await api.onAgentState((st) => {
+          const prevStatus = prevStatusRef.current;
+          prevStatusRef.current = st.status;
           setAgentState(st);
+          if (st.status !== prevStatus && settingsRef.current.appearance.play_attention_chimes !== false) {
+            if (st.status === "awaiting_approval") playAttentionChime("approval");
+            else if (st.status === "awaiting_user_input") playAttentionChime("question");
+            else if (st.status === "completed") playAttentionChime("completed");
+            else if (st.status === "error") playAttentionChime("error");
+          }
           if (st.status === "completed" || st.status === "cancelled" || st.status === "error") {
             void refreshSessions();
           }
@@ -311,6 +323,7 @@ export const App: React.FC = () => {
         });
         const u4 = await api.onObservation((obs) => {
           setObservation(obs);
+          setObservationHistory((prev) => [...prev.slice(-9), obs]);
         });
         const u5 = await api.onOverlayUpdate((ov) => {
           setOverlayState(ov);
@@ -423,6 +436,7 @@ export const App: React.FC = () => {
   const launchTaskImmediate = async (prompt: string) => {
     setEvents([]);
     setStreamBuffer("");
+    setObservationHistory([]);
     try {
       await api.startAgentTask(prompt, activeEndpointId || null, continueContext);
       setInstruction("");
@@ -502,10 +516,38 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (cmd === "/clearqueue") {
+        setInstruction("");
+        await handleClearTaskQueue();
+        return;
+      }
+      if (cmd === "/memory") {
+        if (!arg) {
+          notify("Usage: /memory <local fact or preference to remember>", "info");
+          return;
+        }
+        try {
+          const now = new Date().toISOString();
+          await api.upsertMemory({
+            id: "",
+            category: "Preferences",
+            content: arg,
+            enabled: true,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+          });
+          setInstruction("");
+          notify("Saved local agent memory fact.", "success");
+        } catch (err) {
+          notify(formatError(err), "error");
+        }
+        return;
+      }
       if (cmd === "/help") {
         setInstruction("");
         notify(
-          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clear • Press Ctrl+P for Command Palette.",
+          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clearqueue, /memory <fact>, /clear • Press Ctrl+P for Command Palette.",
           "info"
         );
         return;
@@ -1150,6 +1192,19 @@ export const App: React.FC = () => {
                 >
                   Approve
                 </button>
+                {agentState.pending_approval.can_trust_window_for_session && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      void handleApprove(agentState.pending_approval!.id, {
+                        decision: "approve_for_session",
+                      })
+                    }
+                  >
+                    Trust Window
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
@@ -1258,6 +1313,7 @@ export const App: React.FC = () => {
 
             <DesktopVisualizer
               observation={observation}
+              observationHistory={observationHistory}
               overlayState={overlayState}
               monitors={monitors}
               settings={settings}

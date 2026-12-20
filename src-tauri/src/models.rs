@@ -319,6 +319,7 @@ pub struct AppearanceSettings {
     pub highlight_ui_elements: bool,
     pub show_cursor_annotations: bool,
     pub reduce_motion: bool,
+    pub play_attention_chimes: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -330,6 +331,7 @@ impl Default for AppearanceSettings {
             highlight_ui_elements: true,
             show_cursor_annotations: true,
             reduce_motion: false,
+            play_attention_chimes: true,
         }
     }
 }
@@ -523,6 +525,8 @@ pub struct SessionMetrics {
     pub model_calls: u32,
     #[serde(default)]
     pub last_model_latency_ms: u64,
+    #[serde(default)]
+    pub total_model_latency_ms: u64,
 }
 
 /// Persistent local user fact / preference stored in SQLite for agent memory (zero cloud sync).

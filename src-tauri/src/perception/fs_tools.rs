@@ -197,6 +197,119 @@ pub fn safe_read_text_file(
     }
 }
 
+const SKIP_SEARCH_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".next",
+];
+
+/// Performs a read-only recursive case-insensitive text search across plain-text workspace files.
+/// Strictly enforces sensitive-path blocks, allowed folder roots, binary rejection, and secret redaction.
+pub fn safe_search_in_files(
+    raw_path: &str,
+    query: &str,
+    max_results: Option<usize>,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(AppError::InvalidInput("Search query cannot be empty".into()));
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
+    let cap = max_results.unwrap_or(40).clamp(1, 60);
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical.clone(), 0)];
+    let mut visited_files = 0usize;
+    let mut matches: Vec<String> = Vec::new();
+
+    while let Some((curr, depth)) = stack.pop() {
+        if matches.len() >= cap || visited_files >= 500 {
+            break;
+        }
+        if is_sensitive_fs_path(&curr).is_some() {
+            continue;
+        }
+
+        if curr.is_file() {
+            visited_files += 1;
+            let Ok(meta) = std::fs::metadata(&curr) else {
+                continue;
+            };
+            if meta.len() > 256 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&curr) else {
+                continue;
+            };
+            if bytes.contains(&0u8) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let rel = curr
+                .strip_prefix(&canonical)
+                .ok()
+                .and_then(|p| {
+                    let s = p.to_string_lossy().to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                })
+                .unwrap_or_else(|| {
+                    curr.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| curr.display().to_string())
+                });
+
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&q_lower) {
+                    let safe_line: String = redact_secrets(line.trim()).chars().take(180).collect();
+                    matches.push(format!("{}:{}: {}", rel, idx + 1, safe_line));
+                    if matches.len() >= cap {
+                        break;
+                    }
+                }
+            }
+        } else if curr.is_dir() && depth < 6 {
+            let Ok(entries) = std::fs::read_dir(&curr) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name_l = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if p.is_dir() && SKIP_SEARCH_DIRS.contains(&name_l.as_str()) {
+                    continue;
+                }
+                if is_sensitive_fs_path(&p).is_some() {
+                    continue;
+                }
+                stack.push((p, depth + 1));
+            }
+        }
+    }
+
+    if matches.is_empty() {
+        Ok(format!(
+            "No matches for \"{}\" in {} ({} file(s) scanned)",
+            q,
+            canonical.display(),
+            visited_files
+        ))
+    } else {
+        Ok(format!(
+            "Found {} match(es) for \"{}\" in {}:\n{}",
+            matches.len(),
+            q,
+            canonical.display(),
+            matches.join("\n")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +368,38 @@ mod tests {
             std::slice::from_ref(&root_str)
         )
         .is_err());
+    }
+
+    #[test]
+    fn searches_workspace_files_recursively_skips_git_and_redacts_secrets() {
+        let dir = tempdir().unwrap();
+        let root_str = dir.path().to_string_lossy().to_string();
+
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+
+        std::fs::write(
+            dir.path().join("src").join("main.rs"),
+            "fn handleSubmit() {\n  // token=sk-live-1234567890abcdef1234\n}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".git").join("config"), "handleSubmit inside git").unwrap();
+        std::fs::write(dir.path().join(".env"), "handleSubmit=sk-live-secret999999999").unwrap();
+
+        let hits = safe_search_in_files(&root_str, "handlesubmit", Some(20), &[root_str.clone()])
+            .unwrap();
+        assert!(hits.contains("main.rs:1:"));
+        assert!(!hits.contains(".git"));
+        assert!(!hits.contains(".env"));
+
+        let secret_hits = safe_search_in_files(
+            &root_str,
+            "token=",
+            Some(20),
+            std::slice::from_ref(&root_str),
+        )
+        .unwrap();
+        assert!(secret_hits.contains("[REDACTED"));
+        assert!(!secret_hits.contains("sk-live-1234567890abcdef1234"));
     }
 }

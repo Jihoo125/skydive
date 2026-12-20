@@ -12,7 +12,7 @@ use crate::models::{
     TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
-use crate::perception::fs_tools::{safe_list_directory, safe_read_text_file};
+use crate::perception::fs_tools::{safe_list_directory, safe_read_text_file, safe_search_in_files};
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
 use crate::safety::{
@@ -24,7 +24,7 @@ use crate::vault::CredentialVault;
 use async_trait::async_trait;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -812,6 +812,7 @@ impl TaskOrchestrator {
 
         let mut action_history: Vec<String> = Vec::new();
         let mut session_secrets: Vec<String> = Vec::new();
+        let mut trusted_windows_for_session: HashSet<String> = HashSet::new();
         let mut previous_hash: Option<String> = None;
         let mut unchanged_streak = 0u32;
         let mut active_endpoint_id = endpoint_id.clone();
@@ -921,6 +922,7 @@ impl TaskOrchestrator {
                         target_x: None,
                         target_y: None,
                         window_title: obs.active_window.as_ref().map(|w| w.title.clone()),
+                        can_trust_window_for_session: false,
                     };
                     self.update_state(|s| {
                         s.status = AgentStatus::AwaitingApproval;
@@ -938,7 +940,9 @@ impl TaskOrchestrator {
                             });
                             return Err(AppError::DeniedByUser(msg));
                         }
-                        ApprovalDecision::Approve | ApprovalDecision::ApproveAndPause => {
+                        ApprovalDecision::Approve
+                        | ApprovalDecision::ApproveAndPause
+                        | ApprovalDecision::ApproveForSession => {
                             if matches!(decision, ApprovalDecision::ApproveAndPause) {
                                 pause.pause();
                             }
@@ -1196,12 +1200,14 @@ impl TaskOrchestrator {
                         s.metrics.total_tokens += tt;
                         s.metrics.model_calls += 1;
                         s.metrics.last_model_latency_ms = call_latency_ms;
+                        s.metrics.total_model_latency_ms += call_latency_ms;
                         s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                     });
                 } else {
                     self.update_state(|s| {
                         s.metrics.model_calls += 1;
                         s.metrics.last_model_latency_ms = call_latency_ms;
+                        s.metrics.total_model_latency_ms += call_latency_ms;
                         s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                     });
                 }
@@ -1492,7 +1498,33 @@ impl TaskOrchestrator {
                         );
                     }
 
-                    if assessment.requires_approval {
+                    let active_window_trust_key = obs.active_window.as_ref().map(|w| {
+                        format!(
+                            "{}|{}",
+                            w.process_name.to_ascii_lowercase(),
+                            w.title.to_ascii_lowercase()
+                        )
+                    });
+                    let can_trust_window_for_session = assessment.requires_approval
+                        && assessment.risk_level != RiskLevel::High
+                        && !settings.execution.require_confirmation_for_all_actions
+                        && active_window_trust_key.is_some();
+                    let auto_trusted = can_trust_window_for_session
+                        && active_window_trust_key
+                            .as_ref()
+                            .map(|k| trusted_windows_for_session.contains(k))
+                            .unwrap_or(false);
+
+                    if auto_trusted {
+                        self.record_event(
+                            &session_id,
+                            "info",
+                            format!("Auto-approved (trusted window): {}", safe_action_label),
+                            "Allowed under session-scoped window trust (non-destructive action).",
+                            Some(assessment.risk_level),
+                            save_history,
+                        );
+                    } else if assessment.requires_approval {
                         let approval_id = uuid::Uuid::new_v4().to_string();
                         let rx = self.approval_gate.create_request(&approval_id);
                         let target_pt = resolved.target_point();
@@ -1509,6 +1541,7 @@ impl TaskOrchestrator {
                             target_x: target_pt.map(|p| p.0),
                             target_y: target_pt.map(|p| p.1),
                             window_title: obs.active_window.as_ref().map(|w| w.title.clone()),
+                            can_trust_window_for_session,
                         };
 
                         self.record_event(
@@ -1561,6 +1594,30 @@ impl TaskOrchestrator {
                                     Some(assessment.risk_level),
                                     save_history,
                                 );
+                            }
+                            ApprovalDecision::ApproveForSession => {
+                                if can_trust_window_for_session {
+                                    if let Some(k) = active_window_trust_key.clone() {
+                                        trusted_windows_for_session.insert(k);
+                                    }
+                                    self.record_event(
+                                        &session_id,
+                                        "approval_granted",
+                                        format!("Approved & trusted window: {}", resolved.label()),
+                                        "Trusted non-destructive actions in this window for the current session only (High-risk actions still require confirmation).",
+                                        Some(assessment.risk_level),
+                                        save_history,
+                                    );
+                                } else {
+                                    self.record_event(
+                                        &session_id,
+                                        "approval_granted",
+                                        format!("Approved: {}", resolved.label()),
+                                        "Approved single action (High-risk actions cannot be auto-trusted).",
+                                        Some(assessment.risk_level),
+                                        save_history,
+                                    );
+                                }
                             }
                             ApprovalDecision::ApproveAndPause => {
                                 self.record_event(
@@ -1649,6 +1706,34 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_read_only_denied".into(),
                                         detail: format!("File read failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::SearchInFiles {
+                                path,
+                                query,
+                                max_results,
+                                ..
+                            } => {
+                                let target = path.clone();
+                                let q = query.clone();
+                                let cap = *max_results;
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_search_in_files(&target, &q, cap, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(hits)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: hits,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("File search failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),

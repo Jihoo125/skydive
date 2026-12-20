@@ -260,6 +260,19 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                   >
                     Approve Action
                   </button>
+                  {approval.can_trust_window_for_session && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Trust non-destructive actions in this window for the remainder of this task (High-risk actions still ask confirmation)"
+                      onClick={() => {
+                        onApprove(approval.id, { decision: "approve_for_session" });
+                        setDenyReason("");
+                      }}
+                    >
+                      Trust Window (Session)
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -441,10 +454,16 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                     {(agentState.metrics.model_calls ?? 0) > 0 && (
                       <span
                         className="badge badge-neutral"
-                        title="Model calls completed and most recent response latency"
+                        title="Model calls completed, average latency, and most recent response latency"
                       >
                         {agentState.metrics.model_calls} call(s) •{" "}
-                        {((agentState.metrics.last_model_latency_ms ?? 0) / 1000).toFixed(2)}s last
+                        {agentState.metrics.total_model_latency_ms
+                          ? `avg ${(
+                              agentState.metrics.total_model_latency_ms /
+                              Math.max(1, agentState.metrics.model_calls!) /
+                              1000
+                            ).toFixed(2)}s`
+                          : `${((agentState.metrics.last_model_latency_ms ?? 0) / 1000).toFixed(2)}s last`}
                       </span>
                     )}
                     {agentState.metrics.sensitive_regions_blurred > 0 && (

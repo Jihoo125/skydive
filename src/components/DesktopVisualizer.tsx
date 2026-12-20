@@ -26,6 +26,7 @@ import type {
 
 interface DesktopVisualizerProps {
   observation: DesktopObservation | null;
+  observationHistory?: DesktopObservation[];
   overlayState: OverlayUpdatePayload | null;
   monitors?: MonitorInfo[];
   settings: AppSettings;
@@ -40,6 +41,7 @@ interface DesktopVisualizerProps {
 
 export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   observation,
+  observationHistory = [],
   overlayState,
   monitors = [],
   settings,
@@ -57,9 +59,15 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
   const [inspectFilter, setInspectFilter] = useState("");
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
 
-  const shot = observation?.screenshot ?? null;
-  const elements = observation?.ui_elements ?? [];
+  const displayedObs =
+    historyIndex !== null && observationHistory[historyIndex]
+      ? observationHistory[historyIndex]
+      : observation;
+
+  const shot = displayedObs?.screenshot ?? null;
+  const elements = displayedObs?.ui_elements ?? [];
   const filterNorm = inspectFilter.trim().toLowerCase();
   const filteredElements = filterNorm
     ? elements.filter(
@@ -71,12 +79,12 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
       )
     : elements;
   const filteredWindows = filterNorm
-    ? (observation?.visible_windows ?? []).filter(
+    ? (displayedObs?.visible_windows ?? []).filter(
         (w) =>
           w.title.toLowerCase().includes(filterNorm) ||
           w.process_name.toLowerCase().includes(filterNorm)
       )
-    : observation?.visible_windows ?? [];
+    : displayedObs?.visible_windows ?? [];
 
   const handleDownloadScreenshot = () => {
     if (!shot || privacyBlur) return;
@@ -86,10 +94,10 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
     a.download = `open-skydive-capture-${Date.now()}.${ext}`;
     a.click();
   };
-  const sensitiveRegions = observation?.sensitive_regions ?? [];
+  const sensitiveRegions = displayedObs?.sensitive_regions ?? [];
   const privacyBlur = Boolean(settings.privacy.privacy_blur_mode);
   const availableMonitors =
-    monitors.length > 0 ? monitors : observation?.monitors ?? [];
+    monitors.length > 0 ? monitors : displayedObs?.monitors ?? [];
   const monitorSelectValue = settings.capture.capture_all_monitors
     ? "__all__"
     : settings.capture.target_monitor_id ?? "";
@@ -213,7 +221,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
       </div>
 
       <div className="panel-body">
-        {observation?.blocked_window_detected && (
+        {displayedObs?.blocked_window_detected && (
           <div className="approval-card" style={{ padding: 10 }}>
             <div className="approval-title">
               <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -223,7 +231,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
             </div>
             <div style={{ fontSize: 12.5 }}>
               Screen capture withheld for sensitive window:{" "}
-              <strong>{observation.blocked_window_detected}</strong>
+              <strong>{displayedObs.blocked_window_detected}</strong>
             </div>
           </div>
         )}
@@ -395,13 +403,56 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
           </div>
         )}
 
+        {/* Step Frame Filmstrip Scrubber (Replay recent observed frames) */}
+        {observationHistory.length > 1 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              flexWrap: "wrap",
+              padding: "4px 6px",
+              borderRadius: 8,
+              background: "var(--bg-input)",
+              border: "1px solid var(--border-subtle)",
+            }}
+            aria-label="Observed step frames filmstrip"
+          >
+            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)", marginRight: 2 }}>
+              Frames:
+            </span>
+            <button
+              type="button"
+              className={`tab-btn ${historyIndex === null ? "active" : ""}`}
+              onClick={() => setHistoryIndex(null)}
+            >
+              Live
+            </button>
+            {observationHistory.map((frameObs, idx) => (
+              <button
+                key={`${frameObs.captured_at}-${idx}`}
+                type="button"
+                className={`tab-btn ${historyIndex === idx ? "active" : ""}`}
+                title={
+                  frameObs.active_window
+                    ? `Frame ${idx + 1}: ${frameObs.active_window.title}`
+                    : `Frame ${idx + 1}`
+                }
+                onClick={() => setHistoryIndex(idx)}
+              >
+                #{idx + 1}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* Metadata Strip */}
         <div className="preview-toolbar">
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            {observation?.active_window && (
-              <span className="badge badge-neutral" title={observation.active_window.title}>
-                Window: {observation.active_window.title.slice(0, 34)}
-                {observation.active_window.title.length > 34 ? "…" : ""}
+            {displayedObs?.active_window && (
+              <span className="badge badge-neutral" title={displayedObs.active_window.title}>
+                Window: {displayedObs.active_window.title.slice(0, 34)}
+                {displayedObs.active_window.title.length > 34 ? "…" : ""}
               </span>
             )}
             {shot && (
@@ -409,12 +460,12 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
                 {shot.encoded_width}×{shot.encoded_height} ({Math.round(shot.byte_size / 1024)} KB)
               </span>
             )}
-            {(observation?.som_annotated_count ?? 0) > 0 && (
+            {(displayedObs?.som_annotated_count ?? 0) > 0 && (
               <span
                 className="badge badge-purple"
                 title="Set-of-Mark numbered visual element tags painted directly onto the vision frame"
               >
-                SoM: {observation!.som_annotated_count} tags
+                SoM: {displayedObs!.som_annotated_count} tags
               </span>
             )}
             {sensitiveRegions.length > 0 && (
@@ -445,20 +496,20 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
               onClick={() => setInspectTab("ocr")}
             >
               <FileText size={11} style={{ verticalAlign: "-1px", marginRight: 3 }} />
-              OCR ({observation?.ocr?.lines.length ?? 0})
+              OCR ({displayedObs?.ocr?.lines.length ?? 0})
             </button>
             <button
               type="button"
               className={`tab-btn ${inspectTab === "windows" ? "active" : ""}`}
               onClick={() => setInspectTab("windows")}
             >
-              Windows ({observation?.visible_windows.length ?? 0})
+              Windows ({displayedObs?.visible_windows.length ?? 0})
             </button>
           </div>
         </div>
 
         {/* Semantic Perception Inspector */}
-        {observation && (
+        {displayedObs && (
           <div style={{ position: "relative" }}>
             <Search
               size={12}
@@ -555,12 +606,12 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
 
         {inspectTab === "ocr" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {observation?.ocr?.available && observation.ocr.full_text && onCopyOcrText && (
+            {displayedObs?.ocr?.available && displayedObs.ocr.full_text && onCopyOcrText && (
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
                 <button
                   type="button"
                   className="btn btn-sm btn-ghost"
-                  onClick={() => onCopyOcrText(observation.ocr!.full_text)}
+                  onClick={() => onCopyOcrText(displayedObs.ocr!.full_text)}
                   title="Copy recognized OCR text to clipboard"
                 >
                   <Copy size={12} /> Copy OCR Text
@@ -571,14 +622,14 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
               className={`stream-box ${privacyBlur ? "privacy-blur-text" : ""}`}
               style={{ maxHeight: 135 }}
             >
-              {observation?.ocr?.available
+              {displayedObs?.ocr?.available
                 ? filterNorm
-                  ? observation.ocr.lines
+                  ? displayedObs.ocr.lines
                       .filter((l) => l.text.toLowerCase().includes(filterNorm))
                       .map((l) => l.text)
                       .join("\n") || "(No OCR lines match your filter)"
-                  : observation.ocr.full_text || "(No text recognized on screen)"
-                : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
+                  : displayedObs.ocr.full_text || "(No text recognized on screen)"
+                : displayedObs?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
             </div>
           </div>
         )}

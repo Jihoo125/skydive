@@ -1435,4 +1435,195 @@ describe("Open Skydive Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /Copy OCR Text/i }));
     expect(onCopyOcr).toHaveBeenCalledWith("Hello OCR World");
   });
+
+  it("supports Trust Window (Session) approval, Step Filmstrip scrubber, and /memory slash command", async () => {
+    const { DesktopVisualizer } = await import("@/components/DesktopVisualizer");
+    const onApprove = vi.fn();
+
+    render(
+      <ActivityPanel
+        agentState={{
+          session_id: "s-trust",
+          status: "awaiting_approval",
+          instruction: "Type in Terminal",
+          endpoint_id: "ep-1",
+          model_id: "m",
+          step_number: 1,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: null,
+          final_message: null,
+          pending_approval: {
+            id: "a-trust-1",
+            session_id: "s-trust",
+            action_label: "Type echo hello",
+            action_detail: "{}",
+            risk_level: "medium",
+            reasons: ["Sensitive window"],
+            target_x: null,
+            target_y: null,
+            window_title: "Windows Terminal",
+            can_trust_window_for_session: true,
+          },
+          pending_question: null,
+          error_message: null,
+          paused: false,
+        }}
+        events={[]}
+        streamBuffer=""
+        sessions={[]}
+        onApprove={onApprove}
+        onReplyToQuestion={vi.fn()}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Trust Window \(Session\)/i }));
+    expect(onApprove).toHaveBeenCalledWith("a-trust-1", { decision: "approve_for_session" });
+
+    const mkObs = (title: string) => ({
+      captured_at: new Date().toISOString(),
+      monitors: [],
+      active_window: {
+        hwnd: 1,
+        title,
+        class_name: "C",
+        process_id: 1,
+        process_name: "app.exe",
+        x: 0,
+        y: 0,
+        width: 800,
+        height: 600,
+        is_foreground: true,
+        is_minimized: false,
+      },
+      visible_windows: [],
+      screenshot: null,
+      ui_elements: [],
+      ocr: null,
+      blocked_window_detected: null,
+      changed_since_previous: true,
+    });
+
+    const obs1 = mkObs("Step One Window");
+    const obs2 = mkObs("Step Two Live Window");
+    render(
+      <DesktopVisualizer
+        observation={obs2}
+        observationHistory={[obs1, obs2]}
+        overlayState={null}
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+            play_attention_chimes: true,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+          },
+        }}
+        capturing={false}
+        onCaptureNow={vi.fn()}
+        onToggleOverlaySetting={vi.fn()}
+        onToggleHighlightSetting={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/Window: Step Two Live Window/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^#1$/i }));
+    expect(screen.getByText(/Window: Step One Window/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Live$/i }));
+    expect(screen.getByText(/Window: Step Two Live Window/i)).toBeInTheDocument();
+
+    // Test /memory slash command saves local fact directly via upsert_memory
+    render(<App />);
+    const cmdInput = await screen.findByLabelText("Desktop agent instruction");
+    fireEvent.change(cmdInput, { target: { value: "/memory My repos live in D:\\Code" } });
+    fireEvent.keyDown(cmdInput, { key: "Enter" });
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "upsert_memory",
+        expect.objectContaining({
+          memory: expect.objectContaining({ content: "My repos live in D:\\Code" }),
+        })
+      );
+    });
+  });
 });

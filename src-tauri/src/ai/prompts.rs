@@ -24,6 +24,7 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "clipboard_read", "description": "Read current Windows clipboard text" },
     { "type": "list_directory", "path": "C:\\Users\\Me\\Documents", "description": "List files in a folder (read-only, requires workspace file read permission)" },
     { "type": "read_text_file", "path": "C:\\Users\\Me\\Documents\\README.md", "description": "Read a plain-text file (read-only, secret-redacted)" },
+    { "type": "search_in_files", "path": "C:\\Users\\Me\\Projects", "query": "handleSubmit", "max_results": 30, "description": "Search plain-text files recursively (read-only, secret-redacted)" },
     { "type": "hotkey", "keys": ["Ctrl", "L"], "description": "Focus address bar" },
     { "type": "key_press", "key": "Enter", "description": "Confirm" },
     { "type": "scroll", "x": 640, "y": 400, "delta_x": 0, "delta_y": -360, "description": "Scroll down" },

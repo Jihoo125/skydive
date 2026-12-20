@@ -2490,6 +2490,143 @@ async fn test_wait_for_change_returns_early_on_screen_update_and_tracks_model_la
     assert!(events.iter().any(|e| e.detail.contains("Screen updated after")));
 }
 
+#[tokio::test]
+async fn test_approve_for_session_trusts_non_destructive_window_but_still_gates_high_risk() {
+    let (base_url, _) = spawn_mock_server(|_req, idx| {
+        let plan = match idx {
+            // Step 1: Medium risk (typing without Enter in Windows Terminal) -> prompt & ApproveForSession
+            0 => serde_json::json!({
+                "reasoning_summary": "Typing command draft",
+                "plan_steps": ["Draft command", "Append flags", "Submit"],
+                "goal_status": "in_progress",
+                "actions": [{ "type": "type_text", "text": "echo hi", "press_enter": false, "description": "Type echo hi" }]
+            }),
+            // Step 2: Medium risk in SAME trusted window -> auto-approved without prompting!
+            1 => serde_json::json!({
+                "reasoning_summary": "Appending text in already-trusted window",
+                "plan_steps": ["Append flags", "Submit"],
+                "goal_status": "in_progress",
+                "actions": [{ "type": "type_text", "text": " there", "press_enter": false, "description": "Append there" }]
+            }),
+            // Step 3: High risk (press_enter=true inside terminal) -> MUST STILL prompt even though window is trusted!
+            2 => serde_json::json!({
+                "reasoning_summary": "Submitting terminal command",
+                "plan_steps": ["Submit"],
+                "goal_status": "in_progress",
+                "actions": [{ "type": "type_text", "text": "!", "press_enter": true, "description": "Submit command" }]
+            }),
+            _ => serde_json::json!({
+                "reasoning_summary": "Respected denial on high-risk submit",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Typed draft safely and stopped before executing.",
+                "actions": []
+            }),
+        };
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "trust-mock",
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.agent.action_settle_delay_ms = 20;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Trust Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "trust-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Windows Terminal"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+
+    let sid = orch
+        .start_task("Draft echo command in terminal".into(), Some(ep.id))
+        .unwrap();
+
+    // 1. Wait for Step 1 approval -> must allow session trust -> send ApproveForSession
+    let mut first_appr = None;
+    for _ in 0..80 {
+        if let Some(req) = orch.current_state().pending_approval {
+            assert!(
+                req.can_trust_window_for_session,
+                "Non-destructive Medium-risk window approval must support session trust"
+            );
+            first_appr = Some(req.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    orch.submit_approval(
+        &first_appr.expect("expected Step 1 approval"),
+        ApprovalDecision::ApproveForSession,
+    )
+    .unwrap();
+
+    // 2. Step 2 auto-approves cleanly, then Step 3 (High-risk Enter in Terminal) MUST prompt with can_trust_window_for_session=false!
+    let mut high_risk_appr = None;
+    for _ in 0..100 {
+        let st = orch.current_state();
+        if st.step_number == 3 {
+            if let Some(req) = st.pending_approval {
+                assert!(
+                    !req.can_trust_window_for_session,
+                    "High-risk action must NEVER allow session window trust"
+                );
+                high_risk_appr = Some(req.id);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    orch.submit_approval(
+        &high_risk_appr.expect("expected Step 3 High-risk approval"),
+        ApprovalDecision::Deny {
+            reason: Some("Do not execute".into()),
+        },
+    )
+    .unwrap();
+
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(completed);
+    // Step 1 + Step 2 executed (2 actions); Step 3 was denied!
+    assert_eq!(mock_inter.take_executed().len(), 2);
+    let events = db.list_session_events(&sid).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.title.contains("Auto-approved (trusted window)")));
+}
+
 
 
 

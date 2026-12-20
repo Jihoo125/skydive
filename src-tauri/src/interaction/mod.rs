@@ -93,6 +93,12 @@ pub enum ResolvedAction {
         max_bytes: Option<usize>,
         label: String,
     },
+    SearchInFiles {
+        path: String,
+        query: String,
+        max_results: Option<usize>,
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -151,6 +157,7 @@ impl ResolvedAction {
             | ResolvedAction::ClipboardRead { label, .. }
             | ResolvedAction::ListDirectory { label, .. }
             | ResolvedAction::ReadTextFile { label, .. }
+            | ResolvedAction::SearchInFiles { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -336,6 +343,24 @@ pub fn resolve_proposed_action(
             Ok(ResolvedAction::ReadTextFile {
                 path: path.trim().to_string(),
                 max_bytes: *max_bytes,
+                label,
+            })
+        }
+        ProposedAction::SearchInFiles {
+            path,
+            query,
+            max_results,
+            ..
+        } => {
+            if path.trim().is_empty() || query.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "search_in_files requires both path and query".into(),
+                ));
+            }
+            Ok(ResolvedAction::SearchInFiles {
+                path: path.trim().to_string(),
+                query: query.trim().to_string(),
+                max_results: *max_results,
                 label,
             })
         }
@@ -695,6 +720,26 @@ impl InteractionBackend for Win32InteractionBackend {
                 Ok(ActionExecutionReport {
                     method: "fs_read_only".into(),
                     detail: content,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::SearchInFiles {
+                path,
+                query,
+                max_results,
+                ..
+            } => {
+                let target = path.clone();
+                let q = query.clone();
+                let cap = *max_results;
+                let hits = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_search_in_files(&target, &q, cap, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: hits,
                     target_point: None,
                 })
             }

@@ -1328,6 +1328,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ["show_desktop_overlay", "Desktop HUD Overlay", "Show click-through target reticles and status pill on your desktop while running."],
                     ["highlight_ui_elements", "Highlight Detected UI Elements", "Draw subtle outlines around semantic Windows UI Automation controls."],
                     ["show_cursor_annotations", "Show Cursor Target Annotations", "Animate crosshair and click ripples on interaction targets."],
+                    ["play_attention_chimes", "Play Soft Attention Sound Chimes", "Play a subtle audio chime when confirmation, user reply, or task completion occurs."],
                     ["compact_mode", "Compact Layout", "Tighter padding for smaller screens or side-by-side workflows."],
                     ["reduce_motion", "Reduce Motion", "Minimize animations and transitions."],
                   ] as const
@@ -1339,7 +1340,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                     <input
                       type="checkbox"
-                      checked={draft.appearance[key]}
+                      checked={
+                        key === "play_attention_chimes"
+                          ? draft.appearance.play_attention_chimes !== false
+                          : Boolean(draft.appearance[key])
+                      }
                       onChange={(e) =>
                         void commitSettings({
                           ...draft,

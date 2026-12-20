@@ -95,6 +95,14 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    SearchInFiles {
+        path: String,
+        query: String,
+        #[serde(default)]
+        max_results: Option<usize>,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -287,6 +295,18 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Read text file '{}'", path)
+                }
+            }
+            ProposedAction::SearchInFiles {
+                path,
+                query,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Search '{}' in '{}'", query, path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {

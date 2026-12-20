@@ -136,6 +136,7 @@ export interface AppearanceSettings {
   highlight_ui_elements: boolean;
   show_cursor_annotations: boolean;
   reduce_motion: boolean;
+  play_attention_chimes?: boolean;
 }
 
 export interface PrivacySettings {
@@ -284,11 +285,13 @@ export interface ApprovalRequestPayload {
   target_x: number | null;
   target_y: number | null;
   window_title: string | null;
+  can_trust_window_for_session?: boolean;
 }
 
 export type ApprovalDecision =
   | { decision: "approve" }
   | { decision: "approve_and_pause" }
+  | { decision: "approve_for_session" }
   | { decision: "deny"; reason?: string };
 
 export interface VaultEntryMetadata {
@@ -363,6 +366,7 @@ export interface SessionMetrics {
   sensitive_regions_blurred: number;
   model_calls?: number;
   last_model_latency_ms?: number;
+  total_model_latency_ms?: number;
 }
 
 export interface UserQuestionPayload {
