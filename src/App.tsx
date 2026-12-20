@@ -1248,6 +1248,7 @@ export const App: React.FC = () => {
                 setInstruction(instr);
                 document.getElementById("skydive-command-input")?.focus();
               }}
+              onRetryTask={(instr) => void launchTaskImmediate(instr)}
               onSaveAsWorkflow={(instr) => void handleSaveAsWorkflow(instr)}
               onDeleteSession={(sid) => void handleDeleteSession(sid)}
               onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
@@ -1276,6 +1277,7 @@ export const App: React.FC = () => {
               onInsertElementIntoPrompt={(snippet) =>
                 setInstruction((prev) => (prev.trim() ? `${prev.trim()} ${snippet}` : snippet))
               }
+              onCopyOcrText={(txt) => void handleCopyResult(txt)}
               onToggleOverlaySetting={(enabled) =>
                 void handleSaveSettings({
                   ...settings,

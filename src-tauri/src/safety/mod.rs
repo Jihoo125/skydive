@@ -250,6 +250,7 @@ pub fn assess_action_full(
     if matches!(
         action,
         ResolvedAction::Wait { .. }
+            | ResolvedAction::WaitForChange { .. }
             | ResolvedAction::AskUser { .. }
             | ResolvedAction::ClipboardRead { .. }
     ) {
@@ -356,6 +357,7 @@ pub fn assess_action_full(
             }
         }
         ResolvedAction::Wait { .. }
+        | ResolvedAction::WaitForChange { .. }
         | ResolvedAction::AskUser { .. }
         | ResolvedAction::ClipboardRead { .. }
         | ResolvedAction::ListDirectory { .. }

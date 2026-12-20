@@ -361,6 +361,8 @@ export interface SessionMetrics {
   coordinate_actions: number;
   approvals_requested: number;
   sensitive_regions_blurred: number;
+  model_calls?: number;
+  last_model_latency_ms?: number;
 }
 
 export interface UserQuestionPayload {

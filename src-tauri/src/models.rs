@@ -519,6 +519,10 @@ pub struct SessionMetrics {
     pub coordinate_actions: u32,
     pub approvals_requested: u32,
     pub sensitive_regions_blurred: u32,
+    #[serde(default)]
+    pub model_calls: u32,
+    #[serde(default)]
+    pub last_model_latency_ms: u64,
 }
 
 /// Persistent local user fact / preference stored in SQLite for agent memory (zero cloud sync).

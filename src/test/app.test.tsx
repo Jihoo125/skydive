@@ -1219,4 +1219,220 @@ describe("Open Skydive Frontend", () => {
       );
     });
   });
+
+  it("inspects approval JSON payload, filters live timeline, retries error tasks, and opens DesktopVisualizer lightbox", async () => {
+    const { DesktopVisualizer } = await import("@/components/DesktopVisualizer");
+    const onRetry = vi.fn();
+    const onCopyOcr = vi.fn();
+
+    render(
+      <ActivityPanel
+        agentState={{
+          session_id: "s-err",
+          status: "error",
+          instruction: "Open Docs",
+          endpoint_id: "ep-1",
+          model_id: "m",
+          step_number: 1,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: null,
+          final_message: null,
+          pending_approval: {
+            id: "a-inspect",
+            session_id: "s-err",
+            action_label: "Open URL https://docs.python.org",
+            action_detail: JSON.stringify({ type: "open_url", url: "https://docs.python.org" }),
+            risk_level: "medium",
+            reasons: ["Opening URL requires confirmation"],
+            target_x: null,
+            target_y: null,
+            window_title: "Desktop",
+          },
+          pending_question: null,
+          error_message: "Network timeout",
+          paused: false,
+        }}
+        events={[
+          {
+            id: "ev-act",
+            session_id: "s-err",
+            kind: "action",
+            title: "Click Search",
+            detail: "Clicked e1",
+            risk_level: "low",
+            timestamp: new Date().toISOString(),
+          },
+          {
+            id: "ev-warn",
+            session_id: "s-err",
+            kind: "warning",
+            title: "Slow response",
+            detail: "Retrying request",
+            risk_level: "medium",
+            timestamp: new Date().toISOString(),
+          },
+        ]}
+        streamBuffer=""
+        sessions={[]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={vi.fn()}
+        onRetryTask={onRetry}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+
+    // Inspect Approval Payload JSON
+    fireEvent.click(screen.getByRole("button", { name: /Inspect Action Payload/i }));
+    expect(screen.getByLabelText("Approval action payload")).toHaveTextContent(
+      "https://docs.python.org"
+    );
+
+    // Filter live timeline to Warnings & Errors only
+    fireEvent.click(screen.getByRole("button", { name: /Warnings & Errors/i }));
+    expect(screen.getByText("Slow response")).toBeInTheDocument();
+    expect(screen.queryByText("Click Search")).not.toBeInTheDocument();
+
+    // 1-click Retry Task on Error card
+    fireEvent.click(screen.getByRole("button", { name: /Retry Task/i }));
+    expect(onRetry).toHaveBeenCalledWith("Open Docs");
+
+    // DesktopVisualizer Fullscreen Lightbox & OCR copy
+    render(
+      <DesktopVisualizer
+        observation={{
+          captured_at: new Date().toISOString(),
+          monitors: [],
+          active_window: null,
+          visible_windows: [],
+          screenshot: {
+            monitor_id: "m1",
+            origin_x: 0,
+            origin_y: 0,
+            physical_width: 1920,
+            physical_height: 1080,
+            encoded_width: 960,
+            encoded_height: 540,
+            mime_type: "image/png",
+            base64_data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+            byte_size: 68,
+            perceptual_hash: "0000",
+            captured_at: new Date().toISOString(),
+          },
+          ui_elements: [],
+          ocr: {
+            available: true,
+            language: "en-US",
+            full_text: "Hello OCR World",
+            lines: [{ text: "Hello OCR World", x: 10, y: 10, width: 100, height: 20 }],
+            note: null,
+          },
+          som_annotated_count: 5,
+          blocked_window_detected: null,
+          changed_since_previous: true,
+        }}
+        overlayState={null}
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+          },
+        }}
+        capturing={false}
+        onCaptureNow={vi.fn()}
+        onCopyOcrText={onCopyOcr}
+        onToggleOverlaySetting={vi.fn()}
+        onToggleHighlightSetting={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText(/SoM: 5 tags/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Expand preview/i }));
+    expect(screen.getByRole("dialog", { name: /Expanded Desktop Preview/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Close expanded preview/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /OCR \(1\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Copy OCR Text/i }));
+    expect(onCopyOcr).toHaveBeenCalledWith("Hello OCR World");
+  });
 });

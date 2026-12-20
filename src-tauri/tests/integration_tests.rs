@@ -2361,6 +2361,135 @@ async fn test_sandboxed_filesystem_tools_in_agent_loop() {
     );
 }
 
+struct ChangingMockPerception {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl PerceptionProvider for ChangingMockPerception {
+    async fn observe(
+        &self,
+        _capture_settings: CaptureSettings,
+        _obs_perms: ObservationPermissions,
+        _max_dim_override: Option<u32>,
+        _previous_hash: Option<String>,
+        _include_ocr: bool,
+    ) -> AppResult<DesktopObservation> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut obs = mock_observation(vec![], "Installer");
+        // First observation = initial frame, second poll = unchanged, third poll = changed!
+        obs.changed_since_previous = n >= 2;
+        if let Some(shot) = obs.screenshot.as_mut() {
+            shot.perceptual_hash = if n >= 2 {
+                "fedcba9876543210".into()
+            } else {
+                "0123456789abcdef".into()
+            };
+        }
+        Ok(obs)
+    }
+}
+
+#[tokio::test]
+async fn test_wait_for_change_returns_early_on_screen_update_and_tracks_model_latency() {
+    let (base_url, _) = spawn_mock_server(|_req, idx| {
+        if idx == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Waiting for installer dialog to appear",
+                "plan_steps": ["Wait for screen update", "Finish"],
+                "goal_status": "in_progress",
+                "actions": [
+                    {
+                        "type": "wait_for_change",
+                        "timeout_ms": 8000,
+                        "poll_interval_ms": 150,
+                        "description": "Wait for screen change"
+                    }
+                ]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "wait-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Screen updated cleanly",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Detected update early.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "wait-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.agent.action_settle_delay_ms = 20;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Wait Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "wait-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(ChangingMockPerception {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    let started = std::time::Instant::now();
+    let sid = orch
+        .start_task("Wait for dialog".into(), Some(ep.id))
+        .unwrap();
+
+    let mut completed = false;
+    for _ in 0..100 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed);
+    // Must exit early (well under the 8000ms timeout)
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "wait_for_change must return early as soon as screen updates"
+    );
+
+    let st = orch.current_state();
+    assert_eq!(st.metrics.model_calls, 2);
+
+    let events = db.list_session_events(&sid).unwrap();
+    assert!(events.iter().any(|e| e.detail.contains("Screen updated after")));
+}
+
 
 
 

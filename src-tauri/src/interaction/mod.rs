@@ -127,6 +127,11 @@ pub enum ResolvedAction {
         duration_ms: u64,
         label: String,
     },
+    WaitForChange {
+        timeout_ms: u64,
+        poll_interval_ms: u64,
+        label: String,
+    },
     AskUser {
         question: String,
         options: Vec<String>,
@@ -153,6 +158,7 @@ impl ResolvedAction {
             | ResolvedAction::OpenUrl { label, .. }
             | ResolvedAction::LaunchApp { label, .. }
             | ResolvedAction::Wait { label, .. }
+            | ResolvedAction::WaitForChange { label, .. }
             | ResolvedAction::AskUser { label, .. } => label,
         }
     }
@@ -414,6 +420,15 @@ pub fn resolve_proposed_action(
         }
         ProposedAction::Wait { duration_ms, .. } => Ok(ResolvedAction::Wait {
             duration_ms: (*duration_ms).clamp(50, 15_000),
+            label,
+        }),
+        ProposedAction::WaitForChange {
+            timeout_ms,
+            poll_interval_ms,
+            ..
+        } => Ok(ResolvedAction::WaitForChange {
+            timeout_ms: (*timeout_ms).clamp(300, 15_000),
+            poll_interval_ms: (*poll_interval_ms).clamp(150, 2_000),
             label,
         }),
         ProposedAction::AskUser {
@@ -784,6 +799,11 @@ impl InteractionBackend for Win32InteractionBackend {
                     target_point: None,
                 })
             }
+            ResolvedAction::WaitForChange { timeout_ms, .. } => Ok(ActionExecutionReport {
+                method: "wait_for_change".into(),
+                detail: format!("Waited for screen update (timeout {}ms)", timeout_ms),
+                target_point: None,
+            }),
             ResolvedAction::AskUser { question, .. } => Ok(ActionExecutionReport {
                 method: "ask_user".into(),
                 detail: question.clone(),

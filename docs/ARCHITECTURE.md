@@ -41,18 +41,18 @@ flowchart TB
 
 | # | Module | Responsibility |
 |---|---|---|
-| 1 | `src/` (Frontend) | Floating command bar, Activity & Reasoning panel, live Desktop Perception canvas, Endpoint Manager, 9-tab Settings workspace, transparent HUD overlay, Dark/Light Fluent themes. |
-| 2 | `ai/mod.rs` | `AiProviderAdapter` trait, `EndpointManager` CRUD, validation, redacted import/export, connection & synthetic-PNG vision probes. |
-| 3 | `ai/chat_completions.rs` & `ai/responses_api.rs` | Explicit wire-protocol adapters for OpenAI Chat Completions (`/chat/completions`) and OpenAI Responses API (`/responses`), including SSE streaming and vision/non-vision message adaptation. |
+| 1 | `src/` (Frontend) | Floating command bar with `/slash` commands, `Ctrl+P` Command Palette, Activity & Reasoning panel with live filters & approval payload inspection, Desktop Perception canvas & fullscreen lightbox, Endpoint Manager, Memory & Vault managers, 11-tab Settings workspace, transparent HUD overlay with step progress bar, Dark/Light Fluent themes. |
+| 2 | `ai/mod.rs` | `AiProviderAdapter` trait, `EndpointManager` CRUD, validation, redacted import/export, live `/models` discovery, local Ollama/LM Studio/vLLM scanner, connection & synthetic-PNG vision probes. |
+| 3 | `ai/{chat_completions,responses_api,anthropic,gemini}.rs` | Explicit wire-protocol adapters for OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini APIs, including SSE streaming and vision/non-vision adaptation. |
 | 4 | `ai/client.rs` | `reqwest` HTTP client with custom auth headers, custom headers, configurable timeouts, retry with exponential backoff, secret-redacted error extraction, and `CancellationToken` abort. |
-| 5 | `perception/capture.rs` | Per-monitor high-DPI enumeration (`EnumDisplayMonitors`, `GetDpiForMonitor`), Win32 GDI `BitBlt`/`GetDIBits` screen capture, configurable resize/JPEG/PNG encoding, coordinate mapping, and 64-bit dHash change detection. |
-| 6 | `perception/windows_info.rs` | Visible non-cloaked top-level window enumeration, foreground window inspection, process resolution, and window focus switching. |
-| 7 | `perception/uia.rs` & `perception/ocr.rs` | Breadth-first Windows UI Automation (`IUIAutomation`) element tree inspection with password redaction, UIA `InvokePattern`/`ValuePattern` execution, and native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`). |
-| 8 | `interaction/` | `InteractionBackend` trait (`Win32InteractionBackend` + `MockInteractionBackend`), coordinate resolution (preferring semantic UIA element centers), smooth eased Win32 `SendInput` mouse & Unicode keyboard control. |
-| 9 | `safety/mod.rs` | Hard observation/execution permission enforcement, action risk classifier, shell executable blocklist, prompt-injection detector, `PauseController`, and async `ApprovalGate`. |
-| 10 | `agent/mod.rs` | `TaskOrchestrator` implementing the 8-step observe → plan → validate → approve → execute → settle → observe → evaluate loop with streaming deltas and instant cancellation. |
+| 5 | `perception/capture.rs` & `perception/som.rs` | Per-monitor high-DPI enumeration, Win32 GDI screen capture, sensitive-region pixel blur, pure-Rust Set-of-Mark (SoM) `[e1]` visual grounding tags (strictly skipping sensitive areas), coordinate mapping, and 64-bit dHash change detection. |
+| 6 | `perception/windows_info.rs` & `perception/fs_tools.rs` | Visible window enumeration, focus switching, Win32 window snapping/maximize/minimize/close, and opt-in sandboxed read-only workspace folder/file inspection with secret redaction and hard sensitive-path blocks. |
+| 7 | `perception/uia.rs` & `perception/ocr.rs` | Breadth-first Windows UI Automation (`IUIAutomation`) tree inspection with password redaction, UIA `InvokePattern`/`ValuePattern` execution, and native Windows 10/11 WinRT OCR (`Windows.Media.Ocr`). |
+| 8 | `interaction/` | `InteractionBackend` trait (`Win32InteractionBackend` + `MockInteractionBackend`), coordinate resolution (UIA centers first), smooth Win32 `SendInput` single/double/triple-click, clipboard read/write, strict HTTP(S) `ShellExecuteW` URL launcher, and corner failsafe check. |
+| 9 | `safety/mod.rs` | Observation/execution permission separation, optional Window Scope Allowlist guard, risk classifier, shell executable blocklist, prompt-injection detector, `PauseController`, and async `ApprovalGate`. |
+| 10 | `agent/mod.rs` | `TaskOrchestrator` with observe → plan → validate → approve → execute → settle loop, Dry-Run mode, Step-by-Step / `Step Once` debugging, live mid-run guidance, fallback endpoint auto-failover, sequential Multi-Task Queue, `wait_for_change` perceptual polling, and dynamic System Tray status updates. |
 | 11 | `voice/mod.rs` + `src/voice/voiceEngine.ts` | Microphone enumeration, Web Audio level meter, Push-to-Talk & VAD WAV recording, Browser Speech / custom `/audio/transcriptions` STT, Windows Speech / custom `/audio/speech` TTS, and immediate interruption. |
-| 12 | `storage/` & `logging/` | Bundled SQLite database (`endpoints`, `settings`, `task_sessions`, `task_events`), `CredentialStore` (`WindowsCredentialStore` + DPAPI helpers + `MemoryCredentialStore`), and secret-redacting ring-buffer + file diagnostics logger. |
+| 12 | `storage/`, `vault/`, & `logging/` | Bundled SQLite database (`endpoints`, `settings`, `task_sessions`, `task_events`, `workflows`, `vault_entries`, `agent_memories`) with automatic history retention pruning, `CredentialStore` (`WindowsCredentialStore` + DPAPI + `MemoryCredentialStore`), encrypted Credential Vault, and secret-redacting ring-buffer + file diagnostics logger. |
 
 ## Execution Cycle
 

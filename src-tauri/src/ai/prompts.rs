@@ -33,7 +33,8 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "window_action", "operation": "maximize" | "minimize" | "restore" | "snap_left" | "snap_right" | "close", "title_contains": "Chrome", "description": "Snap Chrome to the left half" },
     { "type": "open_url", "url": "https://docs.python.org", "description": "Open Python docs in default browser" },
     { "type": "launch_app", "executable": "notepad.exe", "args": [], "description": "Open Notepad" },
-    { "type": "wait", "duration_ms": 1000, "description": "Wait for page to load" },
+    { "type": "wait", "duration_ms": 1000, "description": "Wait for a fixed duration" },
+    { "type": "wait_for_change", "timeout_ms": 6000, "poll_interval_ms": 400, "description": "Wait until the screen visually updates (returns early as soon as UI changes)" },
     { "type": "ask_user", "question": "Which folder should I use?", "options": ["Documents", "Desktop"], "description": "Request clarification" }
   ]
 }

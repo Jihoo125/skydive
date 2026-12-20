@@ -195,6 +195,31 @@ impl TauriEventSink {
 impl AgentEventSink for TauriEventSink {
     fn emit_state(&self, state: &AgentStateSnapshot) {
         let _ = self.app.emit("agent://state", state);
+        if let Some(tray) = self.app.tray_by_id("open-skydive-tray") {
+            let tip = match state.status {
+                AgentStatus::Idle => "Open Skydive — Ready".to_string(),
+                AgentStatus::Observing | AgentStatus::Thinking | AgentStatus::Executing => {
+                    format!(
+                        "Open Skydive — Running Step {}/{}",
+                        state.step_number, state.max_steps
+                    )
+                }
+                AgentStatus::Paused => format!(
+                    "Open Skydive — Paused at Step {}/{}",
+                    state.step_number, state.max_steps
+                ),
+                AgentStatus::AwaitingApproval => {
+                    "Open Skydive — Action Confirmation Required!".to_string()
+                }
+                AgentStatus::AwaitingUserInput => {
+                    "Open Skydive — Clarification Needed".to_string()
+                }
+                AgentStatus::Completed => "Open Skydive — Task Completed".to_string(),
+                AgentStatus::Cancelled => "Open Skydive — Stopped".to_string(),
+                AgentStatus::Error => "Open Skydive — Attention Needed (Error)".to_string(),
+            };
+            let _ = tray.set_tooltip(Some(tip));
+        }
     }
 
     fn emit_stream(&self, delta: &StreamDeltaPayload) {
@@ -1101,6 +1126,7 @@ impl TaskOrchestrator {
                     }) as DeltaCallback
                 });
 
+                let model_call_started = Instant::now();
                 let ai_resp = match self
                     .endpoints
                     .complete(Some(&endpoint.id), &ai_req, delta_cb.clone(), &cancel)
@@ -1159,6 +1185,7 @@ impl TaskOrchestrator {
                     Err(e) => return Err(e),
                 };
 
+                let call_latency_ms = model_call_started.elapsed().as_millis() as u64;
                 if let Some(u) = &ai_resp.usage {
                     let pt = u.prompt_tokens.unwrap_or(0);
                     let ct = u.completion_tokens.unwrap_or(0);
@@ -1167,10 +1194,14 @@ impl TaskOrchestrator {
                         s.metrics.prompt_tokens += pt;
                         s.metrics.completion_tokens += ct;
                         s.metrics.total_tokens += tt;
+                        s.metrics.model_calls += 1;
+                        s.metrics.last_model_latency_ms = call_latency_ms;
                         s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                     });
                 } else {
                     self.update_state(|s| {
+                        s.metrics.model_calls += 1;
+                        s.metrics.last_model_latency_ms = call_latency_ms;
                         s.metrics.elapsed_ms = task_started.elapsed().as_millis() as u64;
                     });
                 }
@@ -1621,6 +1652,63 @@ impl TaskOrchestrator {
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::WaitForChange {
+                                timeout_ms,
+                                poll_interval_ms,
+                                ..
+                            } => {
+                                let wait_start = Instant::now();
+                                let base_hash = previous_hash.clone();
+                                let mut detected_change = false;
+                                let mut polls = 0u32;
+                                while wait_start.elapsed().as_millis() < (*timeout_ms as u128) {
+                                    tokio::select! {
+                                        _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                                        _ = tokio::time::sleep(Duration::from_millis(*poll_interval_ms)) => {}
+                                    }
+                                    if settings.agent.corner_failsafe_enabled
+                                        && self.interaction.is_failsafe_triggered()
+                                    {
+                                        return Err(AppError::Cancelled);
+                                    }
+                                    polls += 1;
+                                    if let Ok(poll_obs) = self
+                                        .perception
+                                        .observe(
+                                            settings.capture.clone(),
+                                            settings.observation.clone(),
+                                            endpoint.capabilities.image_max_dimension,
+                                            base_hash.clone(),
+                                            false,
+                                        )
+                                        .await
+                                    {
+                                        if poll_obs.changed_since_previous {
+                                            detected_change = true;
+                                            if let Some(shot) = &poll_obs.screenshot {
+                                                previous_hash = Some(shot.perceptual_hash.clone());
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                let elapsed = wait_start.elapsed().as_millis() as u64;
+                                ActionExecutionReport {
+                                    method: "wait_for_change".into(),
+                                    detail: if detected_change {
+                                        format!(
+                                            "Screen updated after {}ms ({} poll(s))",
+                                            elapsed, polls
+                                        )
+                                    } else {
+                                        format!(
+                                            "No visual change detected after {}ms timeout ({} poll(s))",
+                                            elapsed, polls
+                                        )
+                                    },
+                                    target_point: None,
                                 }
                             }
                             _ => {

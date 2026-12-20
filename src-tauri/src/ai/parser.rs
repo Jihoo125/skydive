@@ -144,6 +144,14 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    WaitForChange {
+        #[serde(default = "default_wait_change_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_wait_change_poll_ms")]
+        poll_interval_ms: u64,
+        #[serde(default)]
+        description: String,
+    },
     AskUser {
         question: String,
         #[serde(default)]
@@ -159,6 +167,14 @@ fn default_left_button() -> String {
 
 fn default_wait_ms() -> u64 {
     800
+}
+
+fn default_wait_change_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_wait_change_poll_ms() -> u64 {
+    400
 }
 
 fn default_true() -> bool {
@@ -351,6 +367,17 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Wait {}ms", duration_ms)
+                }
+            }
+            ProposedAction::WaitForChange {
+                timeout_ms,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Wait up to {}ms for screen update", timeout_ms)
                 }
             }
             ProposedAction::AskUser { question, .. } => format!("Ask user: {}", question),

@@ -62,10 +62,12 @@ Open Skydive never assumes an endpoint supports both OpenAI protocols. Select th
 - **Custom HTTP Headers:** Use **Add Header** for headers like `HTTP-Referer`, `X-Title`, or `X-Organization-Id`.
 - **Custom Model Parameters:** Enter any JSON object (e.g. `{"seed": 42, "top_p": 0.9}`) to merge directly into every outgoing request body.
 
-## Testing & Capability Detection
+## Testing, Model Discovery & Failover
 
+- **Fetch Models:** Click **Fetch Models** on any saved endpoint to query its `/models` route (supports OpenAI, OpenAI-compatible, Anthropic, and Gemini schemas) and pick a Model ID directly from the dropdown.
 - **Test Connection:** Sends a tiny minimal request using the configured protocol, verifies HTTP status & JSON response schema, and reports round-trip latency.
 - **Test Vision Support:** Generates a compact 64×64 PNG probe image in memory and sends a multimodal request using your configured protocol to verify whether the endpoint accepts image inputs.
+- **Automatic Fallback Endpoint Failover:** Configure a backup endpoint in **Settings → General & Agent** so Open Skydive automatically switches over if your primary provider returns an error or rate-limit mid-task.
 
 ## Exporting & Importing Endpoints Safely
 

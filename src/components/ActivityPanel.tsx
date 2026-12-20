@@ -5,6 +5,7 @@ import {
   BookmarkPlus,
   CheckCircle2,
   Clock,
+  Code2,
   Copy,
   Download,
   Eye,
@@ -15,6 +16,7 @@ import {
   KeyRound,
   Lock,
   Play,
+  RotateCcw,
   Search,
   ShieldAlert,
   Sparkles,
@@ -41,6 +43,7 @@ interface ActivityPanelProps {
   onExportJson?: (sessionId: string) => void;
   onCopyResult?: (text: string) => void;
   onRerunInstruction?: (instruction: string) => void;
+  onRetryTask?: (instruction: string) => void;
   onSaveAsWorkflow?: (instruction: string) => void;
   onDeleteSession?: (sessionId: string) => void;
   onSelectHistorySession: (sessionId: string) => void;
@@ -94,6 +97,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   onExportJson,
   onCopyResult,
   onRerunInstruction,
+  onRetryTask,
   onSaveAsWorkflow,
   onDeleteSession,
   onSelectHistorySession,
@@ -101,6 +105,8 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   historyEvents,
 }) => {
   const [tab, setTab] = useState<"live" | "history">("live");
+  const [liveFilter, setLiveFilter] = useState<"all" | "actions" | "reasoning" | "alerts">("all");
+  const [showApprovalPayload, setShowApprovalPayload] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyStatusFilter, setHistoryStatusFilter] = useState("all");
   const [denyReason, setDenyReason] = useState("");
@@ -121,6 +127,19 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
 
   const approval = agentState.pending_approval;
   const question = agentState.pending_question;
+
+  const filteredLiveEvents = events.filter((ev) => {
+    if (liveFilter === "all") return true;
+    if (liveFilter === "actions") return ev.kind === "action";
+    if (liveFilter === "reasoning") return ev.kind === "reasoning";
+    return ["warning", "error", "approval_requested", "approval_denied", "cancelled"].includes(
+      ev.kind
+    );
+  });
+
+  useEffect(() => {
+    setShowApprovalPayload(false);
+  }, [approval?.id]);
 
   useEffect(() => {
     if (question) {
@@ -193,6 +212,34 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                       <li key={i}>{r}</li>
                     ))}
                   </ul>
+                )}
+
+                {approval.action_detail && (
+                  <div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setShowApprovalPayload((p) => !p)}
+                    >
+                      <Code2 size={12} />{" "}
+                      {showApprovalPayload ? "Hide Action Payload" : "Inspect Action Payload"}
+                    </button>
+                    {showApprovalPayload && (
+                      <pre
+                        className="stream-box"
+                        aria-label="Approval action payload"
+                        style={{ marginTop: 6, maxHeight: 120, whiteSpace: "pre-wrap" }}
+                      >
+                        {(() => {
+                          try {
+                            return JSON.stringify(JSON.parse(approval.action_detail), null, 2);
+                          } catch {
+                            return approval.action_detail;
+                          }
+                        })()}
+                      </pre>
+                    )}
+                  </div>
                 )}
 
                 <input
@@ -391,6 +438,15 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                         Tokens: {agentState.metrics.total_tokens.toLocaleString()} ({agentState.metrics.prompt_tokens.toLocaleString()} in / {agentState.metrics.completion_tokens.toLocaleString()} out)
                       </span>
                     )}
+                    {(agentState.metrics.model_calls ?? 0) > 0 && (
+                      <span
+                        className="badge badge-neutral"
+                        title="Model calls completed and most recent response latency"
+                      >
+                        {agentState.metrics.model_calls} call(s) •{" "}
+                        {((agentState.metrics.last_model_latency_ms ?? 0) / 1000).toFixed(2)}s last
+                      </span>
+                    )}
                     {agentState.metrics.sensitive_regions_blurred > 0 && (
                       <span className="badge badge-warning">
                         Blurred Regions: {agentState.metrics.sensitive_regions_blurred}
@@ -491,7 +547,18 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
               <div className="event-item kind-error">
                 <XCircle size={16} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 2 }} />
                 <div className="event-content">
-                  <div className="event-title">Execution Stopped</div>
+                  <div className="event-head">
+                    <div className="event-title">Execution Stopped</div>
+                    {onRetryTask && agentState.instruction && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onRetryTask(agentState.instruction!)}
+                      >
+                        <RotateCcw size={12} /> Retry Task
+                      </button>
+                    )}
+                  </div>
                   <div className="event-detail" style={{ color: "var(--text-primary)" }}>
                     {agentState.error_message}
                   </div>
@@ -512,28 +579,55 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                 <div>No actions yet. Enter an instruction above or press the mic to begin.</div>
               </div>
             ) : (
-              <div className="event-list">
-                {events.map((ev) => (
-                  <div key={ev.id} className={`event-item kind-${ev.kind}`}>
-                    {eventIcon(ev.kind)}
-                    <div className="event-content">
-                      <div className="event-head">
-                        <span className="event-title">{ev.title}</span>
-                        <span className="event-time">{formatTime(ev.timestamp)}</span>
-                      </div>
-                      <div
-                        className={`event-detail ${
-                          privacyBlurMode && ev.kind !== "instruction" && ev.kind !== "completed"
-                            ? "privacy-blur-text"
-                            : ""
-                        }`}
-                      >
-                        {ev.detail}
-                      </div>
+              <>
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                  {(
+                    [
+                      ["all", `All (${events.length})`],
+                      ["actions", "Actions"],
+                      ["reasoning", "Reasoning"],
+                      ["alerts", "Warnings & Errors"],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`tab-btn ${liveFilter === key ? "active" : ""}`}
+                      onClick={() => setLiveFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="event-list">
+                  {filteredLiveEvents.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", padding: 10 }}>
+                      No events match this filter.
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ) : (
+                    filteredLiveEvents.map((ev) => (
+                      <div key={ev.id} className={`event-item kind-${ev.kind}`}>
+                        {eventIcon(ev.kind)}
+                        <div className="event-content">
+                          <div className="event-head">
+                            <span className="event-title">{ev.title}</span>
+                            <span className="event-time">{formatTime(ev.timestamp)}</span>
+                          </div>
+                          <div
+                            className={`event-detail ${
+                              privacyBlurMode && ev.kind !== "instruction" && ev.kind !== "completed"
+                                ? "privacy-blur-text"
+                                : ""
+                            }`}
+                          >
+                            {ev.detail}
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
             )}
           </>
         ) : (

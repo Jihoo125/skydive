@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   Camera,
+  Copy,
   Crosshair,
   Download,
   Eye,
@@ -9,9 +10,11 @@ import {
   Layers,
   Loader2,
   Lock,
+  Maximize2,
   Monitor,
   Search,
   ShieldAlert,
+  X,
 } from "lucide-react";
 import type {
   AppSettings,
@@ -30,6 +33,7 @@ interface DesktopVisualizerProps {
   onCaptureNow: (withOcr: boolean) => void;
   onSelectMonitor?: (monitorValue: string) => void;
   onInsertElementIntoPrompt?: (snippet: string) => void;
+  onCopyOcrText?: (text: string) => void;
   onToggleOverlaySetting: (enabled: boolean) => void;
   onToggleHighlightSetting: (enabled: boolean) => void;
 }
@@ -43,6 +47,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   onCaptureNow,
   onSelectMonitor,
   onInsertElementIntoPrompt,
+  onCopyOcrText,
   onToggleOverlaySetting,
   onToggleHighlightSetting,
 }) => {
@@ -51,6 +56,7 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
   const [pickedCoord, setPickedCoord] = useState<{ x: number; y: number } | null>(null);
   const [inspectTab, setInspectTab] = useState<"elements" | "ocr" | "windows">("elements");
   const [inspectFilter, setInspectFilter] = useState("");
+  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   const shot = observation?.screenshot ?? null;
   const elements = observation?.ui_elements ?? [];
@@ -177,20 +183,31 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
             <span>Inspect Now</span>
           </button>
           {shot && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={handleDownloadScreenshot}
-              disabled={privacyBlur}
-              title={
-                privacyBlur
-                  ? "Disabled while Privacy Blur Mode is active"
-                  : "Download current captured frame (with sensitive regions blurred)"
-              }
-              aria-label="Download screenshot"
-            >
-              <Download size={13} />
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setLightboxOpen(true)}
+                title="Expand desktop preview into fullscreen inspection lightbox"
+                aria-label="Expand preview"
+              >
+                <Maximize2 size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={handleDownloadScreenshot}
+                disabled={privacyBlur}
+                title={
+                  privacyBlur
+                    ? "Disabled while Privacy Blur Mode is active"
+                    : "Download current captured frame (with sensitive regions blurred)"
+                }
+                aria-label="Download screenshot"
+              >
+                <Download size={13} />
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -537,18 +554,32 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
         )}
 
         {inspectTab === "ocr" && (
-          <div
-            className={`stream-box ${privacyBlur ? "privacy-blur-text" : ""}`}
-            style={{ maxHeight: 135 }}
-          >
-            {observation?.ocr?.available
-              ? filterNorm
-                ? observation.ocr.lines
-                    .filter((l) => l.text.toLowerCase().includes(filterNorm))
-                    .map((l) => l.text)
-                    .join("\n") || "(No OCR lines match your filter)"
-                : observation.ocr.full_text || "(No text recognized on screen)"
-              : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {observation?.ocr?.available && observation.ocr.full_text && onCopyOcrText && (
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => onCopyOcrText(observation.ocr!.full_text)}
+                  title="Copy recognized OCR text to clipboard"
+                >
+                  <Copy size={12} /> Copy OCR Text
+                </button>
+              </div>
+            )}
+            <div
+              className={`stream-box ${privacyBlur ? "privacy-blur-text" : ""}`}
+              style={{ maxHeight: 135 }}
+            >
+              {observation?.ocr?.available
+                ? filterNorm
+                  ? observation.ocr.lines
+                      .filter((l) => l.text.toLowerCase().includes(filterNorm))
+                      .map((l) => l.text)
+                      .join("\n") || "(No OCR lines match your filter)"
+                  : observation.ocr.full_text || "(No text recognized on screen)"
+                : observation?.ocr?.note ?? "Run Inspect Now to perform native Windows OCR."}
+            </div>
           </div>
         )}
 
@@ -578,6 +609,78 @@ export const DesktopVisualizer: React.FC<DesktopVisualizerProps> = ({
           </div>
         )}
       </div>
+
+      {/* Fullscreen Desktop Preview Lightbox */}
+      {lightboxOpen && shot && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Expanded Desktop Preview"
+          onClick={() => setLightboxOpen(false)}
+        >
+          <div
+            className="modal-shell"
+            style={{ width: "min(96vw, 1360px)", height: "min(92vh, 880px)" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650 }}>
+                <Monitor size={15} style={{ color: "var(--accent)" }} />
+                <span>
+                  Expanded Desktop Preview ({shot.physical_width}×{shot.physical_height})
+                </span>
+                {pickedCoord && (
+                  <span className="badge badge-warning">
+                    Picked: ({pickedCoord.x}, {pickedCoord.y})
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                {pickedCoord && onInsertElementIntoPrompt && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      onInsertElementIntoPrompt(
+                        `at desktop coordinates (${pickedCoord.x}, ${pickedCoord.y})`
+                      );
+                      setLightboxOpen(false);
+                    }}
+                  >
+                    Insert Coords
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-icon btn-ghost"
+                  onClick={() => setLightboxOpen(false)}
+                  aria-label="Close expanded preview"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <div style={{ flex: 1, padding: 12, display: "flex", minHeight: 0 }}>
+              <div className="preview-stage" style={{ flex: 1, aspectRatio: "auto" }}>
+                <img
+                  className={`preview-img ${privacyBlur ? "privacy-blur-img" : ""}`}
+                  src={`data:${shot.mime_type};base64,${shot.base64_data}`}
+                  alt="Expanded observed desktop frame"
+                  style={{ cursor: "crosshair" }}
+                  onClick={handlePreviewClick}
+                />
+                {privacyBlur && (
+                  <div className="preview-privacy-banner">
+                    <EyeOff size={24} />
+                    <span>Privacy Blur Mode Active</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 };
