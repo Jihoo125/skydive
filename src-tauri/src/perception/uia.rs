@@ -1,5 +1,8 @@
-use crate::error::{AppError, AppResult};
+#[cfg(windows)]
+use crate::error::AppError;
+use crate::error::AppResult;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
