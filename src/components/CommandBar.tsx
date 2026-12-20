@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Compass,
   FlaskConical,
@@ -31,6 +31,7 @@ interface CommandBarProps {
   settings: AppSettings;
   hasEndpoint: boolean;
   workflows: WorkflowRecord[];
+  recentInstructions?: string[];
   miniMode?: boolean;
   continueContext?: boolean;
   onContinueContextChange?: (val: boolean) => void;
@@ -102,6 +103,7 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   settings,
   hasEndpoint,
   workflows,
+  recentInstructions = [],
   miniMode = false,
   continueContext = false,
   onContinueContextChange,
@@ -125,14 +127,41 @@ export const CommandBar: React.FC<CommandBarProps> = ({
   const isPtt = settings.voice.input_mode === "push_to_talk";
   const pinnedWorkflows = workflows.filter((w) => w.pinned).slice(0, 5);
   const metrics = agentState.metrics;
+  const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const [draftBeforeHistory, setDraftBeforeHistory] = useState<string>("");
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      setHistoryIdx(-1);
       if (isRunning && onInjectGuidance && instruction.trim()) {
         onInjectGuidance();
       } else if (!isRunning && instruction.trim()) {
         onSubmit();
+      }
+      return;
+    }
+
+    if (!isRunning && recentInstructions.length > 0 && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+      const target = e.currentTarget;
+      const singleLine = !instruction.includes("\n");
+      const atStart = target.selectionStart === 0 && target.selectionEnd === 0;
+      const atEnd =
+        target.selectionStart === instruction.length &&
+        target.selectionEnd === instruction.length;
+      if (e.key === "ArrowUp" && (e.altKey || instruction === "" || (singleLine && atStart))) {
+        e.preventDefault();
+        if (historyIdx === -1) {
+          setDraftBeforeHistory(instruction);
+        }
+        const nextIdx = Math.min(recentInstructions.length - 1, historyIdx + 1);
+        setHistoryIdx(nextIdx);
+        onInstructionChange(recentInstructions[nextIdx]);
+      } else if (e.key === "ArrowDown" && historyIdx >= 0 && (e.altKey || (singleLine && atEnd))) {
+        e.preventDefault();
+        const nextIdx = historyIdx - 1;
+        setHistoryIdx(nextIdx);
+        onInstructionChange(nextIdx < 0 ? draftBeforeHistory : recentInstructions[nextIdx]);
       }
     }
   };
@@ -155,7 +184,10 @@ export const CommandBar: React.FC<CommandBarProps> = ({
               : "Configure an AI endpoint in Settings to get started, or draft your instruction here…"
           }
           value={interimTranscript ? `${instruction}${instruction ? " " : ""}${interimTranscript}` : instruction}
-          onChange={(e) => onInstructionChange(e.target.value)}
+          onChange={(e) => {
+            setHistoryIdx(-1);
+            onInstructionChange(e.target.value);
+          }}
           onKeyDown={handleKeyDown}
           aria-label="Desktop agent instruction"
         />

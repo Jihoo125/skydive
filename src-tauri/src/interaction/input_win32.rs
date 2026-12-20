@@ -214,7 +214,7 @@ pub async fn click_mouse(
     x: i32,
     y: i32,
     button: MouseButton,
-    double_click: bool,
+    click_count: u8,
     smooth: bool,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
@@ -230,7 +230,7 @@ pub async fn click_mouse(
         MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
 
-    let count = if double_click { 2 } else { 1 };
+    let count = click_count.clamp(1, 3);
     for i in 0..count {
         if cancel.is_cancelled() {
             return Err(AppError::Cancelled);
@@ -259,7 +259,7 @@ pub async fn click_mouse(
     _x: i32,
     _y: i32,
     _button: MouseButton,
-    _double_click: bool,
+    _click_count: u8,
     _smooth: bool,
     _cancel: &CancellationToken,
 ) -> AppResult<()> {

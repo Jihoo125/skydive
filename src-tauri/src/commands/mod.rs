@@ -91,7 +91,47 @@ pub fn save_settings(
         let _ = register_global_shortcuts(&app, &settings);
     }
 
+    // Apply history retention limit immediately if reduced
+    if settings.privacy.max_history_sessions < prev.privacy.max_history_sessions {
+        let _ = state.db.prune_sessions(settings.privacy.max_history_sessions);
+    }
+
     state.logger.info("settings", "Application settings updated");
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn export_settings_json(state: State<'_, AppState>) -> AppResult<String> {
+    let mut settings = state.db.load_settings()?;
+    settings.voice.has_voice_api_key = false;
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "exported_at": Utc::now().to_rfc3339(),
+        "note": "API keys and Credential Vault secrets are never stored in settings and are excluded from backups.",
+        "settings": settings
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+#[tauri::command]
+pub fn import_settings_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bundle_json: String,
+) -> AppResult<AppSettings> {
+    let val: serde_json::Value = serde_json::from_str(&bundle_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid settings backup JSON: {}", e)))?;
+    let settings_val = val.get("settings").cloned().unwrap_or(val);
+    let mut settings: AppSettings = serde_json::from_value(settings_val)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid settings structure: {}", e)))?;
+    state.db.save_settings(&settings)?;
+    let _ = register_global_shortcuts(&app, &settings);
+    let _ = state.db.prune_sessions(settings.privacy.max_history_sessions);
+    settings.voice.has_voice_api_key = state.voice.has_voice_api_key();
+    state
+        .logger
+        .info("settings", "Imported settings from JSON backup");
     Ok(settings)
 }
 
@@ -170,6 +210,18 @@ pub async fn test_endpoint_vision(
 ) -> AppResult<EndpointTestResult> {
     let cancel = CancellationToken::new();
     state.endpoints.test_vision(&endpoint_id, &cancel).await
+}
+
+#[tauri::command]
+pub async fn fetch_endpoint_models(
+    state: State<'_, AppState>,
+    endpoint_id: String,
+) -> AppResult<Vec<String>> {
+    let cancel = CancellationToken::new();
+    state
+        .endpoints
+        .fetch_remote_models(&endpoint_id, &cancel)
+        .await
 }
 
 #[tauri::command]

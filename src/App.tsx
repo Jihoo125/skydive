@@ -71,6 +71,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     require_confirmation_for_sensitive_windows: true,
     require_confirmation_for_form_submit: true,
     require_confirmation_for_file_deletion: true,
+    allowed_window_patterns: [],
   },
   capture: {
     target_monitor_id: null,
@@ -134,6 +135,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     step_by_step_mode: false,
     corner_failsafe_enabled: true,
     custom_instructions: "",
+    fallback_endpoint_id: null,
   },
 };
 
@@ -617,6 +619,37 @@ export const App: React.FC = () => {
 
   const activeEndpoint = endpoints.find((e) => e.id === activeEndpointId) ?? null;
 
+  const recentInstructions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const s of sessions) {
+      const clean = s.instruction.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        list.push(clean);
+      }
+      if (list.length >= 25) break;
+    }
+    return list;
+  }, [sessions]);
+
+  const handleRunParameterizedInstruction = async (
+    resolvedPrompt: string,
+    workflowEndpointId: string | null
+  ) => {
+    setEvents([]);
+    setStreamBuffer("");
+    try {
+      await api.startAgentTask(
+        resolvedPrompt,
+        workflowEndpointId || activeEndpointId || null,
+        false
+      );
+    } catch (err) {
+      notify(formatError(err), "error");
+    }
+  };
+
   return (
     <div
       className={`app-shell ${settings.appearance.compact_mode ? "compact" : ""} ${
@@ -784,6 +817,7 @@ export const App: React.FC = () => {
           settings={settings}
           hasEndpoint={endpoints.length > 0}
           workflows={workflows}
+          recentInstructions={recentInstructions}
           miniMode={miniMode}
           continueContext={continueContext}
           onContinueContextChange={setContinueContext}
@@ -978,6 +1012,9 @@ export const App: React.FC = () => {
         onClose={() => setWorkflowsOpen(false)}
         onRefresh={refreshWorkflows}
         onRunWorkflow={(wf) => void handleRunWorkflow(wf)}
+        onRunCustomInstruction={(prompt, epId) =>
+          void handleRunParameterizedInstruction(prompt, epId)
+        }
         onNotify={notify}
       />
 

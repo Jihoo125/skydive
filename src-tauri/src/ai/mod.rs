@@ -8,7 +8,9 @@ pub mod responses_api;
 
 use crate::ai::anthropic::AnthropicMessagesAdapter;
 use crate::ai::chat_completions::ChatCompletionsAdapter;
-use crate::ai::client::{build_endpoint_url, is_sensitive_header_name};
+use crate::ai::client::{
+    build_endpoint_url, build_headers, extract_error_message, is_sensitive_header_name,
+};
 use crate::ai::gemini::GeminiAdapter;
 use crate::ai::responses_api::ResponsesApiAdapter;
 use crate::error::{AppError, AppResult};
@@ -137,6 +139,7 @@ pub trait AiProviderAdapter: Send + Sync {
 pub struct EndpointManager {
     db: Database,
     credentials: Arc<dyn CredentialStore>,
+    http_client: reqwest::Client,
     adapters: Arc<HashMap<ApiProtocol, Arc<dyn AiProviderAdapter>>>,
     logger: DiagnosticLogger,
 }
@@ -148,7 +151,7 @@ impl EndpointManager {
         logger: DiagnosticLogger,
     ) -> Self {
         let http_client = reqwest::Client::builder()
-            .user_agent("OpenSkydive/0.1.0")
+            .user_agent(concat!("OpenSkydive/", env!("CARGO_PKG_VERSION")))
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
@@ -168,12 +171,13 @@ impl EndpointManager {
         );
         adapters.insert(
             ApiProtocol::GeminiGenerateContent,
-            Arc::new(GeminiAdapter::new(http_client)),
+            Arc::new(GeminiAdapter::new(http_client.clone())),
         );
 
         Self {
             db,
             credentials,
+            http_client,
             adapters: Arc::new(adapters),
             logger,
         }
@@ -401,6 +405,93 @@ impl EndpointManager {
         adapter
             .complete(&endpoint, api_key.as_deref(), request, on_delta, cancel)
             .await
+    }
+
+    /// Queries the endpoint's `/models` discovery route (OpenAI, OpenAI-compatible, Anthropic, Gemini)
+    /// and returns a sorted, deduplicated list of available model IDs.
+    pub async fn fetch_remote_models(
+        &self,
+        endpoint_id: &str,
+        cancel: &CancellationToken,
+    ) -> AppResult<Vec<String>> {
+        let endpoint = self.get_endpoint(endpoint_id)?;
+        let api_key = self
+            .credentials
+            .get_secret(&Self::cred_key(&endpoint.id))?;
+        let url = build_endpoint_url(&endpoint.base_url, "/models")?;
+        let headers = build_headers(&endpoint, api_key.as_deref())?;
+
+        let mut req_builder = self
+            .http_client
+            .get(&url)
+            .headers(headers)
+            .timeout(std::time::Duration::from_secs(15));
+        if endpoint.protocol == ApiProtocol::AnthropicMessages {
+            req_builder = req_builder.header("anthropic-version", "2023-06-01");
+        }
+
+        let resp = tokio::select! {
+            _ = cancel.cancelled() => return Err(AppError::Cancelled),
+            res = req_builder.send() => res.map_err(|e| AppError::AiProvider {
+                status: None,
+                message: redact_secrets(&format!("Failed to fetch models from {}: {}", url, e)),
+            })?,
+        };
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(AppError::AiProvider {
+                status: Some(status.as_u16()),
+                message: format!(
+                    "Models list unavailable ({}): {}",
+                    status.as_u16(),
+                    extract_error_message(status.as_u16(), &body)
+                ),
+            });
+        }
+
+        let val: serde_json::Value = serde_json::from_str(&body).map_err(|e| AppError::AiProvider {
+            status: Some(status.as_u16()),
+            message: format!("Invalid /models JSON response: {}", e),
+        })?;
+
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    if !id.trim().is_empty() {
+                        ids.push(id.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(name) = item
+                    .get("name")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    let cleaned = name.trim().trim_start_matches("models/").to_string();
+                    if !cleaned.is_empty() {
+                        ids.push(cleaned);
+                    }
+                }
+            }
+        }
+
+        ids.sort();
+        ids.dedup();
+        self.logger.info(
+            "endpoints",
+            format!(
+                "Fetched {} model(s) from '{}'",
+                ids.len(),
+                endpoint.display_name
+            ),
+        );
+        Ok(ids)
     }
 
     /// Tests connectivity, authentication, and response schema validity for an endpoint.

@@ -182,6 +182,7 @@ pub struct ExecutionPermissions {
     pub require_confirmation_for_sensitive_windows: bool,
     pub require_confirmation_for_form_submit: bool,
     pub require_confirmation_for_file_deletion: bool,
+    pub allowed_window_patterns: Vec<String>,
 }
 
 impl Default for ExecutionPermissions {
@@ -197,6 +198,7 @@ impl Default for ExecutionPermissions {
             require_confirmation_for_sensitive_windows: true,
             require_confirmation_for_form_submit: true,
             require_confirmation_for_file_deletion: true,
+            allowed_window_patterns: Vec::new(),
         }
     }
 }
@@ -363,6 +365,7 @@ pub struct AgentSettings {
     pub step_by_step_mode: bool,
     pub corner_failsafe_enabled: bool,
     pub custom_instructions: String,
+    pub fallback_endpoint_id: Option<String>,
 }
 
 impl Default for AgentSettings {
@@ -378,6 +381,7 @@ impl Default for AgentSettings {
             step_by_step_mode: false,
             corner_failsafe_enabled: true,
             custom_instructions: String::new(),
+            fallback_endpoint_id: None,
         }
     }
 }

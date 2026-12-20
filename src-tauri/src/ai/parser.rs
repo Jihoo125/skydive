@@ -35,6 +35,8 @@ pub enum ProposedAction {
         #[serde(default)]
         double_click: bool,
         #[serde(default)]
+        click_count: Option<u8>,
+        #[serde(default)]
         element_id: Option<String>,
         #[serde(default)]
         description: String,
@@ -166,13 +168,21 @@ impl ProposedAction {
                 y,
                 button,
                 double_click,
+                click_count,
                 element_id,
                 description,
             } => {
                 if !description.is_empty() {
                     description.clone()
                 } else {
-                    let kind = if *double_click { "Double-click" } else { "Click" };
+                    let count = click_count
+                        .unwrap_or(if *double_click { 2 } else { 1 })
+                        .clamp(1, 3);
+                    let kind = match count {
+                        3 => "Triple-click",
+                        2 => "Double-click",
+                        _ => "Click",
+                    };
                     match (element_id, x, y) {
                         (Some(id), _, _) => format!("{} {} on element {}", kind, button, id),
                         (None, Some(cx), Some(cy)) => format!("{} {} at ({}, {})", kind, button, cx, cy),

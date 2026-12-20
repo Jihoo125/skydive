@@ -18,7 +18,7 @@ Respond strictly with a single valid JSON object matching this schema:
   "goal_status": "in_progress" | "completed" | "needs_user" | "blocked",
   "user_message": "Optional message or final answer for the user.",
   "actions": [
-    { "type": "click", "x": 640, "y": 400, "button": "left", "double_click": false, "element_id": "e12", "description": "Click the Search box" },
+    { "type": "click", "x": 640, "y": 400, "button": "left", "double_click": false, "click_count": 1, "element_id": "e12", "description": "Click the Search box (set click_count: 3 to triple-click a line)" },
     { "type": "type_text", "text": "Python tutorials", "press_enter": true, "element_id": "e12", "description": "Type search query" },
     { "type": "clipboard_write", "text": "Multi-line code or text to paste", "paste_immediately": true, "description": "Paste text via clipboard" },
     { "type": "clipboard_read", "description": "Read current Windows clipboard text" },

@@ -447,6 +447,22 @@ impl Database {
         Ok(affected > 0)
     }
 
+    /// Prunes oldest task sessions exceeding `max_sessions` (cascading to task_events).
+    pub fn prune_sessions(&self, max_sessions: usize) -> AppResult<usize> {
+        let keep = max_sessions.clamp(1, 5000) as i64;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let deleted = conn.execute(
+            "DELETE FROM task_sessions WHERE id NOT IN (
+                SELECT id FROM task_sessions ORDER BY created_at DESC LIMIT ?1
+            )",
+            params![keep],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn clear_history(&self) -> AppResult<()> {
         let conn = self
             .conn
@@ -743,5 +759,47 @@ mod tests {
         let events = db.list_session_events("sess-1").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Click Start");
+    }
+
+    #[test]
+    fn prunes_oldest_sessions_beyond_retention_cap() {
+        let db = Database::open_in_memory().unwrap();
+        let base = Utc::now();
+        for i in 0..5 {
+            let ts = base + chrono::Duration::seconds(i * 10);
+            let sid = format!("sess-{}", i);
+            db.upsert_session(&TaskSessionRecord {
+                id: sid.clone(),
+                instruction: format!("Task {}", i),
+                endpoint_id: None,
+                model_id: None,
+                status: "completed".into(),
+                summary: None,
+                step_count: 1,
+                created_at: ts,
+                updated_at: ts,
+            })
+            .unwrap();
+            db.append_task_event(&TaskEventRecord {
+                id: format!("ev-{}", i),
+                session_id: sid,
+                kind: "info".into(),
+                title: "Step".into(),
+                detail: "ok".into(),
+                risk_level: None,
+                timestamp: ts,
+            })
+            .unwrap();
+        }
+
+        let removed = db.prune_sessions(2).unwrap();
+        assert_eq!(removed, 3);
+        let remaining = db.list_sessions(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, "sess-4");
+        assert_eq!(remaining[1].id, "sess-3");
+        // Cascaded event deletion verified
+        assert!(db.list_session_events("sess-0").unwrap().is_empty());
+        assert_eq!(db.list_session_events("sess-4").unwrap().len(), 1);
     }
 }

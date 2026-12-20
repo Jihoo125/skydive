@@ -710,6 +710,7 @@ impl TaskOrchestrator {
         let mut session_secrets: Vec<String> = Vec::new();
         let mut previous_hash: Option<String> = None;
         let mut unchanged_streak = 0u32;
+        let mut active_endpoint_id = endpoint_id.clone();
 
         let loop_result: AppResult<String> = async {
             for step in 1..=max_steps {
@@ -733,7 +734,7 @@ impl TaskOrchestrator {
                     self.logger.warn("safety", "Corner failsafe halted active task");
                     return Err(AppError::Cancelled);
                 }
-                let endpoint = self.endpoints.get_endpoint(&endpoint_id)?;
+                let mut endpoint = self.endpoints.get_endpoint(&active_endpoint_id)?;
                 let using_vision = endpoint.capabilities.supports_vision
                     && settings.observation.allow_screen_capture;
 
@@ -1007,10 +1008,63 @@ impl TaskOrchestrator {
                     }) as DeltaCallback
                 });
 
-                let ai_resp = self
+                let ai_resp = match self
                     .endpoints
-                    .complete(Some(&endpoint.id), &ai_req, delta_cb, &cancel)
-                    .await?;
+                    .complete(Some(&endpoint.id), &ai_req, delta_cb.clone(), &cancel)
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(primary_err) if !matches!(primary_err, AppError::Cancelled) => {
+                        let fallback_id = settings
+                            .agent
+                            .fallback_endpoint_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|fid| !fid.is_empty() && *fid != endpoint.id);
+                        if let Some(fb_id) = fallback_id {
+                            if let Ok(fb_ep) = self.endpoints.get_endpoint(fb_id) {
+                                let warn_msg = format!(
+                                    "Primary endpoint '{}' failed ({}). Failing over to '{}'.",
+                                    endpoint.display_name, primary_err, fb_ep.display_name
+                                );
+                                self.logger.warn("agent", &warn_msg);
+                                self.record_event(
+                                    &session_id,
+                                    "warning",
+                                    format!("Failover to {}", fb_ep.display_name),
+                                    &warn_msg,
+                                    Some(RiskLevel::Medium),
+                                    save_history,
+                                );
+                                active_endpoint_id = fb_ep.id.clone();
+                                endpoint = fb_ep;
+                                session_record.endpoint_id = Some(endpoint.id.clone());
+                                session_record.model_id = Some(endpoint.model_id.clone());
+                                self.update_state(|s| {
+                                    s.endpoint_id = Some(endpoint.id.clone());
+                                    s.model_id = Some(endpoint.model_id.clone());
+                                    s.current_action =
+                                        Some(format!("Failing over to {}", endpoint.display_name));
+                                });
+                                let fb_req = AiRequest {
+                                    messages: ai_req.messages.clone(),
+                                    require_json: endpoint.capabilities.supports_structured_json,
+                                    stream: settings.agent.stream_responses
+                                        && endpoint.capabilities.supports_streaming,
+                                    max_output_tokens: endpoint.capabilities.max_output_tokens,
+                                };
+                                self.endpoints
+                                    .complete(Some(&endpoint.id), &fb_req, delta_cb, &cancel)
+                                    .await?
+                            } else {
+                                return Err(primary_err);
+                            }
+                        } else {
+                            return Err(primary_err);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                };
 
                 if let Some(u) = &ai_resp.usage {
                     let pt = u.prompt_tokens.unwrap_or(0);
@@ -1596,6 +1650,16 @@ impl TaskOrchestrator {
                     s.paused = false;
                 });
             }
+        }
+
+        // Enforce configured history retention cap automatically
+        if save_history {
+            let max_keep = self
+                .db
+                .load_settings()
+                .map(|s| s.privacy.max_history_sessions)
+                .unwrap_or(100);
+            let _ = self.db.prune_sessions(max_keep);
         }
 
         Ok(self.current_state())

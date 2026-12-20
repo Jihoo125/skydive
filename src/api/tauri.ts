@@ -40,6 +40,9 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
+  exportSettingsJson: () => invoke<string>("export_settings_json"),
+  importSettingsJson: (bundleJson: string) =>
+    invoke<AppSettings>("import_settings_json", { bundleJson }),
   setVoiceApiKey: (apiKey: string) =>
     invoke<boolean>("set_voice_api_key", { apiKey }),
 
@@ -60,6 +63,8 @@ export const api = {
     invoke<EndpointTestResult>("test_endpoint_connection", { endpointId }),
   testEndpointVision: (endpointId: string) =>
     invoke<EndpointTestResult>("test_endpoint_vision", { endpointId }),
+  fetchEndpointModels: (endpointId: string) =>
+    invoke<string[]>("fetch_endpoint_models", { endpointId }),
   discoverLocalModels: () => invoke<DiscoveredLocalModel[]>("discover_local_models"),
 
   // Saved Workflows

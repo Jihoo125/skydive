@@ -438,6 +438,41 @@ pub fn assess_action(
         }
     }
 
+    // 3b. Optional Window Scope Allowlist guard (when configured, mutating an app outside allowlist requires confirmation)
+    if !perms.allowed_window_patterns.is_empty()
+        && !matches!(
+            action,
+            ResolvedAction::MouseMove { .. }
+                | ResolvedAction::Scroll { .. }
+                | ResolvedAction::FocusWindow { .. }
+                | ResolvedAction::WindowAction { .. }
+        )
+    {
+        let matches_allowlist = active_window.map(|w| {
+            let title_l = w.title.to_ascii_lowercase();
+            let proc_l = w.process_name.to_ascii_lowercase();
+            perms.allowed_window_patterns.iter().any(|p| {
+                let pat = p.trim().to_ascii_lowercase();
+                !pat.is_empty() && (title_l.contains(&pat) || proc_l.contains(&pat))
+            })
+        }).unwrap_or(false);
+
+        if !matches_allowlist {
+            let active_label = active_window
+                .map(|w| format!("'{}' ({})", w.title, w.process_name))
+                .unwrap_or_else(|| "<unknown window>".into());
+            if risk_level == RiskLevel::Low {
+                risk_level = RiskLevel::Medium;
+            }
+            requires_approval = true;
+            reasons.push(format!(
+                "Active window {} is outside your configured Window Scope Allowlist ({}).",
+                active_label,
+                perms.allowed_window_patterns.join(", ")
+            ));
+        }
+    }
+
     // 4. Global strict confirmation mode
     if perms.require_confirmation_for_all_actions
         && !matches!(action, ResolvedAction::MouseMove { .. })
@@ -617,6 +652,7 @@ mod tests {
             y: 10,
             button: MouseButton::Left,
             double_click: false,
+            click_count: 1,
             target_element: None,
             label: "Click OK".into(),
         };
@@ -656,6 +692,7 @@ mod tests {
             y: 115,
             button: MouseButton::Left,
             double_click: false,
+            click_count: 1,
             target_element: Some(send_btn),
             label: "Click Send Email".into(),
         };
@@ -721,5 +758,55 @@ mod tests {
         assert!(a_url.permitted);
         assert!(a_url.requires_approval);
         assert_eq!(a_url.risk_level, RiskLevel::Medium);
+    }
+
+    #[test]
+    fn enforces_window_scope_allowlist_for_mutating_actions() {
+        let mut perms = ExecutionPermissions::default();
+        perms.allowed_window_patterns = vec!["Chrome".into()];
+
+        let type_act = ResolvedAction::TypeText {
+            text: "rust".into(),
+            press_enter: false,
+            target_element: None,
+            label: "Type rust".into(),
+        };
+
+        // Inside allowed Chrome window -> no scope confirmation needed
+        let in_scope = assess_action(
+            &type_act,
+            Some(&sample_window("Google Chrome - Docs", "chrome.exe")),
+            &perms,
+        );
+        assert!(in_scope.permitted);
+        assert!(!in_scope.requires_approval);
+
+        // Outside allowed scope (Notepad) -> requires confirmation
+        let out_scope = assess_action(
+            &type_act,
+            Some(&sample_window("Untitled - Notepad", "notepad.exe")),
+            &perms,
+        );
+        assert!(out_scope.permitted);
+        assert!(out_scope.requires_approval);
+        assert!(out_scope
+            .reasons
+            .iter()
+            .any(|r| r.contains("Window Scope Allowlist")));
+
+        // FocusWindow is exempt so agent can return focus to Chrome
+        let focus = ResolvedAction::FocusWindow {
+            hwnd: None,
+            title_contains: Some("Chrome".into()),
+            process_name: None,
+            label: "Focus Chrome".into(),
+        };
+        let f_res = assess_action(
+            &focus,
+            Some(&sample_window("Untitled - Notepad", "notepad.exe")),
+            &perms,
+        );
+        assert!(f_res.permitted);
+        assert!(!f_res.requires_approval);
     }
 }

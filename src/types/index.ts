@@ -84,6 +84,7 @@ export interface ExecutionPermissions {
   require_confirmation_for_sensitive_windows: boolean;
   require_confirmation_for_form_submit: boolean;
   require_confirmation_for_file_deletion: boolean;
+  allowed_window_patterns?: string[];
 }
 
 export interface CaptureSettings {
@@ -153,6 +154,7 @@ export interface AgentSettings {
   step_by_step_mode?: boolean;
   corner_failsafe_enabled?: boolean;
   custom_instructions?: string;
+  fallback_endpoint_id?: string | null;
 }
 
 export interface AppSettings {

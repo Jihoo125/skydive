@@ -1,6 +1,7 @@
 import React, { useRef, useState } from "react";
-import { Bookmark, Copy, Download, Play, Plus, Save, Trash2, Upload, X, Zap } from "lucide-react";
+import { Bookmark, Copy, Download, Play, Plus, Save, SlidersHorizontal, Trash2, Upload, X, Zap } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
+import { extractTemplateVars, fillTemplateVars } from "@/utils/templates";
 import type { WorkflowRecord } from "@/types";
 
 interface WorkflowsModalProps {
@@ -10,6 +11,7 @@ interface WorkflowsModalProps {
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onRunWorkflow: (workflow: WorkflowRecord) => void;
+  onRunCustomInstruction?: (instruction: string, endpointId: string | null) => void;
   onNotify: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
@@ -36,14 +38,42 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
   onClose,
   onRefresh,
   onRunWorkflow,
+  onRunCustomInstruction,
   onNotify,
 }) => {
   const [draft, setDraft] = useState<WorkflowRecord>(emptyWorkflow());
   const [editing, setEditing] = useState(false);
   const [filter, setFilter] = useState("");
+  const [paramWorkflow, setParamWorkflow] = useState<WorkflowRecord | null>(null);
+  const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const importRef = useRef<HTMLInputElement | null>(null);
 
   if (!open) return null;
+
+  const handleTriggerRun = (wf: WorkflowRecord) => {
+    const vars = extractTemplateVars(wf.instruction);
+    if (vars.length > 0 && onRunCustomInstruction) {
+      const defaults: Record<string, string> = {};
+      for (const v of vars) {
+        defaults[v.name] = v.defaultValue;
+      }
+      setParamWorkflow(wf);
+      setParamValues(defaults);
+      return;
+    }
+    onRunWorkflow(wf);
+    onClose();
+  };
+
+  const handleLaunchParameterized = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!paramWorkflow || !onRunCustomInstruction) return;
+    const resolved = fillTemplateVars(paramWorkflow.instruction, paramValues);
+    onRunCustomInstruction(resolved, paramWorkflow.endpoint_id);
+    setParamWorkflow(null);
+    setParamValues({});
+    onClose();
+  };
 
   const handleExport = async () => {
     try {
@@ -186,6 +216,59 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
             </div>
           </div>
 
+          {paramWorkflow && (
+            <form className="section-card" onSubmit={handleLaunchParameterized}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
+                  <SlidersHorizontal size={14} style={{ color: "var(--accent)" }} />
+                  Fill Parameters: {paramWorkflow.name}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setParamWorkflow(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="form-grid-2">
+                {extractTemplateVars(paramWorkflow.instruction).map((v) => (
+                  <div key={v.name} className="field">
+                    <label>{v.name}</label>
+                    <input
+                      className="input"
+                      required={!v.defaultValue}
+                      value={paramValues[v.name] ?? ""}
+                      onChange={(e) =>
+                        setParamValues((prev) => ({ ...prev, [v.name]: e.target.value }))
+                      }
+                      placeholder={v.defaultValue ? `Default: ${v.defaultValue}` : `Enter ${v.name}…`}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div
+                style={{
+                  fontSize: 12,
+                  color: "var(--text-secondary)",
+                  background: "var(--bg-input)",
+                  padding: "6px 8px",
+                  borderRadius: 6,
+                }}
+              >
+                <strong>Preview:</strong> {fillTemplateVars(paramWorkflow.instruction, paramValues)}
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                <button type="button" className="btn btn-sm" onClick={() => setParamWorkflow(null)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm">
+                  <Play size={13} /> Run With Parameters
+                </button>
+              </div>
+            </form>
+          )}
+
           {editing && (
             <form className="section-card" onSubmit={handleSave}>
               <div style={{ fontWeight: 650 }}>
@@ -229,7 +312,7 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
                   required
                   value={draft.instruction}
                   onChange={(e) => setDraft({ ...draft, instruction: e.target.value })}
-                  placeholder="Describe the steps or goal for Open Skydive…"
+                  placeholder="Describe the steps or goal for Open Skydive… (Tip: use {{topic}} or {{browser=Chrome}} for fillable parameters)"
                 />
               </div>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -259,8 +342,11 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
                 <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6 }}>
                   <div>
                     <div style={{ fontWeight: 650, fontSize: 13.5 }}>{wf.name}</div>
-                    <div style={{ display: "flex", gap: 5, marginTop: 3 }}>
+                    <div style={{ display: "flex", gap: 5, marginTop: 3, flexWrap: "wrap" }}>
                       <span className="badge badge-neutral">{wf.category}</span>
+                      {extractTemplateVars(wf.instruction).length > 0 && (
+                        <span className="badge badge-purple">Template</span>
+                      )}
                       {wf.run_count > 0 && (
                         <span className="badge badge-accent">{wf.run_count} runs</span>
                       )}
@@ -296,10 +382,7 @@ export const WorkflowsModal: React.FC<WorkflowsModalProps> = ({
                     type="button"
                     className="btn btn-primary btn-sm"
                     disabled={!hasEndpoint}
-                    onClick={() => {
-                      onRunWorkflow(wf);
-                      onClose();
-                    }}
+                    onClick={() => handleTriggerRun(wf)}
                   >
                     <Play size={12} /> Run
                   </button>

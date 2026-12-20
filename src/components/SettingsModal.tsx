@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Copy,
   Cpu,
+  Download,
   Eye,
   FileTerminal,
   KeyRound,
@@ -12,6 +14,7 @@ import {
   Shield,
   Sliders,
   Trash2,
+  Upload,
   Volume2,
   X,
 } from "lucide-react";
@@ -72,9 +75,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [logLevel, setLogLevel] = useState("ALL");
   const [diag, setDiag] = useState<SystemDiagnostics | null>(null);
   const [blockedInput, setBlockedInput] = useState("");
+  const [allowedWindowsInput, setAllowedWindowsInput] = useState("");
   const [customInstructionsInput, setCustomInstructionsInput] = useState("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const settingsImportRef = useRef<HTMLInputElement | null>(null);
 
   const handleCheckUpdates = async () => {
     setCheckingUpdate(true);
@@ -101,6 +106,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setDraft(settings);
     setBlockedInput(settings.observation.blocked_window_patterns.join("\n"));
+    setAllowedWindowsInput((settings.execution.allowed_window_patterns ?? []).join("\n"));
     setCustomInstructionsInput(settings.agent.custom_instructions ?? "");
   }, [settings]);
 
@@ -140,6 +146,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify("Copied redacted diagnostic logs to clipboard.", "success");
     } catch (err) {
       onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleCopyDiagnosticsBundle = async () => {
+    try {
+      const [sys, logText] = await Promise.all([
+        api.getSystemDiagnostics(),
+        api.exportDiagnosticLogs(),
+      ]);
+      const bundle = [
+        "=== Open Skydive System Diagnostics ===",
+        JSON.stringify(sys, null, 2),
+        "",
+        "=== Redacted Diagnostic Logs ===",
+        logText,
+      ].join("\n");
+      await navigator.clipboard.writeText(bundle);
+      onNotify("Copied full system diagnostics & redacted logs bundle.", "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleExportSettingsBackup = async () => {
+    try {
+      const json = await api.exportSettingsJson();
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "open-skydive-settings-backup.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      onNotify("Exported settings backup JSON (API keys & Vault secrets excluded).", "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleImportSettingsBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const imported = await api.importSettingsJson(text);
+      setDraft(imported);
+      await onSaveSettings(imported);
+      onNotify("Restored settings from JSON backup.", "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      e.target.value = "";
     }
   };
 
@@ -388,6 +446,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       />
                     </div>
                   ))}
+                  <div className="field" style={{ marginTop: 8 }}>
+                    <label>Window Scope Allowlist (Optional — one window title or process per line)</label>
+                    <textarea
+                      className="textarea"
+                      rows={2}
+                      placeholder="Leave empty for any non-blocked window. Example:&#10;Chrome&#10;Visual Studio Code"
+                      value={allowedWindowsInput}
+                      onChange={(e) => setAllowedWindowsInput(e.target.value)}
+                      onBlur={() =>
+                        void commitSettings({
+                          ...draft,
+                          execution: {
+                            ...draft.execution,
+                            allowed_window_patterns: allowedWindowsInput
+                              .split("\n")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          },
+                        })
+                      }
+                    />
+                    <span className="toggle-hint">
+                      When non-empty, mutating actions inside any foreground app outside this list require explicit confirmation.
+                    </span>
+                  </div>
                 </div>
               </>
             )}
@@ -555,6 +638,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       })
                     }
                   />
+                </div>
+                <div className="field" style={{ marginTop: 6 }}>
+                  <label>Automatic Fallback Endpoint (Optional Failover)</label>
+                  <select
+                    className="select"
+                    aria-label="Fallback AI endpoint"
+                    value={draft.agent.fallback_endpoint_id ?? ""}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        agent: {
+                          ...draft.agent,
+                          fallback_endpoint_id: e.target.value || null,
+                        },
+                      })
+                    }
+                  >
+                    <option value="">None (Disabled)</option>
+                    {endpoints.map((ep) => (
+                      <option key={ep.id} value={ep.id}>
+                        {ep.display_name} ({ep.model_id})
+                      </option>
+                    ))}
+                  </select>
+                  <span className="toggle-hint">
+                    If the active endpoint fails mid-task (e.g., rate limit or server error), Open Skydive automatically fails over to this endpoint.
+                  </span>
                 </div>
                 <div className="field" style={{ marginTop: 8 }}>
                   <label>Persistent Custom Agent Instructions (Optional)</label>
@@ -1056,7 +1166,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <p className="section-desc">
                   Global shortcuts work even when Open Skydive is in the background. Avoid OS-reserved combinations like Ctrl+Shift+Esc.
                 </p>
-                <div className="form-grid-2">
+                <div className="form-grid-3">
                   <div className="field">
                     <label>Global Emergency Stop Shortcut</label>
                     <input
@@ -1072,7 +1182,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                   <div className="field">
-                    <label>Focus / Bring Window to Front</label>
+                    <label>Focus / Toggle Window</label>
                     <input
                       className="input"
                       value={draft.shortcuts.toggle_window_shortcut}
@@ -1080,6 +1190,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setDraft({
                           ...draft,
                           shortcuts: { ...draft.shortcuts, toggle_window_shortcut: e.target.value },
+                        })
+                      }
+                      onBlur={() => void commitSettings(draft)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Global Voice Toggle Shortcut</label>
+                    <input
+                      className="input"
+                      value={draft.shortcuts.push_to_talk_shortcut}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          shortcuts: { ...draft.shortcuts, push_to_talk_shortcut: e.target.value },
                         })
                       }
                       onBlur={() => void commitSettings(draft)}
@@ -1096,8 +1220,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div><span className="badge badge-neutral">Ctrl+M</span> Toggle Mini Command Bar</div>
                     <div><span className="badge badge-neutral">Ctrl+B</span> Toggle Privacy Blur Mode</div>
                     <div><span className="badge badge-neutral">Ctrl+,</span> Open Settings</div>
+                    <div><span className="badge badge-neutral">Alt+↑ / ↓</span> Recall Prompt History</div>
                     <div><span className="badge badge-neutral">Esc</span> Stop Active Task (when focused)</div>
-                    <div><span className="badge badge-neutral">Enter</span> Run Instruction</div>
                   </div>
                 </div>
               </div>
@@ -1194,7 +1318,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                   />
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div className="field" style={{ maxWidth: 280 }}>
+                  <label>Max Retained History Sessions (auto-pruned)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={5}
+                    max={5000}
+                    value={draft.privacy.max_history_sessions}
+                    onChange={(e) =>
+                      void commitSettings({
+                        ...draft,
+                        privacy: {
+                          ...draft.privacy,
+                          max_history_sessions: Math.max(5, Number(e.target.value) || 100),
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleExportSettingsBackup()}
+                  >
+                    <Download size={13} /> Export Settings Backup
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => settingsImportRef.current?.click()}
+                  >
+                    <Upload size={13} /> Import Settings Backup
+                  </button>
+                  <input
+                    ref={settingsImportRef}
+                    type="file"
+                    accept="application/json,.json"
+                    style={{ display: "none" }}
+                    onChange={(e) => void handleImportSettingsBackup(e)}
+                  />
                   <button type="button" className="btn btn-danger btn-sm" onClick={handleClearHistory}>
                     <Trash2 size={13} /> Clear All Task History
                   </button>
@@ -1284,7 +1448,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <RefreshCw size={12} /> Refresh
                     </button>
                   </div>
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleCopyDiagnosticsBundle()}
+                    >
+                      <Copy size={12} /> Copy Diagnostics Bundle
+                    </button>
                     <button type="button" className="btn btn-sm" onClick={handleCopyLogs}>
                       Copy Redacted Logs
                     </button>

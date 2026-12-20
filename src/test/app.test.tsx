@@ -838,4 +838,189 @@ describe("Open Skydive Frontend", () => {
     fireEvent.click(screen.getByRole("button", { name: /Delete session/i }));
     expect(onDelete).toHaveBeenCalledWith("hist-1");
   });
+
+  it("fills parameterized workflow templates and recalls prompt history with ArrowUp", async () => {
+    const { extractTemplateVars, fillTemplateVars } = await import("@/utils/templates");
+    const { WorkflowsModal } = await import("@/components/WorkflowsModal");
+    const { CommandBar } = await import("@/components/CommandBar");
+
+    const vars = extractTemplateVars("Open {{browser=Chrome}} and search {{topic}} in {{browser}}");
+    expect(vars).toEqual([
+      { name: "browser", defaultValue: "Chrome" },
+      { name: "topic", defaultValue: "" },
+    ]);
+    expect(
+      fillTemplateVars("Open {{browser=Chrome}} and search {{topic}}", { topic: "Tauri 2" })
+    ).toBe("Open Chrome and search Tauri 2");
+
+    const onRunCustom = vi.fn();
+    render(
+      <WorkflowsModal
+        open={true}
+        workflows={[
+          {
+            id: "wf-tpl",
+            name: "Browser Research",
+            description: "Parameterized web search",
+            instruction: "Open {{browser=Chrome}} and search for {{topic}}",
+            category: "Browser",
+            endpoint_id: "ep-1",
+            pinned: true,
+            run_count: 0,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+        ]}
+        hasEndpoint={true}
+        onClose={vi.fn()}
+        onRefresh={vi.fn(async () => {})}
+        onRunWorkflow={vi.fn()}
+        onRunCustomInstruction={onRunCustom}
+        onNotify={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText("Template")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Run$/i }));
+    const topicInput = screen.getByPlaceholderText("Enter topic…");
+    fireEvent.change(topicInput, { target: { value: "Rust async patterns" } });
+    fireEvent.click(screen.getByRole("button", { name: /Run With Parameters/i }));
+    expect(onRunCustom).toHaveBeenCalledWith(
+      "Open Chrome and search for Rust async patterns",
+      "ep-1"
+    );
+
+    const onChange = vi.fn();
+    render(
+      <CommandBar
+        instruction=""
+        onInstructionChange={onChange}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        agentState={{
+          session_id: null,
+          status: "idle",
+          instruction: null,
+          endpoint_id: null,
+          model_id: null,
+          step_number: 0,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: null,
+          final_message: null,
+          pending_approval: null,
+          pending_question: null,
+          error_message: null,
+          paused: false,
+        }}
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+            allowed_window_patterns: [],
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+            dry_run_mode: false,
+            step_by_step_mode: false,
+            corner_failsafe_enabled: true,
+            custom_instructions: "",
+            fallback_endpoint_id: null,
+          },
+        }}
+        hasEndpoint={true}
+        workflows={[]}
+        recentInstructions={["Check git status", "Open Calculator"]}
+        onRunWorkflow={vi.fn()}
+        onOpenWorkflows={vi.fn()}
+        voiceState="idle"
+        voiceLevel={0}
+        interimTranscript=""
+        onVoiceStart={vi.fn()}
+        onVoiceStop={vi.fn()}
+        onVoiceInterrupt={vi.fn()}
+      />
+    );
+
+    const textarea = screen.getByLabelText("Desktop agent instruction");
+    fireEvent.keyDown(textarea, { key: "ArrowUp" });
+    expect(onChange).toHaveBeenCalledWith("Check git status");
+  });
 });

@@ -172,6 +172,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::save_settings,
+            commands::export_settings_json,
+            commands::import_settings_json,
             commands::set_voice_api_key,
             commands::list_endpoints,
             commands::upsert_endpoint,
@@ -182,6 +184,7 @@ pub fn run() {
             commands::import_endpoints,
             commands::test_endpoint_connection,
             commands::test_endpoint_vision,
+            commands::fetch_endpoint_models,
             commands::discover_local_models,
             commands::list_workflows,
             commands::upsert_workflow,

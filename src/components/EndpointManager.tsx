@@ -196,7 +196,30 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
   const [testResult, setTestResult] = useState<EndpointTestResult | null>(null);
   const [scanningLocal, setScanningLocal] = useState(false);
   const [discoveredLocal, setDiscoveredLocal] = useState<DiscoveredLocalModel[]>([]);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [remoteModels, setRemoteModels] = useState<string[]>([]);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleFetchModels = async () => {
+    if (!draft.id) {
+      onNotify("Save this endpoint first to fetch models from its /models route.", "info");
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const list = await api.fetchEndpointModels(draft.id);
+      setRemoteModels(list);
+      if (list.length === 0) {
+        onNotify("Endpoint /models returned an empty list.", "info");
+      } else {
+        onNotify(`Loaded ${list.length} model ID(s) from endpoint.`, "success");
+      }
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      setFetchingModels(false);
+    }
+  };
 
   const handleScanLocal = async () => {
     setScanningLocal(true);
@@ -251,6 +274,7 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
     );
     setCustomParamsText(JSON.stringify(ep.custom_params ?? {}, null, 2));
     setTestResult(null);
+    setRemoteModels([]);
   };
 
   useEffect(() => {
@@ -643,7 +667,21 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
 
           <div className="form-grid-2">
             <div className="field">
-              <label>Model ID *</label>
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                <span>Model ID *</span>
+                {draft.id && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    style={{ padding: "1px 6px", fontSize: 11 }}
+                    disabled={fetchingModels}
+                    onClick={() => void handleFetchModels()}
+                    title="Query this endpoint's /models API to browse available model IDs"
+                  >
+                    {fetchingModels ? "Fetching…" : "Fetch Models"}
+                  </button>
+                )}
+              </label>
               <input
                 className="input"
                 required
@@ -651,6 +689,26 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
                 onChange={(e) => setDraft({ ...draft, model_id: e.target.value })}
                 placeholder="e.g. gpt-4.1, qwen2.5-vl, custom-model"
               />
+              {remoteModels.length > 0 && (
+                <select
+                  className="select"
+                  aria-label="Choose fetched model ID"
+                  style={{ marginTop: 4, fontSize: 12 }}
+                  value={remoteModels.includes(draft.model_id) ? draft.model_id : ""}
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setDraft({ ...draft, model_id: e.target.value });
+                    }
+                  }}
+                >
+                  <option value="">Select from {remoteModels.length} fetched model(s)…</option>
+                  {remoteModels.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
             <div className="field">
               <label>API Protocol *</label>

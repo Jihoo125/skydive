@@ -1967,6 +1967,196 @@ async fn test_corner_failsafe_halts_active_task_immediately() {
     assert!(events.iter().any(|e| e.title.contains("Corner failsafe")));
 }
 
+#[tokio::test]
+async fn test_fallback_endpoint_auto_failover_and_triple_click() {
+    // Primary server always returns HTTP 503 outage
+    let (primary_url, _) = spawn_mock_server(|_req, _| {
+        MockHttpReply::json(503, serde_json::json!({"error": {"message": "Upstream overloaded"}}))
+    })
+    .await;
+
+    // Fallback server returns a valid triple-click plan and completes
+    let (fallback_url, fb_recorded) = spawn_mock_server(|_req, _| {
+        let plan = serde_json::json!({
+            "reasoning_summary": "Recovered on fallback endpoint; triple-clicking paragraph",
+            "plan_steps": ["Triple-click paragraph"],
+            "goal_status": "completed",
+            "user_message": "Selected paragraph via fallback model.",
+            "actions": [
+                {
+                    "type": "click",
+                    "x": 320,
+                    "y": 240,
+                    "button": "left",
+                    "click_count": 3,
+                    "description": "Triple-click paragraph"
+                }
+            ]
+        });
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "fallback-vision",
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+
+    let mut primary_ep = EndpointConfig::default();
+    primary_ep.display_name = "Primary Outage".into();
+    primary_ep.base_url = primary_url;
+    primary_ep.api_path = "/chat/completions".into();
+    primary_ep.model_id = "primary-model".into();
+    primary_ep.max_retries = 0;
+    primary_ep.capabilities.supports_streaming = false;
+    let primary_ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: primary_ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mut fb_ep = EndpointConfig::default();
+    fb_ep.display_name = "Fallback Backup".into();
+    fb_ep.base_url = fallback_url;
+    fb_ep.api_path = "/chat/completions".into();
+    fb_ep.model_id = "fallback-vision".into();
+    fb_ep.capabilities.supports_streaming = false;
+    let fb_ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: fb_ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mut settings = AppSettings::default();
+    settings.agent.fallback_endpoint_id = Some(fb_ep.id.clone());
+    db.save_settings(&settings).unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Notepad"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter.clone(),
+        DiagnosticLogger::new(None),
+    );
+
+    let sid = orch
+        .start_task("Select the paragraph".into(), Some(primary_ep.id))
+        .unwrap();
+
+    let mut completed = false;
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(completed, "Task must complete cleanly via automatic fallback failover");
+    assert_eq!(orch.current_state().model_id.as_deref(), Some("fallback-vision"));
+    assert_eq!(fb_recorded.lock().unwrap().len(), 1);
+
+    let executed = mock_inter.take_executed();
+    assert_eq!(executed.len(), 1);
+    match &executed[0] {
+        ResolvedAction::Click {
+            x, y, click_count, ..
+        } => {
+            // mock_observation encodes a 960x540 screenshot of a 1920x1080 display (2x scale)
+            assert_eq!((*x, *y, *click_count), (640, 480, 3));
+        }
+        other => panic!("expected triple-click, got {:?}", other),
+    }
+
+    let events = db.list_session_events(&sid).unwrap();
+    assert!(events.iter().any(|e| e.title.contains("Failover to Fallback Backup")));
+}
+
+#[tokio::test]
+async fn test_fetch_remote_models_supports_openai_and_gemini_formats() {
+    let (openai_url, openai_reqs) = spawn_mock_server(|_req, _| {
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "data": [
+                    {"id": "gpt-4.1"},
+                    {"id": "gpt-4o"},
+                    {"id": "gpt-4.1"}
+                ]
+            }),
+        )
+    })
+    .await;
+
+    let (gemini_url, _) = spawn_mock_server(|_req, _| {
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "models": [
+                    {"name": "models/gemini-2.5-pro"},
+                    {"name": "models/gemini-2.5-flash"}
+                ]
+            }),
+        )
+    })
+    .await;
+
+    let (_db, _creds, mgr) = make_endpoint_manager();
+    let mut ep1 = EndpointConfig::default();
+    ep1.display_name = "OpenAI Compat".into();
+    ep1.base_url = format!("{}/v1", openai_url);
+    ep1.model_id = "gpt-4o".into();
+    let ep1 = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep1,
+            api_key: Some("sk-models-key-123".into()),
+        })
+        .unwrap();
+
+    let models1 = mgr
+        .fetch_remote_models(&ep1.id, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(models1, vec!["gpt-4.1".to_string(), "gpt-4o".to_string()]);
+    assert_eq!(
+        openai_reqs.lock().unwrap()[0]
+            .headers
+            .get("authorization")
+            .map(|s| s.as_str()),
+        Some("Bearer sk-models-key-123")
+    );
+
+    let mut ep2 = EndpointConfig::default();
+    ep2.display_name = "Gemini Compat".into();
+    ep2.base_url = format!("{}/v1beta", gemini_url);
+    ep2.api_path = "/models/{model}:generateContent".into();
+    ep2.protocol = ApiProtocol::GeminiGenerateContent;
+    ep2.model_id = "gemini-2.5-pro".into();
+    let ep2 = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep2,
+            api_key: None,
+        })
+        .unwrap();
+
+    let models2 = mgr
+        .fetch_remote_models(&ep2.id, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        models2,
+        vec!["gemini-2.5-flash".to_string(), "gemini-2.5-pro".to_string()]
+    );
+}
+
 
 
 

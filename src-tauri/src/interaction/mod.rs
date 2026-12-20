@@ -32,6 +32,10 @@ impl MouseButton {
     }
 }
 
+fn default_click_count() -> u8 {
+    1
+}
+
 /// Validated desktop action with resolved physical desktop coordinates and optional UIA target metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -46,6 +50,8 @@ pub enum ResolvedAction {
         y: i32,
         button: MouseButton,
         double_click: bool,
+        #[serde(default = "default_click_count")]
+        click_count: u8,
         target_element: Option<UiElementNode>,
         label: String,
     },
@@ -199,6 +205,7 @@ pub fn resolve_proposed_action(
             y,
             button,
             double_click,
+            click_count,
             element_id,
             ..
         } => {
@@ -212,11 +219,15 @@ pub fn resolve_proposed_action(
                     "Click action requires either a valid element_id or (x, y) coordinates".into(),
                 ));
             };
+            let count = click_count
+                .unwrap_or(if *double_click { 2 } else { 1 })
+                .clamp(1, 3);
             Ok(ResolvedAction::Click {
                 x: dx,
                 y: dy,
                 button: MouseButton::from_str_loose(button),
-                double_click: *double_click,
+                double_click: count == 2,
+                click_count: count,
                 target_element: el,
                 label,
             })
@@ -431,13 +442,21 @@ impl InteractionBackend for Win32InteractionBackend {
                 y,
                 button,
                 double_click,
+                click_count,
                 target_element,
                 ..
             } => {
+                let effective_count = if *click_count >= 1 {
+                    (*click_count).clamp(1, 3)
+                } else if *double_click {
+                    2
+                } else {
+                    1
+                };
                 // Prefer semantic UIA Invoke for single left-clicks on Buttons/MenuItems/Hyperlinks
                 if prefer_uia
                     && *button == MouseButton::Left
-                    && !*double_click
+                    && effective_count == 1
                     && target_element
                         .as_ref()
                         .map(|e| {
@@ -465,16 +484,15 @@ impl InteractionBackend for Win32InteractionBackend {
                     }
                 }
 
-                input_win32::click_mouse(*x, *y, *button, *double_click, smooth, cancel).await?;
+                input_win32::click_mouse(*x, *y, *button, effective_count, smooth, cancel).await?;
+                let verb = match effective_count {
+                    3 => "Triple-clicked",
+                    2 => "Double-clicked",
+                    _ => "Clicked",
+                };
                 Ok(ActionExecutionReport {
                     method: "win32_sendinput".into(),
-                    detail: format!(
-                        "{} {:?} at ({}, {})",
-                        if *double_click { "Double-clicked" } else { "Clicked" },
-                        button,
-                        x,
-                        y
-                    ),
+                    detail: format!("{} {:?} at ({}, {})", verb, button, x, y),
                     target_point: Some((*x, *y)),
                 })
             }
@@ -541,7 +559,7 @@ impl InteractionBackend for Win32InteractionBackend {
                         el.center_x,
                         el.center_y,
                         MouseButton::Left,
-                        false,
+                        1,
                         smooth,
                         cancel,
                     )
