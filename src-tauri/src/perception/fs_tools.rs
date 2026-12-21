@@ -1,10 +1,12 @@
 use crate::error::{AppError, AppResult};
 use crate::logging::redact_secrets;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_DIR_ENTRIES: usize = 150;
 const MAX_READ_BYTES: usize = 8192;
+const MAX_SEARCH_FILE_BYTES: usize = 256 * 1024;
 
 /// Path segments and filenames that are ALWAYS denied from agent filesystem reads for security.
 const BLOCKED_PATH_SEGMENTS: &[&str] = &[
@@ -196,7 +198,26 @@ pub fn safe_list_directory(raw_path: &str, allowed_roots: &[String]) -> AppResul
     Ok(lines.join("\n"))
 }
 
-/// Reads a UTF-8 text file safely (read-only, capped at 8 KB, binary-rejected, secret-redacted).
+/// Reads at most `limit + 1` bytes from `path` using a bounded stream so large files never
+/// exhaust memory. Returns `(bytes_capped_to_limit, was_truncated, optional_file_size)`.
+fn read_file_bounded(path: &Path, limit: usize) -> AppResult<(Vec<u8>, bool, Option<u64>)> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        AppError::Perception(format!("Failed to open '{}': {}", path.display(), e))
+    })?;
+    let total_len = file.metadata().ok().map(|m| m.len());
+    let mut buf = Vec::with_capacity(limit.min(MAX_SEARCH_FILE_BYTES).saturating_add(1));
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| AppError::Perception(format!("Failed to read '{}': {}", path.display(), e)))?;
+    let truncated = buf.len() > limit;
+    if truncated {
+        buf.truncate(limit);
+    }
+    Ok((buf, truncated, total_len))
+}
+
+/// Reads a UTF-8 text file safely using a bounded read (read-only, capped at 8 KB,
+/// binary-rejected, secret-redacted) without loading the entire file into memory.
 pub fn safe_read_text_file(
     raw_path: &str,
     max_bytes: Option<usize>,
@@ -211,29 +232,34 @@ pub fn safe_read_text_file(
     }
 
     let cap = max_bytes.unwrap_or(MAX_READ_BYTES).clamp(256, MAX_READ_BYTES);
-    let data = std::fs::read(&canonical).map_err(|e| {
-        AppError::Perception(format!("Failed to read '{}': {}", canonical.display(), e))
-    })?;
+    let (data, truncated, total_len) = read_file_bounded(&canonical, cap)?;
 
-    let truncated = data.len() > cap;
-    let slice = &data[..data.len().min(cap)];
-    if slice.contains(&0u8) {
+    if data.contains(&0u8) {
         return Err(AppError::InvalidInput(format!(
             "'{}' appears to be a binary file; read_text_file only reads plain text files.",
             canonical.display()
         )));
     }
 
-    let text = String::from_utf8_lossy(slice);
+    let text = String::from_utf8_lossy(&data);
     let redacted = redact_secrets(&text);
     if truncated {
-        Ok(format!(
-            "File: {} (showing first {} of {} bytes)\n{}",
-            canonical.display(),
-            slice.len(),
-            data.len(),
-            redacted
-        ))
+        if let Some(full_size) = total_len {
+            Ok(format!(
+                "File: {} (showing first {} of {} bytes)\n{}",
+                canonical.display(),
+                data.len(),
+                full_size,
+                redacted
+            ))
+        } else {
+            Ok(format!(
+                "File: {} (truncated at {} bytes)\n{}",
+                canonical.display(),
+                data.len(),
+                redacted
+            ))
+        }
     } else {
         Ok(format!("File: {}\n{}", canonical.display(), redacted))
     }
@@ -292,13 +318,13 @@ pub fn safe_search_in_files(
 
         if curr_meta.is_file() {
             visited_files += 1;
-            if curr_meta.len() > 256 * 1024 {
+            if curr_meta.len() > MAX_SEARCH_FILE_BYTES as u64 {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&curr) else {
+            let Ok((bytes, exceeded, _)) = read_file_bounded(&curr, MAX_SEARCH_FILE_BYTES) else {
                 continue;
             };
-            if bytes.contains(&0u8) {
+            if exceeded || bytes.contains(&0u8) {
                 continue;
             }
             let text = String::from_utf8_lossy(&bytes);
@@ -532,5 +558,43 @@ mod tests {
                 assert!(verify_discovered_entry(&file_link, Some(&canon_roots)).is_none());
             }
         }
+    }
+
+    #[test]
+    fn bounded_read_caps_memory_on_large_files() {
+        let dir = tempdir().unwrap();
+        let root_str = dir.path().to_string_lossy().to_string();
+
+        // Create a 2 MiB plain-text file
+        let big_file = dir.path().join("huge.log");
+        let payload = "A".repeat(2 * 1024 * 1024);
+        std::fs::write(&big_file, &payload).unwrap();
+
+        let (chunk, truncated, total) = read_file_bounded(&big_file, 512).unwrap();
+        assert_eq!(chunk.len(), 512);
+        assert!(truncated);
+        assert_eq!(total, Some(2 * 1024 * 1024));
+
+        let res = safe_read_text_file(
+            &big_file.to_string_lossy(),
+            Some(512),
+            std::slice::from_ref(&root_str),
+        )
+        .unwrap();
+        assert!(res.contains("showing first 512 of 2097152 bytes"));
+        assert!(res.len() < 1024);
+
+        // Large binary file is rejected cleanly via bounded read
+        let big_bin = dir.path().join("huge.bin");
+        let mut bin_bytes = vec![0u8; 64 * 1024];
+        bin_bytes[0] = b'X';
+        bin_bytes[10] = 0;
+        std::fs::write(&big_bin, &bin_bytes).unwrap();
+        assert!(safe_read_text_file(
+            &big_bin.to_string_lossy(),
+            Some(512),
+            std::slice::from_ref(&root_str)
+        )
+        .is_err());
     }
 }

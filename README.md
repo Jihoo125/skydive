@@ -68,6 +68,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Surprise Me! Dice, Retro Fanfare & Easter Eggs**: Click the **Dice** icon in the command bar (or run `/surprise`) to roll a fresh desktop prompt idea; enjoy `skydive fortune` (ASCII skydiver + pilot quotes), `skydive roll [NdM]` / `/roll`, `skydive coin` / `/coin`, `/confetti`, `/party` neon shimmer mode, and the classic Konami Code (`↑↑↓↓←→←→BA`) Easter egg!
   - **Authenticated Credential Encryption & Fail-Closed OS Keyring (v0.3.7)**: Replaced custom stream cipher with standard **AES-256-GCM** (`aes-gcm`) authenticated encryption using fresh 96-bit `OsRng` nonces, header AAD binding, zeroized OS-protected 256-bit keys (Windows DPAPI), and strictly fail-closed Linux Freedesktop Secret Service storage (never silently falls back to unprotected local files when no OS keyring is available).
   - **Symlink-Safe Recursive Traversal & Per-Entry Canonical Root Containment (v0.3.8)**: Hardened `safe_list_directory` and `safe_search_in_files` to skip symlinks without dereferencing, canonicalize every discovered entry, enforce allowed-root containment on every resolved path (blocking symlinks and Windows NTFS junctions that point outside allowed roots), and prevent directory traversal cycles.
+  - **Bounded Streaming Workspace Reads (v0.3.9)**: Replaced full-file `std::fs::read` in `safe_read_text_file` and `safe_search_in_files` with a bounded `File::open` + `.take(limit + 1)` reader so large files never load into memory beyond their strict byte cap.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -104,21 +105,21 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 ### Installation (Windows x64 & Linux x64)
 
 #### Windows 10/11 x64 (GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.3.6_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.6_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `Open-Skydive_0.3.9_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.9_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also toggle it anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints**.
 
 #### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
-1. Download `open-skydive_0.3.6_amd64.deb`, `open-skydive-0.3.6-1.x86_64.rpm`, or `Open-Skydive_0.3.6_amd64.AppImage` (plus standalone `skydive-0.3.6-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive_0.3.9_amd64.deb`, `open-skydive-0.3.9-1.x86_64.rpm`, or `Open-Skydive_0.3.9_amd64.AppImage` (plus standalone `skydive-0.3.9-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
-   sudo apt install scrot xdotool wmctrl xclip tesseract-ocr libsecret-tools
+   sudo apt install scrot xdotool wmctrl xclip tesseract-ocr libsecret-tools gnome-keyring
 
    # Wayland (Ubuntu / Debian)
-   sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools
+   sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.6_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.9_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 
