@@ -170,6 +170,16 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository (full tags for changelog)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Download Windows Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -194,3 +204,10 @@ jobs:
           name: "Open Skydive ${{ github.ref_name }}"
           generate_release_notes: true
           files: release-assets/*
+
+      - name: Announce Release on Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/notify-discord-release.mjs
