@@ -1,5 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::logging::redact_secrets;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const MAX_DIR_ENTRIES: usize = 150;
@@ -63,6 +64,60 @@ fn is_sensitive_fs_path(path: &Path) -> Option<String> {
     None
 }
 
+/// Canonicalizes configured allowed roots.
+/// Returns `None` if no roots were configured, or `Some(canonical_roots)` when containment must be enforced.
+fn resolve_canonical_roots(allowed_roots: &[String]) -> Option<Vec<PathBuf>> {
+    let clean_roots: Vec<String> = allowed_roots
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if clean_roots.is_empty() {
+        return None;
+    }
+    let resolved = clean_roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .collect();
+    Some(resolved)
+}
+
+fn is_within_canonical_roots(canonical: &Path, canonical_roots: &[PathBuf]) -> bool {
+    canonical_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+}
+
+/// Inspects a discovered directory entry without following symlinks, then canonicalizes it
+/// and verifies it is non-sensitive and remains inside `canonical_roots` (if configured).
+fn verify_discovered_entry(
+    entry_path: &Path,
+    canonical_roots: Option<&[PathBuf]>,
+) -> Option<(PathBuf, std::fs::Metadata)> {
+    // Reject symlinks without dereferencing them
+    let sym_meta = std::fs::symlink_metadata(entry_path).ok()?;
+    if sym_meta.file_type().is_symlink() {
+        return None;
+    }
+    if is_sensitive_fs_path(entry_path).is_some() {
+        return None;
+    }
+
+    // Canonicalize every discovered entry (also catches Windows NTFS junctions / reparse points)
+    let canonical = std::fs::canonicalize(entry_path).ok()?;
+    if is_sensitive_fs_path(&canonical).is_some() {
+        return None;
+    }
+    if let Some(roots) = canonical_roots {
+        if !is_within_canonical_roots(&canonical, roots) {
+            return None;
+        }
+    }
+
+    let meta = std::fs::metadata(&canonical).ok()?;
+    Some((canonical, meta))
+}
+
 /// Canonicalizes `raw_path`, rejects blocked secret locations, and enforces `allowed_roots` if configured.
 pub fn validate_safe_read_path(raw_path: &str, allowed_roots: &[String]) -> AppResult<PathBuf> {
     let trimmed = raw_path.trim();
@@ -78,23 +133,8 @@ pub fn validate_safe_read_path(raw_path: &str, allowed_roots: &[String]) -> AppR
         return Err(AppError::PermissionDenied(reason));
     }
 
-    let clean_roots: Vec<String> = allowed_roots
-        .iter()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .collect();
-
-    if !clean_roots.is_empty() {
-        let mut inside_root = false;
-        for root in &clean_roots {
-            if let Ok(canon_root) = std::fs::canonicalize(root) {
-                if canonical.starts_with(&canon_root) {
-                    inside_root = true;
-                    break;
-                }
-            }
-        }
-        if !inside_root {
+    if let Some(canon_roots) = resolve_canonical_roots(allowed_roots) {
+        if !is_within_canonical_roots(&canonical, &canon_roots) {
             return Err(AppError::PermissionDenied(format!(
                 "Path '{}' is outside your configured Allowed Folder Roots.",
                 canonical.display()
@@ -106,6 +146,7 @@ pub fn validate_safe_read_path(raw_path: &str, allowed_roots: &[String]) -> AppR
 }
 
 /// Lists entries in a directory (read-only, capped at 150 items, sorted folders first).
+/// Skips symlinks and canonicalizes every discovered entry to enforce root containment.
 pub fn safe_list_directory(raw_path: &str, allowed_roots: &[String]) -> AppResult<String> {
     let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
     if !canonical.is_dir() {
@@ -114,6 +155,9 @@ pub fn safe_list_directory(raw_path: &str, allowed_roots: &[String]) -> AppResul
             canonical.display()
         )));
     }
+
+    let effective_roots: Vec<PathBuf> = resolve_canonical_roots(allowed_roots)
+        .unwrap_or_else(|| vec![canonical.clone()]);
 
     let read_dir = std::fs::read_dir(&canonical).map_err(|e| {
         AppError::Perception(format!("Failed to list directory '{}': {}", canonical.display(), e))
@@ -125,20 +169,18 @@ pub fn safe_list_directory(raw_path: &str, allowed_roots: &[String]) -> AppResul
 
     for entry in read_dir.flatten() {
         let p = entry.path();
-        if is_sensitive_fs_path(&p).is_some() {
+        let Some((_canon_entry, meta)) = verify_discovered_entry(&p, Some(&effective_roots)) else {
             continue;
-        }
+        };
         total += 1;
         if dirs.len() + files.len() >= MAX_DIR_ENTRIES {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                dirs.push(format!("[DIR]  {}/", name));
-            } else {
-                files.push(format!("[FILE] {} ({} B)", name, meta.len()));
-            }
+        if meta.is_dir() {
+            dirs.push(format!("[DIR]  {}/", name));
+        } else {
+            files.push(format!("[FILE] {} ({} B)", name, meta.len()));
         }
     }
 
@@ -210,7 +252,8 @@ const SKIP_SEARCH_DIRS: &[&str] = &[
 ];
 
 /// Performs a read-only recursive case-insensitive text search across plain-text workspace files.
-/// Strictly enforces sensitive-path blocks, allowed folder roots, binary rejection, and secret redaction.
+/// Strictly avoids following symlinks, canonicalizes every discovered entry, verifies containment
+/// inside allowed roots, enforces sensitive-path blocks, rejects binaries, and redacts secrets.
 pub fn safe_search_in_files(
     raw_path: &str,
     query: &str,
@@ -223,9 +266,12 @@ pub fn safe_search_in_files(
     }
     let q_lower = q.to_ascii_lowercase();
     let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
+    let effective_roots: Vec<PathBuf> = resolve_canonical_roots(allowed_roots)
+        .unwrap_or_else(|| vec![canonical.clone()]);
     let cap = max_results.unwrap_or(40).clamp(1, 60);
 
     let mut stack: Vec<(PathBuf, usize)> = vec![(canonical.clone(), 0)];
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut visited_files = 0usize;
     let mut matches: Vec<String> = Vec::new();
 
@@ -233,16 +279,20 @@ pub fn safe_search_in_files(
         if matches.len() >= cap || visited_files >= 500 {
             break;
         }
-        if is_sensitive_fs_path(&curr).is_some() {
+        if is_sensitive_fs_path(&curr).is_some() || !is_within_canonical_roots(&curr, &effective_roots) {
             continue;
         }
 
-        if curr.is_file() {
+        let Ok(curr_meta) = std::fs::symlink_metadata(&curr) else {
+            continue;
+        };
+        if curr_meta.file_type().is_symlink() {
+            continue;
+        }
+
+        if curr_meta.is_file() {
             visited_files += 1;
-            let Ok(meta) = std::fs::metadata(&curr) else {
-                continue;
-            };
-            if meta.len() > 256 * 1024 {
+            if curr_meta.len() > 256 * 1024 {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&curr) else {
@@ -274,20 +324,25 @@ pub fn safe_search_in_files(
                     }
                 }
             }
-        } else if curr.is_dir() && depth < 6 {
+        } else if curr_meta.is_dir() && depth < 6 {
+            if !visited_dirs.insert(curr.clone()) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(&curr) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let p = entry.path();
                 let name_l = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if p.is_dir() && SKIP_SEARCH_DIRS.contains(&name_l.as_str()) {
+                let Some((canon_entry, entry_meta)) =
+                    verify_discovered_entry(&p, Some(&effective_roots))
+                else {
+                    continue;
+                };
+                if entry_meta.is_dir() && SKIP_SEARCH_DIRS.contains(&name_l.as_str()) {
                     continue;
                 }
-                if is_sensitive_fs_path(&p).is_some() {
-                    continue;
-                }
-                stack.push((p, depth + 1));
+                stack.push((canon_entry, depth + 1));
             }
         }
     }
@@ -401,5 +456,81 @@ mod tests {
         .unwrap();
         assert!(secret_hits.contains("[REDACTED"));
         assert!(!secret_hits.contains("sk-live-1234567890abcdef1234"));
+    }
+
+    #[test]
+    fn canonicalizes_discovered_entries_and_blocks_symlink_or_junction_root_escapes() {
+        let allowed_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        let inside_file = allowed_dir.path().join("inside.txt");
+        std::fs::write(&inside_file, "SAFE_NEEDLE_INSIDE").unwrap();
+
+        let outside_file = outside_dir.path().join("escaped.txt");
+        std::fs::write(&outside_file, "ESCAPED_NEEDLE_OUTSIDE").unwrap();
+
+        // Direct containment verification rejects outside canonical target
+        let canon_roots = resolve_canonical_roots(std::slice::from_ref(&allowed_str)).unwrap();
+        assert!(verify_discovered_entry(&inside_file, Some(&canon_roots)).is_some());
+        assert!(verify_discovered_entry(&outside_file, Some(&canon_roots)).is_none());
+
+        // Create a real directory link inside allowed_dir pointing to outside_dir
+        let link_dir = allowed_dir.path().join("escape_link");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(outside_dir.path(), &link_dir).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_dir(outside_dir.path(), &link_dir).is_ok()
+            || std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &outside_dir.path().to_string_lossy(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+
+        assert!(link_created, "expected symlink or NTFS junction to be created for escape test");
+
+        // safe_list_directory MUST omit the link escaping allowed_roots
+        let listed = safe_list_directory(&allowed_str, std::slice::from_ref(&allowed_str)).unwrap();
+        assert!(listed.contains("inside.txt"));
+        assert!(!listed.contains("escape_link"));
+
+        // safe_search_in_files MUST NOT follow the symlink/junction into outside_dir
+        let hits = safe_search_in_files(
+            &allowed_str,
+            "NEEDLE",
+            Some(20),
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert!(hits.contains("SAFE_NEEDLE_INSIDE"));
+        assert!(!hits.contains("ESCAPED_NEEDLE_OUTSIDE"));
+
+        // Also test file symlink on Unix (and Windows if Developer Mode allows)
+        let file_link = allowed_dir.path().join("sneaky.txt");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
+            assert!(verify_discovered_entry(&file_link, Some(&canon_roots)).is_none());
+            let hits2 = safe_search_in_files(
+                &allowed_str,
+                "ESCAPED_NEEDLE",
+                Some(20),
+                std::slice::from_ref(&allowed_str),
+            )
+            .unwrap();
+            assert!(!hits2.contains("ESCAPED_NEEDLE_OUTSIDE"));
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&outside_file, &file_link).is_ok() {
+                assert!(verify_discovered_entry(&file_link, Some(&canon_roots)).is_none());
+            }
+        }
     }
 }
