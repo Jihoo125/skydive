@@ -396,6 +396,7 @@ pub async fn check_for_updates(state: State<'_, AppState>) -> AppResult<UpdateCh
     let current = env!("CARGO_PKG_VERSION").to_string();
     let client = reqwest::Client::builder()
         .user_agent(format!("OpenSkydive/{}", current))
+        .redirect(crate::ai::client::same_origin_redirect_policy())
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| AppError::Internal(e.to_string()))?;

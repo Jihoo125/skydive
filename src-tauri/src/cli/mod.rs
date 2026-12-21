@@ -64,6 +64,10 @@ pub enum CliCommand {
     EndpointsTest {
         endpoint_id: Option<String>,
     },
+    EndpointsScan {
+        import_found: bool,
+        as_json: bool,
+    },
     WorkflowsList,
     WorkflowsRun {
         name_or_id: String,
@@ -84,6 +88,11 @@ pub enum CliCommand {
     History {
         limit: usize,
         as_json: bool,
+    },
+    HistoryShow {
+        session_id: String,
+        as_json: bool,
+        as_markdown: bool,
     },
     MemoryList,
     MemoryAdd {
@@ -125,6 +134,12 @@ pub enum CliCommand {
         out_path: Option<String>,
         blur_sensitive: bool,
     },
+    Completions {
+        shell: String,
+    },
+    UpdateCheck {
+        as_json: bool,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -158,6 +173,8 @@ COMMANDS:
   endpoints default <id>           Set an existing endpoint as default
   endpoints delete <id>            Delete an endpoint and wipe its OS credential
   endpoints test [id]              Test connectivity to default or specified endpoint
+  endpoints scan [--import] [--json]
+                                   Scan localhost (Ollama/LM Studio/vLLM/llama.cpp) for models
   workflows list                   List saved SQLite workflows
   workflows run <name|id>          Run a saved workflow with optional {{var}} substitution
       --var key=value              Provide template variable (repeatable)
@@ -168,6 +185,8 @@ COMMANDS:
       --dangerously-skip-permissions
                                    Unlock all execution permissions & auto-approve for THIS run only
   history [--limit <n>] [--json]   List recent local SQLite task sessions
+  history show <id|latest> [--json|--markdown]
+                                   Inspect or export a session's chronological event timeline
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
@@ -177,6 +196,9 @@ COMMANDS:
   fortune [--plain]                Print ASCII skydiver art + a random pilot fortune
   roll [NdM]                       Roll dice (default: 1d6, e.g. 2d20, 3d6, d100)
   coin                             Flip a coin (Heads or Tails)
+  completions <bash|zsh|fish|powershell>
+                                   Generate shell tab-completion script for skydive
+  update-check [--json]            Check GitHub Releases for a newer Open Skydive version
   path install [--dir <path>]      Add Open Skydive CLI directory to your user PATH
   path uninstall [--dir <path>]    Remove Open Skydive CLI directory from your user PATH
   path status [--dir <path>]       Check whether Open Skydive CLI directory is on PATH
@@ -199,6 +221,10 @@ EXAMPLES:
   skydive snap --out desktop.png --blur
   skydive fortune
   skydive roll 2d20
+  skydive endpoints scan --import
+  skydive history show latest --markdown
+  skydive completions powershell | Out-String | Invoke-Expression
+  skydive update-check
   skydive path install"#
 }
 
@@ -267,6 +293,23 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 "test" => Ok(CliCommand::EndpointsTest {
                     endpoint_id: args.get(2).cloned(),
                 }),
+                "scan" | "discover" => {
+                    let mut import_found = false;
+                    let mut as_json = false;
+                    for a in &args[2..] {
+                        match a.as_str() {
+                            "--import" | "--add" => import_found = true,
+                            "--json" => as_json = true,
+                            other => {
+                                return Err(format!("Unknown 'endpoints scan' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::EndpointsScan {
+                        import_found,
+                        as_json,
+                    })
+                }
                 "default" | "use" => {
                     let id = args
                         .get(2)
@@ -368,7 +411,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     })
                 }
                 other => Err(format!(
-                    "Unknown 'endpoints' subcommand '{}'. Use 'list', 'add', 'default <id>', 'delete <id>', or 'test [id]'.",
+                    "Unknown 'endpoints' subcommand '{}'. Use 'list', 'add', 'default <id>', 'delete <id>', 'test [id]', or 'scan [--import]'.",
                     other
                 )),
             }
@@ -498,6 +541,32 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
         }
         "history" => {
+            if args.get(1).map(String::as_str) == Some("show") {
+                let mut session_id = String::new();
+                let mut as_json = false;
+                let mut as_markdown = false;
+                for a in &args[2..] {
+                    match a.as_str() {
+                        "--json" => as_json = true,
+                        "--markdown" | "--md" => as_markdown = true,
+                        other if !other.starts_with('-') && session_id.is_empty() => {
+                            session_id = other.to_string();
+                        }
+                        other => return Err(format!("Unknown 'history show' option '{}'", other)),
+                    }
+                }
+                if session_id.is_empty() {
+                    return Err(
+                        "Usage: skydive history show <session-id|latest> [--json|--markdown]"
+                            .into(),
+                    );
+                }
+                return Ok(CliCommand::HistoryShow {
+                    session_id,
+                    as_json,
+                    as_markdown,
+                });
+            }
             let mut limit = 15usize;
             let mut as_json = false;
             let mut i = 1;
@@ -673,6 +742,25 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 blur_sensitive,
             })
         }
+        "completions" | "completion" => {
+            let shell = args
+                .get(1)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "bash" | "zsh" | "fish" | "powershell" | "pwsh"))
+                .ok_or_else(|| {
+                    "Usage: skydive completions <bash|zsh|fish|powershell>".to_string()
+                })?;
+            let normalized = if shell == "pwsh" {
+                "powershell".to_string()
+            } else {
+                shell
+            };
+            Ok(CliCommand::Completions { shell: normalized })
+        }
+        "update-check" | "check-update" => {
+            let as_json = args[1..].iter().any(|a| a == "--json");
+            Ok(CliCommand::UpdateCheck { as_json })
+        }
         "path" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("status");
             let mut dir = None;
@@ -788,6 +876,169 @@ fn entropy_seed() -> u64 {
     let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap_or([1; 8]));
     let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap_or([2; 8]));
     a ^ b.rotate_left(17) ^ (Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64)
+}
+
+/// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
+pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
+    let cmds = "run observe endpoints workflows permissions history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --json --dangerously-skip-permissions --ocr --blur --out --limit --var --name --url --model --protocol --api-key-env --default --no-vision --import --markdown --help --version";
+    match shell.trim().to_ascii_lowercase().as_str() {
+        "bash" => Ok(format!(
+            r#"_skydive_completions() {{
+    local cur prev
+    cur="${{COMP_WORDS[COMP_CWORD]}}"
+    prev="${{COMP_WORDS[COMP_CWORD-1]}}"
+    if [[ ${{COMP_CWORD}} -eq 1 ]]; then
+        COMPREPLY=( $(compgen -W "{cmds}" -- "$cur") )
+        return 0
+    fi
+    case "${{COMP_WORDS[1]}}" in
+        endpoints)
+            COMPREPLY=( $(compgen -W "list add default delete test scan --import --json" -- "$cur") )
+            ;;
+        workflows)
+            COMPREPLY=( $(compgen -W "list run --var --dry-run --json --dangerously-skip-permissions" -- "$cur") )
+            ;;
+        permissions)
+            COMPREPLY=( $(compgen -W "show set allow_app_launch allow_shell_commands allow_filesystem_read --json" -- "$cur") )
+            ;;
+        history)
+            COMPREPLY=( $(compgen -W "show latest --limit --json --markdown" -- "$cur") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
+            ;;
+        path)
+            COMPREPLY=( $(compgen -W "install uninstall status --dir" -- "$cur") )
+            ;;
+        *)
+            COMPREPLY=( $(compgen -W "{flags}" -- "$cur") )
+            ;;
+    esac
+}}
+complete -F _skydive_completions skydive
+"#
+        )),
+        "zsh" => Ok(format!(
+            r#"#compdef skydive
+_skydive() {{
+  local -a commands flags
+  commands=({cmds})
+  flags=({flags})
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+  else
+    _describe 'option' flags
+  fi
+}}
+compdef _skydive skydive
+"#
+        )),
+        "fish" => Ok(format!(
+            r#"# Fish completions for Open Skydive CLI (skydive)
+complete -c skydive -f
+for cmd in {cmds}
+    complete -c skydive -n "__fish_use_subcommand" -a "$cmd"
+end
+complete -c skydive -n "__fish_seen_subcommand_from run workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
+complete -c skydive -n "__fish_seen_subcommand_from run workflows" -l dry-run -d "Simulate without OS input"
+complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints update-check" -l json -d "Emit machine-readable JSON"
+complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan"
+complete -c skydive -n "__fish_seen_subcommand_from history" -a "show"
+complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set"
+complete -c skydive -n "__fish_seen_subcommand_from completions" -a "bash zsh fish powershell"
+complete -c skydive -n "__fish_seen_subcommand_from path" -a "install uninstall status"
+"#
+        )),
+        "powershell" | "pwsh" => Ok(format!(
+            r#"# PowerShell tab-completion for Open Skydive CLI (skydive)
+Register-ArgumentCompleter -Native -CommandName skydive,skydive.exe -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $cmds = @('{cmds_ps}')
+    $flags = @('{flags_ps}')
+    $tokens = $commandAst.ToString().Trim() -split '\s+'
+    $pool = if ($tokens.Count -le 2 -and -not $wordToComplete.StartsWith('-')) {{ $cmds }} else {{ $flags }}
+    $pool | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }}
+}}
+"#,
+            cmds_ps = cmds.replace(' ', "', '"),
+            flags_ps = flags.replace(' ', "', '")
+        )),
+        other => Err(format!(
+            "Unsupported shell '{}'. Use bash, zsh, fish, or powershell.",
+            other
+        )),
+    }
+}
+
+/// Resolves a session record from SQLite by `"latest"`, exact ID, or unique ID prefix.
+pub fn resolve_session_by_id_or_prefix(
+    db: &Database,
+    query: &str,
+) -> AppResult<crate::models::TaskSessionRecord> {
+    let sessions = db.list_sessions(500)?;
+    let q = query.trim();
+    if q.eq_ignore_ascii_case("latest") {
+        return sessions
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::InvalidInput("No local task sessions recorded yet.".into()));
+    }
+    if let Some(exact) = sessions.iter().find(|s| s.id.eq_ignore_ascii_case(q)) {
+        return Ok(exact.clone());
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let matches: Vec<_> = sessions
+        .into_iter()
+        .filter(|s| s.id.to_ascii_lowercase().starts_with(&q_lower))
+        .collect();
+    match matches.len() {
+        0 => Err(AppError::InvalidInput(format!(
+            "No task session found matching '{}'. Run 'skydive history' to see session IDs.",
+            q
+        ))),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(AppError::InvalidInput(format!(
+            "Prefix '{}' matched {} sessions; please supply a longer prefix.",
+            q, n
+        ))),
+    }
+}
+
+/// Formats a session and its chronological event timeline as clean Markdown.
+pub fn format_session_markdown_report(
+    session: &crate::models::TaskSessionRecord,
+    events: &[TaskEventRecord],
+) -> String {
+    let mut md = String::new();
+    md.push_str(&format!("# Open Skydive Session Report (`{}`)\n\n", session.id));
+    md.push_str(&format!("- **Instruction:** {}\n", session.instruction));
+    md.push_str(&format!("- **Status:** `{}`\n", session.status));
+    md.push_str(&format!("- **Steps:** {}\n", session.step_count));
+    if let Some(m) = &session.model_id {
+        md.push_str(&format!("- **Model:** `{}`\n", m));
+    }
+    md.push_str(&format!("- **Created:** {}\n", session.created_at.to_rfc3339()));
+    if let Some(summary) = &session.summary {
+        md.push_str(&format!("\n## Summary\n\n{}\n", summary));
+    }
+    md.push_str("\n## Event Timeline\n\n");
+    if events.is_empty() {
+        md.push_str("_No events recorded._\n");
+    } else {
+        for ev in events {
+            md.push_str(&format!(
+                "- `{}` **[{}]** {} — {}\n",
+                ev.timestamp.format("%H:%M:%S"),
+                ev.kind.to_ascii_uppercase(),
+                ev.title,
+                ev.detail
+            ));
+        }
+    }
+    md
 }
 
 /// Resolves Open Skydive's shared app data directory (matching Tauri 2's `app_data_dir()`).
@@ -1681,6 +1932,70 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("   '-----'");
             return Ok(0);
         }
+        CliCommand::Completions { shell } => {
+            let script = generate_shell_completions(&shell).map_err(AppError::InvalidInput)?;
+            print!("{}", script);
+            return Ok(0);
+        }
+        CliCommand::UpdateCheck { as_json } => {
+            let current = env!("CARGO_PKG_VERSION").to_string();
+            let client = reqwest::Client::builder()
+                .user_agent(format!("OpenSkydive-CLI/{}", current))
+                .redirect(crate::ai::client::same_origin_redirect_policy())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let resp = client
+                .get("https://api.github.com/repos/Jihoo125/skydive/releases/latest")
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await
+                .map_err(|e| AppError::AiProvider {
+                    status: None,
+                    message: format!("Update check failed: {}", e),
+                })?;
+            if !resp.status().is_success() {
+                return Err(AppError::AiProvider {
+                    status: Some(resp.status().as_u16()),
+                    message: format!("GitHub Releases returned HTTP {}", resp.status().as_u16()),
+                });
+            }
+            let val: serde_json::Value = resp.json().await.map_err(|e| AppError::AiProvider {
+                status: None,
+                message: format!("Invalid GitHub release payload: {}", e),
+            })?;
+            let latest = val
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&current)
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            let url = val
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://github.com/Jihoo125/skydive/releases")
+                .to_string();
+            let update_available = crate::commands::is_newer_version(&current, &latest);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "current_version": current,
+                        "latest_version": latest,
+                        "update_available": update_available,
+                        "release_url": url,
+                    }))?
+                );
+            } else if update_available {
+                println!(
+                    "Update available: v{} -> v{}\nDownload: {}",
+                    current, latest, url
+                );
+            } else {
+                println!("Open Skydive v{} is up to date (latest: v{}).", current, latest);
+            }
+            return Ok(0);
+        }
         CliCommand::PathInstall { dir } => {
             let (status, changed) = install_cli_to_path(dir.as_deref())?;
             if changed {
@@ -1930,6 +2245,75 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 );
                 Ok(1)
             }
+        }
+        CliCommand::EndpointsScan {
+            import_found,
+            as_json,
+        } => {
+            let found = crate::ai::discover_local_models().await;
+            let mut imported_count = 0usize;
+            if import_found && !found.is_empty() {
+                let existing = endpoints.list_endpoints().unwrap_or_default();
+                let had_any = !existing.is_empty();
+                for (idx, m) in found.iter().enumerate() {
+                    let already = existing
+                        .iter()
+                        .any(|e| e.base_url == m.base_url && e.model_id == m.model_id);
+                    if already {
+                        continue;
+                    }
+                    let mut cfg = EndpointConfig::default();
+                    cfg.display_name = format!("{} — {}", m.server_name, m.model_id);
+                    cfg.provider_name = "local".into();
+                    cfg.base_url = m.base_url.clone();
+                    cfg.api_path = m.api_path.clone();
+                    cfg.model_id = m.model_id.clone();
+                    cfg.protocol = m.protocol;
+                    cfg.capabilities.supports_vision = m.likely_vision;
+                    cfg.is_default = !had_any && idx == 0;
+                    if endpoints
+                        .upsert_endpoint(EndpointUpsertRequest {
+                            config: cfg,
+                            api_key: None,
+                        })
+                        .is_ok()
+                    {
+                        imported_count += 1;
+                    }
+                }
+            }
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "discovered": found,
+                        "imported": imported_count,
+                    }))?
+                );
+                return Ok(0);
+            }
+            if found.is_empty() {
+                println!(
+                    "No local AI servers detected on localhost (checked Ollama :11434, LM Studio :1234, vLLM :8000, llama.cpp :8080)."
+                );
+                return Ok(0);
+            }
+            println!("Discovered {} local model(s):", found.len());
+            for m in &found {
+                println!(
+                    "  - [{}] {} | {} ({})",
+                    m.server_name,
+                    m.model_id,
+                    m.base_url,
+                    if m.likely_vision { "vision" } else { "text" }
+                );
+            }
+            if import_found {
+                println!("Imported {} new endpoint(s) into SQLite.", imported_count);
+            } else {
+                println!("Tip: Run 'skydive endpoints scan --import' to save discovered models automatically.");
+            }
+            Ok(0)
         }
         CliCommand::WorkflowsList => {
             let wfs = db.list_workflows()?;
@@ -2197,15 +2581,59 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 return Ok(0);
             }
             for s in sessions {
-                let preview: String = s.instruction.chars().take(72).collect();
+                let short_id: String = s.id.chars().take(8).collect();
+                let preview: String = s.instruction.chars().take(64).collect();
                 println!(
-                    "{} | {:<10} | steps={:<2} | {} | {}",
+                    "{} | {} | {:<10} | steps={:<2} | {} | {}",
+                    short_id,
                     s.created_at.format("%Y-%m-%d %H:%M"),
                     s.status,
                     s.step_count,
                     s.model_id.as_deref().unwrap_or("-"),
                     preview
                 );
+            }
+            Ok(0)
+        }
+        CliCommand::HistoryShow {
+            session_id,
+            as_json,
+            as_markdown,
+        } => {
+            let session = resolve_session_by_id_or_prefix(&db, &session_id)?;
+            let events = db.list_session_events(&session.id)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session": session,
+                        "events": events,
+                    }))?
+                );
+            } else if as_markdown {
+                print!("{}", format_session_markdown_report(&session, &events));
+            } else {
+                println!("Session     : {}", session.id);
+                println!("Instruction : {}", session.instruction);
+                println!(
+                    "Status      : {} (steps={}, model={})",
+                    session.status,
+                    session.step_count,
+                    session.model_id.as_deref().unwrap_or("-")
+                );
+                if let Some(summary) = &session.summary {
+                    println!("Summary     : {}", summary);
+                }
+                println!("Events ({}):", events.len());
+                for ev in &events {
+                    println!(
+                        "  {} [{}] {} — {}",
+                        ev.timestamp.format("%H:%M:%S"),
+                        ev.kind.to_ascii_uppercase(),
+                        ev.title,
+                        ev.detail
+                    );
+                }
             }
             Ok(0)
         }
@@ -2603,5 +3031,83 @@ mod tests {
         assert_eq!(pilot_rank_for_completed(12), ("Solo Skydiver", Some(25)));
         assert_eq!(pilot_rank_for_completed(99), ("Stratosphere Legend", None));
         assert!(!pick_fortune_for_seed(12345).is_empty());
+    }
+
+    #[test]
+    fn parses_v0311_cli_subcommands_completions_and_session_lookup() {
+        assert_eq!(
+            parse_cli_args(&["completions".into(), "powershell".into()]),
+            Ok(CliCommand::Completions {
+                shell: "powershell".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["completions".into(), "pwsh".into()]),
+            Ok(CliCommand::Completions {
+                shell: "powershell".into()
+            })
+        );
+        assert!(parse_cli_args(&["completions".into(), "cmd".into()]).is_err());
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "scan".into(), "--import".into(), "--json".into()]),
+            Ok(CliCommand::EndpointsScan {
+                import_found: true,
+                as_json: true
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "show".into(), "latest".into(), "--markdown".into()]),
+            Ok(CliCommand::HistoryShow {
+                session_id: "latest".into(),
+                as_json: false,
+                as_markdown: true
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["update-check".into(), "--json".into()]),
+            Ok(CliCommand::UpdateCheck { as_json: true })
+        );
+
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(shell).unwrap();
+            assert!(script.contains("skydive"));
+            assert!(script.contains("dangerously-skip-permissions"));
+        }
+
+        // Test prefix & latest session resolution + Markdown report export
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("hist.db")).unwrap();
+        let now = Utc::now();
+        let s1 = crate::models::TaskSessionRecord {
+            id: "abcd1234-0000-4000-8000-000000000001".into(),
+            instruction: "Open calculator".into(),
+            endpoint_id: None,
+            model_id: Some("gpt-4o".into()),
+            status: "completed".into(),
+            summary: Some("Opened calculator cleanly.".into()),
+            step_count: 2,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_session(&s1).unwrap();
+        let ev = TaskEventRecord {
+            id: "ev-1".into(),
+            session_id: s1.id.clone(),
+            kind: "action".into(),
+            title: "Launch calc".into(),
+            detail: "OK".into(),
+            risk_level: None,
+            timestamp: now,
+        };
+        db.append_task_event(&ev).unwrap();
+
+        assert_eq!(resolve_session_by_id_or_prefix(&db, "latest").unwrap().id, s1.id);
+        assert_eq!(resolve_session_by_id_or_prefix(&db, "abcd12").unwrap().id, s1.id);
+        assert!(resolve_session_by_id_or_prefix(&db, "zzzzzz").is_err());
+
+        let md = format_session_markdown_report(&s1, &[ev]);
+        assert!(md.contains("# Open Skydive Session Report"));
+        assert!(md.contains("Open calculator"));
+        assert!(md.contains("Launch calc"));
     }
 }
