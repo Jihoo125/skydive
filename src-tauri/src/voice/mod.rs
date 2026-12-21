@@ -37,7 +37,8 @@ pub struct VoiceService {
 impl VoiceService {
     pub fn new(credentials: Arc<dyn CredentialStore>, logger: DiagnosticLogger) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent("OpenSkydive-Voice/0.1.0")
+            .user_agent(concat!("OpenSkydive-Voice/", env!("CARGO_PKG_VERSION")))
+            .redirect(crate::ai::client::same_origin_redirect_policy())
             .build()
             .expect("failed to build voice reqwest client");
         Self {

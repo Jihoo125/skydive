@@ -572,6 +572,28 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
     }
 }
 
+/// Creates a private (`0700`) per-user temporary file path on Linux so transient desktop
+/// screenshots and OCR buffers are never placed in world-readable `/tmp`.
+#[cfg(target_os = "linux")]
+pub(crate) fn private_linux_temp_file(prefix: &str, ext: &str) -> AppResult<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base_dir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|d| std::path::PathBuf::from(d).join("open-skydive"))
+        .unwrap_or_else(|| crate::cli::default_app_data_dir().join(".tmp"));
+
+    std::fs::create_dir_all(&base_dir)?;
+    let _ = std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700));
+    Ok(base_dir.join(format!(
+        "open-skydive-{}-{}.{}",
+        prefix,
+        uuid::Uuid::new_v4(),
+        ext
+    )))
+}
+
 #[cfg(target_os = "linux")]
 pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
     use std::process::Command;
@@ -582,10 +604,7 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
         ));
     }
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "open-skydive-cap-{}.png",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_path = private_linux_temp_file("cap", "png")?;
     let tmp_str = tmp_path.to_string_lossy().to_string();
     let wayland = std::env::var("WAYLAND_DISPLAY")
         .map(|v| !v.trim().is_empty())

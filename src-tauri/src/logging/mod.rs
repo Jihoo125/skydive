@@ -29,6 +29,22 @@ pub fn redact_secrets(input: &str) -> String {
                 "[REDACTED_KEY]",
             ),
             (
+                Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").expect("valid regex"),
+                "[REDACTED_KEY]",
+            ),
+            (
+                Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").expect("valid regex"),
+                "[REDACTED_KEY]",
+            ),
+            (
+                Regex::new(r"\bAKIA[0-9A-Z]{16}\b").expect("valid regex"),
+                "[REDACTED_KEY]",
+            ),
+            (
+                Regex::new(r"\bAIza[0-9A-Za-z_\-]{20,}\b").expect("valid regex"),
+                "[REDACTED_KEY]",
+            ),
+            (
                 Regex::new(r"\bBearer\s+[A-Za-z0-9_\-\.=]{12,}\b").expect("valid regex"),
                 "Bearer [REDACTED]",
             ),
@@ -53,6 +69,11 @@ impl DiagnosticLogger {
     pub fn new(log_dir: Option<&Path>) -> Self {
         let log_file = log_dir.and_then(|dir| {
             fs::create_dir_all(dir).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
             Some(dir.join("open-skydive.log"))
         });
 
@@ -86,7 +107,14 @@ impl DiagnosticLogger {
         }
 
         if let Some(path) = &self.log_file {
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(path) {
                 let _ = writeln!(
                     file,
                     "{} [{}] [{}] {}",
@@ -173,6 +201,13 @@ mod tests {
         assert!(!safe.contains("sk-proj-supersecret"));
         assert!(!safe.contains("mysecretvalue123"));
         assert!(safe.contains("[REDACTED]"));
+
+        let cloud = "ghp_1234567890abcdef1234567890abcd AKIAIOSFODNN7EXAMPLE AIzaSyD-ExampleKey1234567890abcde sk-ant-api03-abcdefghijklmnop";
+        let safe_cloud = redact_secrets(cloud);
+        assert!(!safe_cloud.contains("ghp_123456"));
+        assert!(!safe_cloud.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!safe_cloud.contains("AIzaSyD"));
+        assert!(!safe_cloud.contains("sk-ant-api03"));
     }
 
     #[test]

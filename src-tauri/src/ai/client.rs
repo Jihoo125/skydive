@@ -81,9 +81,12 @@ pub fn build_headers(endpoint: &EndpointConfig, api_key: Option<&str>) -> AppRes
         }
         let name = HeaderName::from_bytes(key.as_bytes())
             .map_err(|_| AppError::Config(format!("Invalid custom header name: '{}'", key)))?;
-        let val = HeaderValue::from_str(v).map_err(|_| {
+        let mut val = HeaderValue::from_str(v).map_err(|_| {
             AppError::Config(format!("Invalid value for custom header '{}'", key))
         })?;
+        if is_sensitive_header_name(key) {
+            val.set_sensitive(true);
+        }
         headers.insert(name, val);
     }
 
@@ -130,6 +133,32 @@ pub fn extract_error_message(status: u16, body: &str) -> String {
     };
 
     redact_secrets(&raw)
+}
+
+/// Returns true only when `to` preserves scheme, host, and effective port of `from`.
+/// Blocks cross-host redirects and HTTPS-to-HTTP downgrades so custom API key headers never leak.
+pub fn is_same_origin_redirect(from: &Url, to: &Url) -> bool {
+    from.scheme().eq_ignore_ascii_case(to.scheme())
+        && from.host_str().map(|h| h.to_ascii_lowercase())
+            == to.host_str().map(|h| h.to_ascii_lowercase())
+        && from.port_or_known_default() == to.port_or_known_default()
+}
+
+/// Builds a strict reqwest redirect policy permitting only same-origin redirects (max 5 hops).
+pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("Too many HTTP redirects (max 5)");
+        }
+        if let Some(prev) = attempt.previous().last() {
+            if !is_same_origin_redirect(prev, attempt.url()) {
+                return attempt.error(
+                    "Blocked cross-origin HTTP redirect to protect API credentials",
+                );
+            }
+        }
+        attempt.follow()
+    })
 }
 
 pub fn is_retryable_status(status: u16) -> bool {
@@ -251,9 +280,28 @@ mod tests {
         let mut ep = EndpointConfig::default();
         ep.custom_headers
             .insert("X-Custom-Tenant".into(), "acme-dev".into());
+        ep.custom_headers
+            .insert("X-API-Key".into(), "secret-custom-key".into());
         let headers = build_headers(&ep, Some("sk-test-123")).unwrap();
         assert_eq!(headers.get("Authorization").unwrap(), "Bearer sk-test-123");
+        assert!(headers.get("Authorization").unwrap().is_sensitive());
         assert_eq!(headers.get("X-Custom-Tenant").unwrap(), "acme-dev");
+        assert!(!headers.get("X-Custom-Tenant").unwrap().is_sensitive());
+        assert!(headers.get("X-API-Key").unwrap().is_sensitive());
+    }
+
+    #[test]
+    fn validates_same_origin_redirects_and_blocks_cross_origin_or_downgrade() {
+        let base = Url::parse("https://api.example.com/v1/chat/completions").unwrap();
+        let same = Url::parse("https://api.example.com:443/v2/chat/completions").unwrap();
+        let other_host = Url::parse("https://evil.example.net/steal").unwrap();
+        let downgrade = Url::parse("http://api.example.com/v1/chat/completions").unwrap();
+        let other_port = Url::parse("https://api.example.com:8443/v1/chat").unwrap();
+
+        assert!(is_same_origin_redirect(&base, &same));
+        assert!(!is_same_origin_redirect(&base, &other_host));
+        assert!(!is_same_origin_redirect(&base, &downgrade));
+        assert!(!is_same_origin_redirect(&base, &other_port));
     }
 
     #[test]

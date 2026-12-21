@@ -308,16 +308,27 @@ pub fn recognize_bgra_image(
         });
     };
 
-    let tmp_path = std::env::temp_dir().join(format!(
-        "open-skydive-ocr-{}.png",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp_path = match crate::perception::capture::private_linux_temp_file("ocr", "png") {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(OcrOutput {
+                available: false,
+                note: Some(format!("Failed preparing private temp dir for OCR: {}", e)),
+                ..Default::default()
+            });
+        }
+    };
     if let Err(e) = img_buf.save(&tmp_path) {
         return Ok(OcrOutput {
             available: false,
             note: Some(format!("Failed writing temp PNG for Tesseract OCR: {}", e)),
             ..Default::default()
         });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
     }
 
     let lang = preferred_language

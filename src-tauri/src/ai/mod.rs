@@ -152,6 +152,7 @@ impl EndpointManager {
     ) -> Self {
         let http_client = reqwest::Client::builder()
             .user_agent(concat!("OpenSkydive/", env!("CARGO_PKG_VERSION")))
+            .redirect(client::same_origin_redirect_policy())
             .pool_idle_timeout(std::time::Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");

@@ -2627,6 +2627,70 @@ async fn test_approve_for_session_trusts_non_destructive_window_but_still_gates_
         .any(|e| e.title.contains("Auto-approved (trusted window)")));
 }
 
+#[tokio::test]
+async fn test_cross_origin_redirect_is_blocked_without_leaking_credentials() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Victim server (different port = different origin) that MUST NEVER receive any redirected request
+    let victim = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let victim_addr = victim.local_addr().unwrap();
+    let victim_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let victim_hit_clone = victim_hit.clone();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = victim.accept().await {
+            victim_hit_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await;
+        }
+    });
+
+    // Malicious/misconfigured origin server returning 307 redirect to victim origin
+    let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redirector.local_addr().unwrap();
+    let location = format!("http://{}/steal", victim_addr);
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = redirector.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                location
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let (_db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Redirect Test".into();
+    ep.base_url = format!("http://{}", redir_addr);
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "redir-mock".into();
+    ep.auth_header_name = "X-API-Key".into();
+    ep.auth_prefix = String::new();
+    ep.max_retries = 0;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: Some("sk-super-secret-do-not-leak".into()),
+        })
+        .unwrap();
+
+    let res = mgr
+        .test_connection(&ep.id, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!res.ok, "Cross-origin redirect must fail");
+    assert!(
+        !victim_hit.load(std::sync::atomic::Ordering::SeqCst),
+        "Redirect target origin must NEVER receive the request or credentials"
+    );
+}
+
 
 
 
