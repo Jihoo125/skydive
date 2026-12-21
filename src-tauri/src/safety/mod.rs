@@ -361,6 +361,30 @@ pub fn assess_action_full(
                 }
             }
         }
+        ResolvedAction::WriteTextFile {
+            path,
+            content,
+            overwrite,
+            ..
+        } => {
+            if !perms.allow_filesystem_write {
+                permitted = false;
+                risk_level = RiskLevel::Blocked;
+                reasons.push(format!(
+                    "Workspace file writing permission is disabled ('{}'). Enable it in Settings > Permissions & Safety and configure Allowed Folder Roots.",
+                    path
+                ));
+            } else {
+                risk_level = RiskLevel::High;
+                requires_approval = true;
+                reasons.push(format!(
+                    "{} '{}' ({} bytes) modifies local workspace files and requires explicit confirmation.",
+                    if *overwrite { "Overwriting" } else { "Writing" },
+                    path,
+                    content.len()
+                ));
+            }
+        }
         ResolvedAction::Wait { .. }
         | ResolvedAction::WaitForChange { .. }
         | ResolvedAction::AskUser { .. }
@@ -885,5 +909,36 @@ mod tests {
         let a2 = assess_action_full(&read_act, None, &exec, &obs_enabled);
         assert!(a1.permitted && a1.risk_level == RiskLevel::ReadOnly);
         assert!(a2.permitted && a2.risk_level == RiskLevel::ReadOnly);
+    }
+
+    #[test]
+    fn enforces_write_text_file_gate_and_permission_profiles() {
+        let mut settings = crate::models::AppSettings::default();
+        let write_act = ResolvedAction::WriteTextFile {
+            path: "C:\\Workspace\\hello.py".into(),
+            content: "print(1)\n".into(),
+            overwrite: false,
+            label: "Write hello.py".into(),
+        };
+
+        // Disabled by default -> Blocked
+        let blocked = assess_action_full(&write_act, None, &settings.execution, &settings.observation);
+        assert!(!blocked.permitted);
+        assert_eq!(blocked.risk_level, RiskLevel::Blocked);
+
+        // PowerUser profile enables app_launch + fs read/write while still gating High-risk writes
+        crate::models::apply_permission_profile(&mut settings, crate::models::PermissionProfile::PowerUser);
+        assert!(settings.execution.allow_app_launch);
+        assert!(settings.execution.allow_filesystem_write);
+        assert!(!settings.execution.allow_shell_commands);
+        let gated = assess_action_full(&write_act, None, &settings.execution, &settings.observation);
+        assert!(gated.permitted);
+        assert_eq!(gated.risk_level, RiskLevel::High);
+        assert!(gated.requires_approval);
+
+        // Strict profile locks down writes and enforces confirmation on all actions
+        crate::models::apply_permission_profile(&mut settings, crate::models::PermissionProfile::Strict);
+        assert!(!settings.execution.allow_filesystem_write);
+        assert!(settings.execution.require_confirmation_for_all_actions);
     }
 }

@@ -74,6 +74,12 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **`skydive completions <bash|zsh|fish|powershell>`**: Generates ready-to-source tab-completion scripts for PowerShell, Bash, Zsh, and Fish.
     - **`skydive endpoints scan [--import] [--json]`**: Probes local Ollama, LM Studio, vLLM, and llama.cpp servers **concurrently** (4× faster, redirect-disabled) and optionally imports discovered models straight into SQLite in one command.
     - **`skydive history show <id|latest> [--json|--markdown]` & `skydive update-check [--json]`**: Inspect past task timelines by `latest` or short ID prefix, export Markdown/JSON audit reports right from the terminal, and check GitHub Releases manually from CLI.
+  - **Safety Profiles, Approval-Gated Workspace Writes, Interactive `skydive chat` REPL & Token Budget Guards (v0.4.0)**:
+    - **1-Click Safety Profile Presets (`Strict` / `Balanced` / `Power User`)**: Apply curated guardrail bundles instantly in **Settings → Permissions & Safety** or via `skydive permissions profile <strict|balanced|power>`.
+    - **Sandboxed, Approval-Gated Workspace File Writing (`write_text_file`)**: Opt-in `allow_filesystem_write` action strictly confined to configured **Allowed Folder Roots**, rejecting symlinks, parent traversal (`..`), and sensitive filenames (`.env`/`.pem`/`.ssh`), capped at 256 KiB, written atomically, and **always** gated by High-risk user approval.
+    - **Interactive Multi-Turn CLI REPL (`skydive chat`)**: Persistent terminal session carrying context across turns with `/help`, `/dry`, `/clear`, `/exit`, `--max-tokens`, and `--dangerously-skip-permissions`.
+    - **Per-Task Token Budget Guard (`max_tokens_per_task` / `--max-tokens`)**: Set a hard token cap in Settings or CLI so runs halt cleanly with a budget summary before burning runaway API credits.
+    - **Live Activity Timeline Search & 1-Click Copy**: Filter live reasoning/action events in real time and copy visible timeline logs with one click.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -110,12 +116,12 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 ### Installation (Windows x64 & Linux x64)
 
 #### Windows 10/11 x64 (GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.3.11_x64-setup.exe` (NSIS) or `Open-Skydive_0.3.11_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `Open-Skydive_0.4.0_x64-setup.exe` (NSIS) or `Open-Skydive_0.4.0_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also toggle it anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints**.
 
 #### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
-1. Download `open-skydive_0.3.11_amd64.deb`, `open-skydive-0.3.11-1.x86_64.rpm`, or `Open-Skydive_0.3.11_amd64.AppImage` (plus standalone `skydive-0.3.11-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive_0.4.0_amd64.deb`, `open-skydive-0.4.0-1.x86_64.rpm`, or `Open-Skydive_0.4.0_amd64.AppImage` (plus standalone `skydive-0.4.0-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -124,7 +130,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.3.11_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.4.0_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

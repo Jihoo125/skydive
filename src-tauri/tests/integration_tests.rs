@@ -2691,6 +2691,118 @@ async fn test_cross_origin_redirect_is_blocked_without_leaking_credentials() {
     );
 }
 
+#[tokio::test]
+async fn test_v040_write_text_file_approval_gate_and_token_budget_guard() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root_str = workspace.path().to_string_lossy().to_string();
+    let target_file = workspace.path().join("created.txt");
+    let target_str = target_file.to_string_lossy().to_string();
+    let target_for_srv = target_str.clone();
+
+    let (base_url, _) = spawn_mock_server(move |_req, s| {
+        let plan = if s == 0 {
+            serde_json::json!({
+                "reasoning_summary": "Write greeting file inside workspace",
+                "plan_steps": ["Write created.txt"],
+                "goal_status": "in_progress",
+                "actions": [{
+                    "type": "write_text_file",
+                    "path": target_for_srv,
+                    "content": "hello from open skydive 0.4.0\n",
+                    "overwrite": false,
+                    "description": "Write created.txt"
+                }]
+            })
+        } else {
+            serde_json::json!({
+                "reasoning_summary": "Done writing",
+                "plan_steps": [],
+                "goal_status": "completed",
+                "user_message": "Created file cleanly.",
+                "actions": []
+            })
+        };
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "v040-mock",
+                "usage": { "prompt_tokens": 300, "completion_tokens": 100, "total_tokens": 400 },
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.observation.allowed_fs_roots = vec![root_str.clone()];
+    settings.execution.allow_filesystem_write = true;
+    settings.agent.action_settle_delay_ms = 20;
+    settings.agent.max_tokens_per_task = Some(500); // Step 1 uses 400 (<500), Step 2 reaches 800 (>=500 -> clean budget stop!)
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "v040 Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "v040-mock".into();
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Workspace"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    let _sid = orch
+        .start_task("Create created.txt in workspace".into(), Some(ep.id))
+        .unwrap();
+
+    // Must prompt for approval before writing the file
+    let mut appr_id = None;
+    for _ in 0..80 {
+        if let Some(req) = orch.current_state().pending_approval {
+            appr_id = Some(req.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    orch.submit_approval(&appr_id.expect("expected write_text_file approval"), ApprovalDecision::Approve)
+        .unwrap();
+
+    // Wait for completion (token budget hit on step 2 -> clean stop with budget notice)
+    let mut final_msg = None;
+    for _ in 0..100 {
+        let st = orch.current_state();
+        if st.status == AgentStatus::Completed {
+            final_msg = st.final_message;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "hello from open skydive 0.4.0\n"
+    );
+    assert!(
+        final_msg.unwrap_or_default().contains("token budget"),
+        "Expected clean token budget halt message on step 2"
+    );
+}
+
 
 
 

@@ -81,6 +81,7 @@ export interface ExecutionPermissions {
   allow_app_switching: boolean;
   allow_app_launch: boolean;
   allow_shell_commands: boolean;
+  allow_filesystem_write?: boolean;
   require_confirmation_for_consequential: boolean;
   require_confirmation_for_all_actions: boolean;
   require_confirmation_for_sensitive_windows: boolean;
@@ -149,6 +150,7 @@ export interface PrivacySettings {
 
 export interface AgentSettings {
   max_steps_per_task: number;
+  max_tokens_per_task?: number | null;
   action_settle_delay_ms: number;
   smooth_cursor_movement: boolean;
   prefer_uia_over_coordinates: boolean;

@@ -181,6 +181,7 @@ pub struct ExecutionPermissions {
     pub allow_app_switching: bool,
     pub allow_app_launch: bool,
     pub allow_shell_commands: bool,
+    pub allow_filesystem_write: bool,
     pub require_confirmation_for_consequential: bool,
     pub require_confirmation_for_all_actions: bool,
     pub require_confirmation_for_sensitive_windows: bool,
@@ -197,12 +198,89 @@ impl Default for ExecutionPermissions {
             allow_app_switching: true,
             allow_app_launch: false,
             allow_shell_commands: false,
+            allow_filesystem_write: false,
             require_confirmation_for_consequential: true,
             require_confirmation_for_all_actions: false,
             require_confirmation_for_sensitive_windows: true,
             require_confirmation_for_form_submit: true,
             require_confirmation_for_file_deletion: true,
             allowed_window_patterns: Vec::new(),
+        }
+    }
+}
+
+/// Curated 1-click safety permission presets balancing convenience and guardrails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionProfile {
+    Strict,
+    Balanced,
+    PowerUser,
+}
+
+impl PermissionProfile {
+    pub fn parse_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "safe" | "locked" => Some(Self::Strict),
+            "balanced" | "default" | "standard" => Some(Self::Balanced),
+            "power" | "power_user" | "poweruser" | "dev" | "developer" => Some(Self::PowerUser),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Strict => "Strict",
+            Self::Balanced => "Balanced",
+            Self::PowerUser => "Power User",
+        }
+    }
+}
+
+/// Applies a named Safety Profile preset to `AppSettings` without clearing user allowlists or privacy blur.
+pub fn apply_permission_profile(settings: &mut AppSettings, profile: PermissionProfile) {
+    match profile {
+        PermissionProfile::Strict => {
+            settings.observation.allow_filesystem_read = false;
+            settings.execution.allow_mouse_control = true;
+            settings.execution.allow_keyboard_input = true;
+            settings.execution.allow_app_switching = true;
+            settings.execution.allow_app_launch = false;
+            settings.execution.allow_shell_commands = false;
+            settings.execution.allow_filesystem_write = false;
+            settings.execution.require_confirmation_for_consequential = true;
+            settings.execution.require_confirmation_for_all_actions = true;
+            settings.execution.require_confirmation_for_sensitive_windows = true;
+            settings.execution.require_confirmation_for_form_submit = true;
+            settings.execution.require_confirmation_for_file_deletion = true;
+        }
+        PermissionProfile::Balanced => {
+            settings.observation.allow_filesystem_read = false;
+            settings.execution.allow_mouse_control = true;
+            settings.execution.allow_keyboard_input = true;
+            settings.execution.allow_app_switching = true;
+            settings.execution.allow_app_launch = false;
+            settings.execution.allow_shell_commands = false;
+            settings.execution.allow_filesystem_write = false;
+            settings.execution.require_confirmation_for_consequential = true;
+            settings.execution.require_confirmation_for_all_actions = false;
+            settings.execution.require_confirmation_for_sensitive_windows = true;
+            settings.execution.require_confirmation_for_form_submit = true;
+            settings.execution.require_confirmation_for_file_deletion = true;
+        }
+        PermissionProfile::PowerUser => {
+            settings.observation.allow_filesystem_read = true;
+            settings.execution.allow_mouse_control = true;
+            settings.execution.allow_keyboard_input = true;
+            settings.execution.allow_app_switching = true;
+            settings.execution.allow_app_launch = true;
+            settings.execution.allow_shell_commands = false;
+            settings.execution.allow_filesystem_write = true;
+            settings.execution.require_confirmation_for_consequential = true;
+            settings.execution.require_confirmation_for_all_actions = false;
+            settings.execution.require_confirmation_for_sensitive_windows = true;
+            settings.execution.require_confirmation_for_form_submit = true;
+            settings.execution.require_confirmation_for_file_deletion = true;
         }
     }
 }
@@ -364,6 +442,7 @@ impl Default for PrivacySettings {
 #[serde(default)]
 pub struct AgentSettings {
     pub max_steps_per_task: u32,
+    pub max_tokens_per_task: Option<u64>,
     pub action_settle_delay_ms: u64,
     pub smooth_cursor_movement: bool,
     pub prefer_uia_over_coordinates: bool,
@@ -380,6 +459,7 @@ impl Default for AgentSettings {
     fn default() -> Self {
         Self {
             max_steps_per_task: 25,
+            max_tokens_per_task: None,
             action_settle_delay_ms: 650,
             smooth_cursor_movement: true,
             prefer_uia_over_coordinates: true,

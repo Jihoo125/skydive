@@ -103,6 +103,14 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    WriteTextFile {
+        path: String,
+        content: String,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -307,6 +315,23 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Search '{}' in '{}'", query, path)
+                }
+            }
+            ProposedAction::WriteTextFile {
+                path,
+                content,
+                overwrite,
+                description,
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!(
+                        "{} text file '{}' ({} bytes)",
+                        if *overwrite { "Overwrite" } else { "Write" },
+                        path,
+                        content.len()
+                    )
                 }
             }
             ProposedAction::KeyPress { key, description } => {

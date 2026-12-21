@@ -82,6 +82,7 @@ const DEFAULT_SETTINGS: AppSettings = {
     allow_app_switching: true,
     allow_app_launch: false,
     allow_shell_commands: false,
+    allow_filesystem_write: false,
     require_confirmation_for_consequential: true,
     require_confirmation_for_all_actions: false,
     require_confirmation_for_sensitive_windows: true,
@@ -144,6 +145,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   },
   agent: {
     max_steps_per_task: 25,
+    max_tokens_per_task: null,
     action_settle_delay_ms: 650,
     smooth_cursor_movement: true,
     prefer_uia_over_coordinates: true,

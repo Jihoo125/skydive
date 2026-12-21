@@ -294,6 +294,112 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === "permissions" && (
               <>
                 <div className="section-card">
+                  <h3 className="section-title">Safety Profile Presets</h3>
+                  <p className="section-desc">
+                    Apply a balanced set of observation and execution guardrails in one click. Fine-tune individual toggles below anytime.
+                  </p>
+                  <div className="form-grid-3">
+                    {(
+                      [
+                        {
+                          id: "strict",
+                          title: "Strict",
+                          desc: "Confirm every action; app launch & workspace file tools disabled.",
+                          apply: () => ({
+                            ...draft,
+                            observation: { ...draft.observation, allow_filesystem_read: false },
+                            execution: {
+                              ...draft.execution,
+                              allow_mouse_control: true,
+                              allow_keyboard_input: true,
+                              allow_app_switching: true,
+                              allow_app_launch: false,
+                              allow_shell_commands: false,
+                              allow_filesystem_write: false,
+                              require_confirmation_for_consequential: true,
+                              require_confirmation_for_all_actions: true,
+                              require_confirmation_for_sensitive_windows: true,
+                              require_confirmation_for_form_submit: true,
+                              require_confirmation_for_file_deletion: true,
+                            },
+                          }),
+                        },
+                        {
+                          id: "balanced",
+                          title: "Balanced",
+                          desc: "Recommended default: confirms consequential & sensitive actions.",
+                          apply: () => ({
+                            ...draft,
+                            observation: { ...draft.observation, allow_filesystem_read: false },
+                            execution: {
+                              ...draft.execution,
+                              allow_mouse_control: true,
+                              allow_keyboard_input: true,
+                              allow_app_switching: true,
+                              allow_app_launch: false,
+                              allow_shell_commands: false,
+                              allow_filesystem_write: false,
+                              require_confirmation_for_consequential: true,
+                              require_confirmation_for_all_actions: false,
+                              require_confirmation_for_sensitive_windows: true,
+                              require_confirmation_for_form_submit: true,
+                              require_confirmation_for_file_deletion: true,
+                            },
+                          }),
+                        },
+                        {
+                          id: "power",
+                          title: "Power User",
+                          desc: "Enables app launch & sandboxed workspace read/write (still confirms writes & risky clicks).",
+                          apply: () => ({
+                            ...draft,
+                            observation: { ...draft.observation, allow_filesystem_read: true },
+                            execution: {
+                              ...draft.execution,
+                              allow_mouse_control: true,
+                              allow_keyboard_input: true,
+                              allow_app_switching: true,
+                              allow_app_launch: true,
+                              allow_shell_commands: false,
+                              allow_filesystem_write: true,
+                              require_confirmation_for_consequential: true,
+                              require_confirmation_for_all_actions: false,
+                              require_confirmation_for_sensitive_windows: true,
+                              require_confirmation_for_form_submit: true,
+                              require_confirmation_for_file_deletion: true,
+                            },
+                          }),
+                        },
+                      ] as const
+                    ).map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className="btn"
+                        style={{
+                          flexDirection: "column",
+                          alignItems: "flex-start",
+                          textAlign: "left",
+                          padding: "10px 12px",
+                          height: "auto",
+                          gap: 4,
+                        }}
+                        onClick={() => {
+                          void commitSettings(preset.apply()).then(() =>
+                            onNotify(`Applied '${preset.title}' Safety Profile.`, "success")
+                          );
+                        }}
+                      >
+                        <span style={{ fontWeight: 650, fontSize: 13 }}>{preset.title}</span>
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)", whiteSpace: "normal" }}>
+                          {preset.desc}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="section-card">
                   <h3 className="section-title">Observation Permissions (Read-Only)</h3>
                   <p className="section-desc">
                     Controls what desktop state Open Skydive is allowed to observe. Observation is strictly separated from action execution.
@@ -496,6 +602,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ["allow_keyboard_input", "Allow Keyboard Input", "Type text and press keyboard shortcuts."],
                       ["allow_app_switching", "Allow Window Switching", "Focus and bring open applications to foreground."],
                       ["allow_app_launch", "Allow Launching Applications", "Launch desktop apps (requires confirmation when enabled)."],
+                      ["allow_filesystem_write", "Allow Workspace File Writing (Sandboxed, Approval-Gated)", "Create/update UTF-8 text files strictly inside Allowed Folder Roots (always prompts for approval)."],
                       ["allow_shell_commands", "Allow Shell / Script Executables", "Off by default. Even when enabled, shell commands ALWAYS require explicit per-action approval."],
                       ["require_confirmation_for_consequential", "Confirm Consequential Actions", "Pause before Send, Submit, Delete, Purchase, Uninstall, or App Launch."],
                       ["require_confirmation_for_form_submit", "Confirm Form Submits & Sending Messages", "Ask before pressing Enter / Ctrl+Enter in mail, chat, or forms."],
@@ -511,7 +618,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                       <input
                         type="checkbox"
-                        checked={draft.execution[key]}
+                        checked={Boolean(draft.execution[key])}
                         onChange={(e) =>
                           void commitSettings({
                             ...draft,
@@ -553,7 +660,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === "general" && (
               <div className="section-card">
                 <h3 className="section-title">General &amp; Agent Orchestration</h3>
-                <div className="form-grid-2">
+                <div className="form-grid-3">
                   <div className="field">
                     <label>Max Steps Per Task</label>
                     <input
@@ -568,6 +675,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           agent: { ...draft.agent, max_steps_per_task: Number(e.target.value) || 25 },
                         })
                       }
+                    />
+                  </div>
+                  <div className="field">
+                    <label>Token Budget Cap (Optional)</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step={5000}
+                      placeholder="Unlimited"
+                      aria-label="Max token budget per task"
+                      value={draft.agent.max_tokens_per_task ?? ""}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const parsed = raw === "" ? null : Math.max(0, Number(raw) || 0);
+                        void commitSettings({
+                          ...draft,
+                          agent: {
+                            ...draft.agent,
+                            max_tokens_per_task: parsed && parsed > 0 ? parsed : null,
+                          },
+                        });
+                      }}
                     />
                   </div>
                   <div className="field">

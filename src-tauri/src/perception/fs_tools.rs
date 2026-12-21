@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 const MAX_DIR_ENTRIES: usize = 150;
 const MAX_READ_BYTES: usize = 8192;
 const MAX_SEARCH_FILE_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BYTES: usize = 256 * 1024;
 
 /// Path segments and filenames that are ALWAYS denied from agent filesystem reads for security.
 const BLOCKED_PATH_SEGMENTS: &[&str] = &[
@@ -263,6 +264,167 @@ pub fn safe_read_text_file(
     } else {
         Ok(format!("File: {}\n{}", canonical.display(), redacted))
     }
+}
+
+/// Safely creates or updates a UTF-8 plain-text file strictly inside configured `allowed_roots`.
+/// Requires non-empty `allowed_roots`, rejects symlinks & sensitive filenames, caps payload at 256 KiB,
+/// verifies canonical parent containment, respects `overwrite`, and writes atomically.
+pub fn safe_write_text_file(
+    raw_path: &str,
+    content: &str,
+    overwrite: bool,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Target file path cannot be empty".into()));
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "File write exceeds maximum allowed size ({} > {} bytes)",
+            content.len(),
+            MAX_WRITE_BYTES
+        )));
+    }
+    if content.as_bytes().contains(&0u8) {
+        return Err(AppError::InvalidInput(
+            "write_text_file only writes plain UTF-8 text (NUL bytes rejected)".into(),
+        ));
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace file writing requires at least one configured Allowed Folder Root in Settings > Permissions & Safety.".into(),
+        ));
+    };
+    if canon_roots.is_empty() {
+        return Err(AppError::PermissionDenied(
+            "None of your configured Allowed Folder Roots exist on disk.".into(),
+        ));
+    }
+
+    let target = PathBuf::from(trimmed);
+    if target.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(AppError::PermissionDenied(
+            "Parent directory traversal ('..') is not allowed in write_text_file paths.".into(),
+        ));
+    }
+    if let Some(reason) = is_sensitive_fs_path(&target) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    let file_name = target.file_name().ok_or_else(|| {
+        AppError::InvalidInput(format!("Path '{}' has no valid file name", trimmed))
+    })?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "Path '{}' must include a parent directory inside an Allowed Folder Root",
+            trimmed
+        ))
+    })?;
+
+    // Walk up to nearest existing ancestor, rejecting symlinks along the way, and verify it lives inside allowed_roots
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = parent.to_path_buf();
+    while !probe.exists() {
+        let Some(seg) = probe.file_name() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Parent directory '{}' does not reside inside any Allowed Folder Root.",
+                parent.display()
+            )));
+        };
+        missing_segments.push(seg.to_os_string());
+        let Some(next_p) = probe.parent() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Parent directory '{}' does not reside inside any Allowed Folder Root.",
+                parent.display()
+            )));
+        };
+        probe = next_p.to_path_buf();
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Writing through a symlinked directory is blocked.".into(),
+            ));
+        }
+    }
+    let mut canon_parent = std::fs::canonicalize(&probe).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve parent '{}': {}", probe.display(), e))
+    })?;
+    if !is_within_canonical_roots(&canon_parent, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Target directory '{}' is outside your configured Allowed Folder Roots.",
+            canon_parent.display()
+        )));
+    }
+
+    // Create missing nested subdirectories strictly under verified canonical root
+    for seg in missing_segments.into_iter().rev() {
+        canon_parent = canon_parent.join(&seg);
+        if let Some(reason) = is_sensitive_fs_path(&canon_parent) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+        std::fs::create_dir_all(&canon_parent)?;
+        canon_parent = std::fs::canonicalize(&canon_parent)?;
+        if !is_within_canonical_roots(&canon_parent, &canon_roots) {
+            return Err(AppError::PermissionDenied(
+                "Resolved target subdirectory escaped Allowed Folder Roots.".into(),
+            ));
+        }
+    }
+
+    let final_path = canon_parent.join(file_name);
+    if let Some(reason) = is_sensitive_fs_path(&final_path) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Overwriting a symlink target is blocked.".into(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "'{}' is an existing directory, not a file",
+                final_path.display()
+            )));
+        }
+        if !overwrite {
+            return Err(AppError::InvalidInput(format!(
+                "File '{}' already exists and overwrite=false. Set overwrite=true to replace it.",
+                final_path.display()
+            )));
+        }
+    }
+
+    let tmp_name = format!(
+        ".{}.skydive-tmp-{}",
+        file_name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = canon_parent.join(tmp_name);
+    std::fs::write(&tmp_path, content.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        AppError::Perception(format!("Failed writing temp file '{}': {}", tmp_path.display(), e))
+    })?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        AppError::Perception(format!(
+            "Failed committing '{}' atomically: {}",
+            final_path.display(),
+            e
+        ))
+    })?;
+
+    Ok(format!(
+        "Wrote {} bytes to {} (overwrite={})",
+        content.len(),
+        final_path.display(),
+        overwrite
+    ))
 }
 
 const SKIP_SEARCH_DIRS: &[&str] = &[
@@ -594,6 +756,87 @@ mod tests {
             &big_bin.to_string_lossy(),
             Some(512),
             std::slice::from_ref(&root_str)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn safe_write_text_file_enforces_roots_overwrite_sensitivity_and_atomic_write() {
+        let allowed_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        let target = allowed_dir.path().join("nested").join("hello.py");
+
+        // Refuses writing when no allowed_roots are configured
+        assert!(safe_write_text_file(&target.to_string_lossy(), "print('hi')\n", false, &[]).is_err());
+
+        // Refuses writing outside allowed_roots
+        let outside_target = outside_dir.path().join("evil.txt");
+        assert!(safe_write_text_file(
+            &outside_target.to_string_lossy(),
+            "nope",
+            false,
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+
+        // Refuses sensitive filenames (.env, .pem) and parent traversal (..)
+        let env_target = allowed_dir.path().join(".env");
+        assert!(safe_write_text_file(
+            &env_target.to_string_lossy(),
+            "SECRET=1",
+            false,
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+        let traversal = format!("{}\\..\\escape.txt", allowed_str);
+        assert!(safe_write_text_file(
+            &traversal,
+            "nope",
+            false,
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+
+        // Writes nested UTF-8 file cleanly inside allowed root
+        let ok = safe_write_text_file(
+            &target.to_string_lossy(),
+            "print('hello v0.4.0')\n",
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert!(ok.contains("Wrote"));
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "print('hello v0.4.0')\n"
+        );
+
+        // Refuses overwrite when overwrite=false; succeeds when overwrite=true
+        assert!(safe_write_text_file(
+            &target.to_string_lossy(),
+            "updated",
+            false,
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+        safe_write_text_file(
+            &target.to_string_lossy(),
+            "updated",
+            true,
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "updated");
+
+        // Rejects oversized payloads (> 256 KiB)
+        let huge = "X".repeat(300 * 1024);
+        assert!(safe_write_text_file(
+            &target.to_string_lossy(),
+            &huge,
+            true,
+            std::slice::from_ref(&allowed_str)
         )
         .is_err());
     }

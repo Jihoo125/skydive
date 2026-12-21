@@ -25,6 +25,7 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "list_directory", "path": "C:\\Users\\Me\\Documents", "description": "List files in a folder (read-only, requires workspace file read permission)" },
     { "type": "read_text_file", "path": "C:\\Users\\Me\\Documents\\README.md", "description": "Read a plain-text file (read-only, secret-redacted)" },
     { "type": "search_in_files", "path": "C:\\Users\\Me\\Projects", "query": "handleSubmit", "max_results": 30, "description": "Search plain-text files recursively (read-only, secret-redacted)" },
+    { "type": "write_text_file", "path": "C:\\Users\\Me\\Projects\\hello.py", "content": "print('hello')\n", "overwrite": false, "description": "Create or update a UTF-8 text file inside configured Allowed Folder Roots (approval-gated)" },
     { "type": "hotkey", "keys": ["Ctrl", "L"], "description": "Focus address bar" },
     { "type": "key_press", "key": "Enter", "description": "Confirm" },
     { "type": "scroll", "x": 640, "y": 400, "delta_x": 0, "delta_y": -360, "description": "Scroll down" },

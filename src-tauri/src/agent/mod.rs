@@ -12,7 +12,9 @@ use crate::models::{
     TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
-use crate::perception::fs_tools::{safe_list_directory, safe_read_text_file, safe_search_in_files};
+use crate::perception::fs_tools::{
+    safe_list_directory, safe_read_text_file, safe_search_in_files, safe_write_text_file,
+};
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
 use crate::safety::{
@@ -1212,6 +1214,26 @@ impl TaskOrchestrator {
                     });
                 }
 
+                // Enforce optional per-task token budget guard before executing further actions
+                if let Some(budget) = settings.agent.max_tokens_per_task.filter(|&b| b > 0) {
+                    let used = self.current_state().metrics.total_tokens;
+                    if used >= budget {
+                        let msg = format!(
+                            "Stopped cleanly: task reached configured token budget ({} / {} tokens).",
+                            used, budget
+                        );
+                        self.record_event(
+                            &session_id,
+                            "warning",
+                            "Token budget reached",
+                            &msg,
+                            None,
+                            settings.privacy.save_task_history,
+                        );
+                        return Ok(msg);
+                    }
+                }
+
                 let plan: AgentPlanResponse = match parse_agent_plan(&ai_resp.text) {
                     Ok(p) => p,
                     Err(parse_err) => {
@@ -1734,6 +1756,34 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_read_only_denied".into(),
                                         detail: format!("File search failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::WriteTextFile {
+                                path,
+                                content,
+                                overwrite,
+                                ..
+                            } => {
+                                let target = path.clone();
+                                let body = content.clone();
+                                let ov = *overwrite;
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_write_text_file(&target, &body, ov, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(msg)) => ActionExecutionReport {
+                                        method: "fs_write".into(),
+                                        detail: msg,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_write_denied".into(),
+                                        detail: format!("File write failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),

@@ -3,8 +3,8 @@ use crate::ai::EndpointManager;
 use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest, MemoryItemRecord,
-    TaskEventRecord,
+    apply_permission_profile, ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest,
+    MemoryItemRecord, PermissionProfile, TaskEventRecord,
 };
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
@@ -75,6 +75,7 @@ pub enum CliCommand {
         endpoint_id: Option<String>,
         dry_run: bool,
         max_steps: Option<u32>,
+        max_tokens: Option<u64>,
         as_json: bool,
         dangerously_skip_permissions: bool,
     },
@@ -84,6 +85,16 @@ pub enum CliCommand {
     PermissionsSet {
         key: String,
         value: bool,
+    },
+    PermissionsProfile {
+        profile: PermissionProfile,
+    },
+    Chat {
+        endpoint_id: Option<String>,
+        dry_run: bool,
+        max_steps: Option<u32>,
+        max_tokens: Option<u64>,
+        dangerously_skip_permissions: bool,
     },
     History {
         limit: usize,
@@ -108,6 +119,7 @@ pub enum CliCommand {
         endpoint_id: Option<String>,
         dry_run: bool,
         max_steps: Option<u32>,
+        max_tokens: Option<u64>,
         as_json: bool,
         dangerously_skip_permissions: bool,
     },
@@ -153,13 +165,23 @@ COMMANDS:
       --endpoint <id>              Use a specific configured AI endpoint ID
       --dry-run                    Simulate planning & safety gates without OS input
       --max-steps <n>              Override max steps for this run
+      --max-tokens <n>             Stop cleanly if token usage reaches this budget
       --json                       Print machine-readable JSON run summary on completion
       --dangerously-skip-permissions
                                    Unlock all execution permissions (including app launch & shell)
                                    and auto-approve confirmations for THIS run only
+  chat [OPTIONS]                   Start an interactive multi-turn terminal agent REPL
+      --endpoint <id>              Use a specific configured AI endpoint ID
+      --dry-run                    Simulate planning without OS input
+      --max-steps <n>              Override max steps per turn
+      --max-tokens <n>             Set per-turn token budget cap
+      --dangerously-skip-permissions
+                                   Unlock all execution permissions for this chat session
   observe [--ocr] [--json]         Inspect active window, monitors, UI elements, and optional OCR
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
+  permissions profile <strict|balanced|power>
+                                   Apply a 1-click Safety Profile preset to SQLite settings
   endpoints list                   List configured AI endpoints (secrets are never printed)
   endpoints add                    Add a new AI endpoint from the terminal (key stored securely)
       --name <label>               Display name (required)
@@ -214,6 +236,8 @@ EXAMPLES:
   skydive observe --ocr
   skydive run "Summarize the active window" --json
   skydive run --dangerously-skip-permissions "open notepad, make a new file, enter hi"
+  skydive chat --dry-run
+  skydive permissions profile power
   skydive permissions set allow_app_launch true
   skydive workflows run "Research Topic" --var topic="Rust Tauri 2" --dry-run
   skydive history --limit 10
@@ -426,6 +450,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     let mut endpoint_id = None;
                     let mut dry_run = false;
                     let mut max_steps = None;
+                    let mut max_tokens = None;
                     let mut as_json = false;
                     let mut dangerously_skip_permissions = false;
                     let mut i = 2;
@@ -470,6 +495,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                                 max_steps = Some(n.clamp(1, 100));
                                 i += 2;
                             }
+                            "--max-tokens" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--max-tokens requires a number".to_string())?;
+                                let n: u64 = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --max-tokens value '{}'", val))?;
+                                max_tokens = Some(n.max(500));
+                                i += 2;
+                            }
                             "--json" => {
                                 as_json = true;
                                 i += 1;
@@ -493,6 +528,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         endpoint_id,
                         dry_run,
                         max_steps,
+                        max_tokens,
                         as_json,
                         dangerously_skip_permissions,
                     })
@@ -534,8 +570,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     };
                     Ok(CliCommand::PermissionsSet { key, value })
                 }
+                "profile" => {
+                    let raw = args.get(2).ok_or_else(|| {
+                        "Usage: skydive permissions profile <strict|balanced|power>".to_string()
+                    })?;
+                    let profile = PermissionProfile::parse_loose(raw).ok_or_else(|| {
+                        format!(
+                            "Unknown profile '{}'. Choose strict, balanced, or power.",
+                            raw
+                        )
+                    })?;
+                    Ok(CliCommand::PermissionsProfile { profile })
+                }
                 other => Err(format!(
-                    "Unknown 'permissions' subcommand '{}'. Use 'show' or 'set <key> <true|false>'.",
+                    "Unknown 'permissions' subcommand '{}'. Use 'show', 'set <key> <true|false>', or 'profile <strict|balanced|power>'.",
                     other
                 )),
             }
@@ -638,10 +686,67 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 as_json,
             })
         }
+        "chat" | "repl" => {
+            let mut endpoint_id = None;
+            let mut dry_run = false;
+            let mut max_steps = None;
+            let mut max_tokens = None;
+            let mut dangerously_skip_permissions = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--endpoint" | "-e" => {
+                        endpoint_id = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--endpoint requires an endpoint ID".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--dangerously-skip-permissions" => {
+                        dangerously_skip_permissions = true;
+                        i += 1;
+                    }
+                    "--max-steps" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-steps requires a number".to_string())?;
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-steps value '{}'", val))?;
+                        max_steps = Some(n.clamp(1, 100));
+                        i += 2;
+                    }
+                    "--max-tokens" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-tokens requires a number".to_string())?;
+                        let n: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-tokens value '{}'", val))?;
+                        max_tokens = Some(n.max(500));
+                        i += 2;
+                    }
+                    other => return Err(format!("Unknown 'chat' option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::Chat {
+                endpoint_id,
+                dry_run,
+                max_steps,
+                max_tokens,
+                dangerously_skip_permissions,
+            })
+        }
         "run" => {
             let mut endpoint_id = None;
             let mut dry_run = false;
             let mut max_steps = None;
+            let mut max_tokens = None;
             let mut as_json = false;
             let mut dangerously_skip_permissions = false;
             let mut prompt_parts = Vec::new();
@@ -677,6 +782,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         max_steps = Some(n.clamp(1, 100));
                         i += 2;
                     }
+                    "--max-tokens" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-tokens requires a number".to_string())?;
+                        let n: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-tokens value '{}'", val))?;
+                        max_tokens = Some(n.max(500));
+                        i += 2;
+                    }
                     other => {
                         prompt_parts.push(other.to_string());
                         i += 1;
@@ -686,7 +801,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let instruction = prompt_parts.join(" ").trim().to_string();
             if instruction.is_empty() {
                 return Err(
-                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--json] [--dangerously-skip-permissions]"
+                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--max-tokens <n>] [--json] [--dangerously-skip-permissions]"
                         .into(),
                 );
             }
@@ -695,6 +810,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 endpoint_id,
                 dry_run,
                 max_steps,
+                max_tokens,
                 as_json,
                 dangerously_skip_permissions,
             })
@@ -880,8 +996,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run observe endpoints workflows permissions history memory doctor stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --json --dangerously-skip-permissions --ocr --blur --out --limit --var --name --url --model --protocol --api-key-env --default --no-vision --import --markdown --help --version";
+    let cmds = "run chat observe endpoints workflows permissions history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --json --dangerously-skip-permissions --ocr --blur --out --limit --var --name --url --model --protocol --api-key-env --default --no-vision --import --markdown --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -1630,6 +1746,7 @@ pub fn apply_dangerously_skip_permissions(settings: &mut AppSettings) {
     settings.execution.allow_app_switching = true;
     settings.execution.allow_app_launch = true;
     settings.execution.allow_shell_commands = true;
+    settings.execution.allow_filesystem_write = true;
     settings.execution.require_confirmation_for_consequential = false;
     settings.execution.require_confirmation_for_all_actions = false;
     settings.execution.require_confirmation_for_sensitive_windows = false;
@@ -1654,6 +1771,7 @@ pub fn apply_permission_flag(settings: &mut AppSettings, key: &str, value: bool)
         "allow_app_switching" => settings.execution.allow_app_switching = value,
         "allow_app_launch" => settings.execution.allow_app_launch = value,
         "allow_shell_commands" => settings.execution.allow_shell_commands = value,
+        "allow_filesystem_write" => settings.execution.allow_filesystem_write = value,
         "require_confirmation_for_consequential" => {
             settings.execution.require_confirmation_for_consequential = value
         }
@@ -1704,8 +1822,10 @@ async fn execute_interactive_task(
     endpoint_id: Option<String>,
     dry_run: bool,
     max_steps: Option<u32>,
+    max_tokens: Option<u64>,
     as_json: bool,
     dangerously_skip_permissions: bool,
+    continue_context: bool,
 ) -> AppResult<i32> {
     let resolved_instruction = if instruction == "-" {
         let mut buf = String::new();
@@ -1723,12 +1843,16 @@ async fn execute_interactive_task(
 
     let original_settings = db.load_settings()?;
     let mut effective_settings = original_settings.clone();
-    let needs_override = dry_run || max_steps.is_some() || dangerously_skip_permissions;
+    let needs_override =
+        dry_run || max_steps.is_some() || max_tokens.is_some() || dangerously_skip_permissions;
     if dry_run {
         effective_settings.agent.dry_run_mode = true;
     }
     if let Some(ms) = max_steps {
         effective_settings.agent.max_steps_per_task = ms;
+    }
+    if let Some(mt) = max_tokens {
+        effective_settings.agent.max_tokens_per_task = Some(mt);
     }
     if dangerously_skip_permissions {
         apply_dangerously_skip_permissions(&mut effective_settings);
@@ -1774,7 +1898,11 @@ async fn execute_interactive_task(
         );
     }
 
-    let session_id = orchestrator.start_task(resolved_instruction.clone(), endpoint_id)?;
+    let session_id = orchestrator.start_task_with_options(
+        resolved_instruction.clone(),
+        endpoint_id,
+        continue_context,
+    )?;
 
     let mut handled_approval_id = String::new();
     let mut handled_question_id = String::new();
@@ -2340,6 +2468,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             endpoint_id,
             dry_run,
             max_steps,
+            max_tokens,
             as_json,
             dangerously_skip_permissions,
         } => {
@@ -2385,8 +2514,10 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 effective_ep,
                 dry_run,
                 max_steps,
+                max_tokens,
                 as_json,
                 dangerously_skip_permissions,
+                false,
             )
             .await
         }
@@ -2413,6 +2544,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("  allow_app_switching                  = {}", settings.execution.allow_app_switching);
             println!("  allow_app_launch                     = {}", settings.execution.allow_app_launch);
             println!("  allow_shell_commands                 = {}", settings.execution.allow_shell_commands);
+            println!("  allow_filesystem_write               = {}", settings.execution.allow_filesystem_write);
             println!("  require_confirmation_for_consequential      = {}", settings.execution.require_confirmation_for_consequential);
             println!("  require_confirmation_for_all_actions        = {}", settings.execution.require_confirmation_for_all_actions);
             println!("  require_confirmation_for_sensitive_windows  = {}", settings.execution.require_confirmation_for_sensitive_windows);
@@ -2425,6 +2557,78 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             apply_permission_flag(&mut settings, &key, value)?;
             db.save_settings(&settings)?;
             println!("Updated permission '{}' = {}", key, value);
+            Ok(0)
+        }
+        CliCommand::PermissionsProfile { profile } => {
+            let mut settings = db.load_settings()?;
+            apply_permission_profile(&mut settings, profile);
+            db.save_settings(&settings)?;
+            println!("Applied Safety Profile '{}' to Open Skydive settings.", profile.label());
+            Ok(0)
+        }
+        CliCommand::Chat {
+            endpoint_id,
+            mut dry_run,
+            max_steps,
+            max_tokens,
+            dangerously_skip_permissions,
+        } => {
+            println!(
+                "Open Skydive Interactive Chat REPL v{} (type /help, /dry, /clear, or /exit)",
+                env!("CARGO_PKG_VERSION")
+            );
+            if dangerously_skip_permissions {
+                eprintln!("[WARNING] --dangerously-skip-permissions active for this chat session.");
+            }
+            let mut turn = 0usize;
+            loop {
+                let prompt = format!(
+                    "\nskydive{}> ",
+                    if dry_run { " [dry]" } else { "" }
+                );
+                let line = read_line_prompt_stderr(&prompt);
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "/exit" | "/quit" | "exit" | "quit" => {
+                        println!("Goodbye!");
+                        break;
+                    }
+                    "/help" => {
+                        println!("REPL commands: /dry (toggle dry-run), /clear (reset follow-up context), /exit");
+                        continue;
+                    }
+                    "/dry" => {
+                        dry_run = !dry_run;
+                        println!("Dry-run mode is now {}.", if dry_run { "ON" } else { "OFF" });
+                        continue;
+                    }
+                    "/clear" => {
+                        turn = 0;
+                        println!("Follow-up context reset.");
+                        continue;
+                    }
+                    _ => {}
+                }
+                let _ = execute_interactive_task(
+                    &db,
+                    &endpoints,
+                    vault.clone(),
+                    logger.clone(),
+                    trimmed.to_string(),
+                    endpoint_id.clone(),
+                    dry_run,
+                    max_steps,
+                    max_tokens,
+                    false,
+                    dangerously_skip_permissions,
+                    turn > 0,
+                )
+                .await;
+                turn += 1;
+            }
             Ok(0)
         }
         CliCommand::Snap {
@@ -2716,6 +2920,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             endpoint_id,
             dry_run,
             max_steps,
+            max_tokens,
             as_json,
             dangerously_skip_permissions,
         } => {
@@ -2728,8 +2933,10 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 endpoint_id,
                 dry_run,
                 max_steps,
+                max_tokens,
                 as_json,
                 dangerously_skip_permissions,
+                false,
             )
             .await
         }
@@ -2834,6 +3041,8 @@ mod tests {
                 "--dangerously-skip-permissions".into(),
                 "--max-steps".into(),
                 "10".into(),
+                "--max-tokens".into(),
+                "25000".into(),
                 "--endpoint".into(),
                 "ep-2".into(),
                 "Open".into(),
@@ -2844,6 +3053,7 @@ mod tests {
                 endpoint_id: Some("ep-2".into()),
                 dry_run: true,
                 max_steps: Some(10),
+                max_tokens: Some(25000),
                 as_json: true,
                 dangerously_skip_permissions: true,
             })
@@ -2866,6 +3076,7 @@ mod tests {
                 endpoint_id: None,
                 dry_run: true,
                 max_steps: None,
+                max_tokens: None,
                 as_json: false,
                 dangerously_skip_permissions: true,
             })
@@ -2884,6 +3095,27 @@ mod tests {
             Ok(CliCommand::PermissionsSet {
                 key: "allow_app_launch".into(),
                 value: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["permissions".into(), "profile".into(), "power".into()]),
+            Ok(CliCommand::PermissionsProfile {
+                profile: PermissionProfile::PowerUser
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "chat".into(),
+                "--dry-run".into(),
+                "--max-tokens".into(),
+                "12000".into()
+            ]),
+            Ok(CliCommand::Chat {
+                endpoint_id: None,
+                dry_run: true,
+                max_steps: None,
+                max_tokens: Some(12000),
+                dangerously_skip_permissions: false,
             })
         );
         assert_eq!(

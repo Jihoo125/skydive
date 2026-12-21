@@ -106,6 +106,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
 }) => {
   const [tab, setTab] = useState<"live" | "history">("live");
   const [liveFilter, setLiveFilter] = useState<"all" | "actions" | "reasoning" | "alerts">("all");
+  const [liveQuery, setLiveQuery] = useState("");
   const [showApprovalPayload, setShowApprovalPayload] = useState(false);
   const [historyQuery, setHistoryQuery] = useState("");
   const [historyStatusFilter, setHistoryStatusFilter] = useState("all");
@@ -129,13 +130,37 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   const question = agentState.pending_question;
 
   const filteredLiveEvents = events.filter((ev) => {
-    if (liveFilter === "all") return true;
-    if (liveFilter === "actions") return ev.kind === "action";
-    if (liveFilter === "reasoning") return ev.kind === "reasoning";
-    return ["warning", "error", "approval_requested", "approval_denied", "cancelled"].includes(
-      ev.kind
+    const matchesTab =
+      liveFilter === "all"
+        ? true
+        : liveFilter === "actions"
+        ? ev.kind === "action"
+        : liveFilter === "reasoning"
+        ? ev.kind === "reasoning"
+        : ["warning", "error", "approval_requested", "approval_denied", "cancelled"].includes(
+            ev.kind
+          );
+    if (!matchesTab) return false;
+    const q = liveQuery.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      ev.title.toLowerCase().includes(q) ||
+      ev.detail.toLowerCase().includes(q) ||
+      ev.kind.toLowerCase().includes(q)
     );
   });
+
+  const handleCopyTimeline = () => {
+    const lines = filteredLiveEvents.map(
+      (ev) => `[${formatTime(ev.timestamp)}] [${ev.kind.toUpperCase()}] ${ev.title} — ${ev.detail}`
+    );
+    const joined = lines.join("\n");
+    if (onCopyResult) {
+      onCopyResult(joined);
+    } else if (navigator.clipboard) {
+      void navigator.clipboard.writeText(joined);
+    }
+  };
 
   useEffect(() => {
     setShowApprovalPayload(false);
@@ -599,7 +624,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
               </div>
             ) : (
               <>
-                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   {(
                     [
                       ["all", `All (${events.length})`],
@@ -617,6 +642,31 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                       {label}
                     </button>
                   ))}
+                  <div style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: "auto" }}>
+                    <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                      <Search
+                        size={12}
+                        style={{ position: "absolute", left: 8, color: "var(--text-muted)", pointerEvents: "none" }}
+                      />
+                      <input
+                        className="input"
+                        style={{ padding: "4px 8px 4px 24px", fontSize: 12, width: 150 }}
+                        placeholder="Search timeline…"
+                        aria-label="Filter live events"
+                        value={liveQuery}
+                        onChange={(e) => setLiveQuery(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={handleCopyTimeline}
+                      title="Copy visible live events to clipboard"
+                      aria-label="Copy timeline"
+                    >
+                      <Copy size={12} />
+                    </button>
+                  </div>
                 </div>
                 <div className="event-list">
                   {filteredLiveEvents.length === 0 ? (
