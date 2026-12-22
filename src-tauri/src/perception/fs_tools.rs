@@ -726,6 +726,316 @@ pub fn safe_search_in_files(
     }
 }
 
+/// Case-insensitive glob matcher supporting `*` and `?` wildcards (falls back to substring if no wildcard).
+pub fn matches_filename_pattern(filename: &str, pattern: &str) -> bool {
+    let f = filename.to_ascii_lowercase();
+    let p = pattern.trim().to_ascii_lowercase();
+    if p.is_empty() {
+        return true;
+    }
+    if !p.contains('*') && !p.contains('?') {
+        return f.contains(&p);
+    }
+    let fb: Vec<char> = f.chars().collect();
+    let pb: Vec<char> = p.chars().collect();
+    let (mut fi, mut pi) = (0usize, 0usize);
+    let (mut star_pi, mut match_fi) = (None, 0usize);
+    while fi < fb.len() {
+        if pi < pb.len() && (pb[pi] == '?' || pb[pi] == fb[fi]) {
+            fi += 1;
+            pi += 1;
+        } else if pi < pb.len() && pb[pi] == '*' {
+            star_pi = Some(pi);
+            match_fi = fi;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_fi += 1;
+            fi = match_fi;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == '*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+/// Read-only recursive file discovery inside a workspace folder, filtering by optional filename pattern
+/// (`*.pdf`, `report*`, substring) and/or extension (`png`, `.md`). Symlink-safe & root-contained.
+pub fn safe_find_files(
+    raw_path: &str,
+    pattern: Option<&str>,
+    extension: Option<&str>,
+    max_results: Option<usize>,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
+    let effective_roots: Vec<PathBuf> =
+        resolve_canonical_roots(allowed_roots).unwrap_or_else(|| vec![canonical.clone()]);
+    let cap = max_results.unwrap_or(80).clamp(1, 150);
+    let norm_ext = extension
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let norm_pat = pattern.map(str::trim).filter(|p| !p.is_empty());
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canonical.clone(), 0)];
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut visited_entries = 0usize;
+    let mut hits: Vec<String> = Vec::new();
+
+    while let Some((curr, depth)) = stack.pop() {
+        if hits.len() >= cap || visited_entries >= 2000 {
+            break;
+        }
+        if is_sensitive_fs_path(&curr).is_some()
+            || !is_within_canonical_roots(&curr, &effective_roots)
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&curr) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            visited_entries += 1;
+            let fname = curr
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(ref want_ext) = norm_ext {
+                let got = curr
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if &got != want_ext {
+                    continue;
+                }
+            }
+            if let Some(pat) = norm_pat {
+                if !matches_filename_pattern(&fname, pat) {
+                    continue;
+                }
+            }
+            let rel = curr
+                .strip_prefix(&canonical)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| fname.clone());
+            hits.push(format!("[FILE] {} ({} bytes)", rel, meta.len()));
+        } else if meta.is_dir() && depth < 6 {
+            if !visited_dirs.insert(curr.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&curr) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name_l = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let Some((canon_entry, entry_meta)) =
+                    verify_discovered_entry(&p, Some(&effective_roots))
+                else {
+                    continue;
+                };
+                if entry_meta.is_dir() && SKIP_SEARCH_DIRS.contains(&name_l.as_str()) {
+                    continue;
+                }
+                stack.push((canon_entry, depth + 1));
+            }
+        }
+    }
+
+    hits.sort();
+    if hits.is_empty() {
+        Ok(format!(
+            "No matching files found in {} ({} file(s) scanned)",
+            canonical.display(),
+            visited_entries
+        ))
+    } else {
+        Ok(format!(
+            "Found {} file(s) in {}:\n{}",
+            hits.len(),
+            canonical.display(),
+            hits.join("\n")
+        ))
+    }
+}
+
+/// Safely moves or renames a file or directory strictly within configured `allowed_roots`.
+/// Rejects symlinks, `..` traversal, sensitive paths, moving an allowed root itself, and overwrites unless requested.
+pub fn safe_move_or_rename_path(
+    raw_from: &str,
+    raw_to: &str,
+    overwrite: bool,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let from_s = raw_from.trim();
+    let to_s = raw_to.trim();
+    if from_s.is_empty() || to_s.is_empty() {
+        return Err(AppError::InvalidInput(
+            "move_or_rename_path requires non-empty source and destination paths".into(),
+        ));
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace move/rename requires at least one configured Allowed Folder Root.".into(),
+        ));
+    };
+    if canon_roots.is_empty() {
+        return Err(AppError::PermissionDenied(
+            "None of your configured Allowed Folder Roots exist on disk.".into(),
+        ));
+    }
+
+    let src = PathBuf::from(from_s);
+    let dst = PathBuf::from(to_s);
+    for p in [&src, &dst] {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::PermissionDenied(
+                "Parent directory traversal ('..') is not allowed in move_or_rename_path.".into(),
+            ));
+        }
+        if let Some(reason) = is_sensitive_fs_path(p) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+    }
+
+    let src_sym = std::fs::symlink_metadata(&src).map_err(|e| {
+        AppError::InvalidInput(format!("Source path '{}' not found: {}", from_s, e))
+    })?;
+    if src_sym.file_type().is_symlink() {
+        return Err(AppError::PermissionDenied(
+            "Moving or renaming a symlink source is blocked.".into(),
+        ));
+    }
+
+    let canon_src = std::fs::canonicalize(&src).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve source '{}': {}", from_s, e))
+    })?;
+    if let Some(reason) = is_sensitive_fs_path(&canon_src) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if !is_within_canonical_roots(&canon_src, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Source '{}' is outside your configured Allowed Folder Roots.",
+            canon_src.display()
+        )));
+    }
+    if canon_roots.iter().any(|r| r == &canon_src) {
+        return Err(AppError::PermissionDenied(
+            "Refusing to move or rename a configured Allowed Folder Root itself.".into(),
+        ));
+    }
+
+    let dst_name = dst.file_name().ok_or_else(|| {
+        AppError::InvalidInput(format!("Destination '{}' has no file or folder name", to_s))
+    })?;
+    let dst_parent = dst.parent().ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "Destination '{}' must include a parent directory inside Allowed Folder Roots",
+            to_s
+        ))
+    })?;
+
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = dst_parent.to_path_buf();
+    while !probe.exists() {
+        let Some(seg) = probe.file_name() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Destination parent '{}' does not reside inside any Allowed Folder Root.",
+                dst_parent.display()
+            )));
+        };
+        missing_segments.push(seg.to_os_string());
+        let Some(next_p) = probe.parent() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Destination parent '{}' does not reside inside any Allowed Folder Root.",
+                dst_parent.display()
+            )));
+        };
+        probe = next_p.to_path_buf();
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Moving into a symlinked directory is blocked.".into(),
+            ));
+        }
+    }
+    let mut canon_dst_parent = std::fs::canonicalize(&probe).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve destination parent '{}': {}", probe.display(), e))
+    })?;
+    if !is_within_canonical_roots(&canon_dst_parent, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Destination directory '{}' is outside your configured Allowed Folder Roots.",
+            canon_dst_parent.display()
+        )));
+    }
+
+    for seg in missing_segments.into_iter().rev() {
+        canon_dst_parent = canon_dst_parent.join(&seg);
+        if let Some(reason) = is_sensitive_fs_path(&canon_dst_parent) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+        std::fs::create_dir_all(&canon_dst_parent)?;
+        canon_dst_parent = std::fs::canonicalize(&canon_dst_parent)?;
+        if !is_within_canonical_roots(&canon_dst_parent, &canon_roots) {
+            return Err(AppError::PermissionDenied(
+                "Resolved destination subdirectory escaped Allowed Folder Roots.".into(),
+            ));
+        }
+    }
+
+    let final_dst = canon_dst_parent.join(dst_name);
+    if let Some(reason) = is_sensitive_fs_path(&final_dst) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&final_dst) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Overwriting a symlink destination is blocked.".into(),
+            ));
+        }
+        if !overwrite {
+            return Err(AppError::InvalidInput(format!(
+                "Destination '{}' already exists and overwrite=false.",
+                final_dst.display()
+            )));
+        }
+        if meta.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "Refusing to overwrite existing directory '{}'.",
+                final_dst.display()
+            )));
+        }
+        std::fs::remove_file(&final_dst)?;
+    }
+
+    std::fs::rename(&canon_src, &final_dst).map_err(|e| {
+        AppError::Perception(format!(
+            "Failed moving '{}' to '{}': {}",
+            canon_src.display(),
+            final_dst.display(),
+            e
+        ))
+    })?;
+
+    Ok(format!(
+        "Moved {} -> {}",
+        canon_src.display(),
+        final_dst.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,5 +1374,87 @@ mod tests {
             std::slice::from_ref(&allowed_str)
         )
         .is_err());
+    }
+
+    #[test]
+    fn safe_find_files_and_move_or_rename_enforce_globs_roots_and_safety() {
+        let allowed_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        std::fs::write(allowed_dir.path().join("report_2026.pdf"), "pdf-bytes").unwrap();
+        std::fs::write(allowed_dir.path().join("notes.md"), "# Notes").unwrap();
+        std::fs::write(allowed_dir.path().join(".env"), "SECRET=123").unwrap();
+        std::fs::create_dir_all(allowed_dir.path().join("sub")).unwrap();
+        std::fs::write(allowed_dir.path().join("sub").join("draft_2026.pdf"), "pdf2").unwrap();
+
+        // Glob + extension discovery hides .env and finds nested PDFs
+        let pdfs = safe_find_files(
+            &allowed_str,
+            Some("*2026*"),
+            Some(".pdf"),
+            Some(20),
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert!(pdfs.contains("report_2026.pdf"));
+        assert!(pdfs.contains("draft_2026.pdf"));
+        assert!(!pdfs.contains("notes.md"));
+        assert!(!pdfs.contains(".env"));
+
+        // Safe move into auto-created subfolder inside allowed root
+        let src_pdf = allowed_dir.path().join("report_2026.pdf");
+        let dst_pdf = allowed_dir.path().join("PDFs").join("report_2026.pdf");
+        let moved = safe_move_or_rename_path(
+            &src_pdf.to_string_lossy(),
+            &dst_pdf.to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert!(moved.contains("Moved"));
+        assert!(!src_pdf.exists());
+        assert!(dst_pdf.is_file());
+
+        // Refuses moving file outside allowed root, moving sensitive .env, or moving root itself
+        assert!(safe_move_or_rename_path(
+            &dst_pdf.to_string_lossy(),
+            &outside_dir.path().join("escaped.pdf").to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+        assert!(safe_move_or_rename_path(
+            &allowed_dir.path().join(".env").to_string_lossy(),
+            &allowed_dir.path().join("env.txt").to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+        assert!(safe_move_or_rename_path(
+            &allowed_str,
+            &allowed_dir.path().join("renamed_root").to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+
+        // Overwrite protection check
+        let another = allowed_dir.path().join("notes.md");
+        assert!(safe_move_or_rename_path(
+            &another.to_string_lossy(),
+            &dst_pdf.to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+        safe_move_or_rename_path(
+            &another.to_string_lossy(),
+            &dst_pdf.to_string_lossy(),
+            true,
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&dst_pdf).unwrap(), "# Notes");
     }
 }

@@ -67,6 +67,12 @@ pub struct EndpointConfig {
     pub temperature: Option<f32>,
     pub custom_params: serde_json::Value,
     pub capabilities: ModelCapabilities,
+    /// Optional per-1M input token price in USD for real-time spend estimation.
+    #[serde(default)]
+    pub input_cost_per_1m_usd: Option<f64>,
+    /// Optional per-1M output token price in USD for real-time spend estimation.
+    #[serde(default)]
+    pub output_cost_per_1m_usd: Option<f64>,
     pub is_default: bool,
     /// Computed runtime flag indicating whether a credential exists in secure OS storage.
     #[serde(default)]
@@ -94,6 +100,8 @@ impl Default for EndpointConfig {
             temperature: Some(0.2),
             custom_params: serde_json::json!({}),
             capabilities: ModelCapabilities::default(),
+            input_cost_per_1m_usd: None,
+            output_cost_per_1m_usd: None,
             is_default: false,
             has_api_key: false,
             created_at: now,
@@ -443,6 +451,7 @@ impl Default for PrivacySettings {
 pub struct AgentSettings {
     pub max_steps_per_task: u32,
     pub max_tokens_per_task: Option<u64>,
+    pub max_cost_usd_per_task: Option<f64>,
     pub action_settle_delay_ms: u64,
     pub smooth_cursor_movement: bool,
     pub prefer_uia_over_coordinates: bool,
@@ -460,6 +469,7 @@ impl Default for AgentSettings {
         Self {
             max_steps_per_task: 25,
             max_tokens_per_task: None,
+            max_cost_usd_per_task: None,
             action_settle_delay_ms: 650,
             smooth_cursor_movement: true,
             prefer_uia_over_coordinates: true,
@@ -607,6 +617,26 @@ pub struct SessionMetrics {
     pub last_model_latency_ms: u64,
     #[serde(default)]
     pub total_model_latency_ms: u64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+}
+
+/// Computes estimated USD spend from prompt & completion tokens using optional per-1M pricing.
+pub fn estimate_token_cost_usd(
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    input_per_1m_usd: Option<f64>,
+    output_per_1m_usd: Option<f64>,
+) -> f64 {
+    let in_cost = input_per_1m_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|rate| (prompt_tokens as f64 / 1_000_000.0) * rate)
+        .unwrap_or(0.0);
+    let out_cost = output_per_1m_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|rate| (completion_tokens as f64 / 1_000_000.0) * rate)
+        .unwrap_or(0.0);
+    in_cost + out_cost
 }
 
 /// Persistent local user fact / preference stored in SQLite for agent memory (zero cloud sync).

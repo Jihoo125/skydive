@@ -8,13 +8,13 @@ use crate::interaction::{
 };
 use crate::logging::DiagnosticLogger;
 use crate::models::{
-    AppSettings, CaptureSettings, ObservationPermissions, QueuedTaskItem, SessionMetrics,
-    TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
+    estimate_token_cost_usd, AppSettings, CaptureSettings, ObservationPermissions, QueuedTaskItem,
+    SessionMetrics, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
 use crate::perception::fs_tools::{
-    safe_append_text_file, safe_create_directory, safe_list_directory, safe_read_text_file,
-    safe_search_in_files, safe_write_text_file,
+    safe_append_text_file, safe_create_directory, safe_find_files, safe_list_directory,
+    safe_move_or_rename_path, safe_read_text_file, safe_search_in_files, safe_write_text_file,
 };
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
@@ -1197,10 +1197,17 @@ impl TaskOrchestrator {
                     let pt = u.prompt_tokens.unwrap_or(0);
                     let ct = u.completion_tokens.unwrap_or(0);
                     let tt = u.total_tokens.unwrap_or(pt + ct);
+                    let call_cost = estimate_token_cost_usd(
+                        pt,
+                        ct,
+                        endpoint.input_cost_per_1m_usd,
+                        endpoint.output_cost_per_1m_usd,
+                    );
                     self.update_state(|s| {
                         s.metrics.prompt_tokens += pt;
                         s.metrics.completion_tokens += ct;
                         s.metrics.total_tokens += tt;
+                        s.metrics.estimated_cost_usd += call_cost;
                         s.metrics.model_calls += 1;
                         s.metrics.last_model_latency_ms = call_latency_ms;
                         s.metrics.total_model_latency_ms += call_latency_ms;
@@ -1227,6 +1234,30 @@ impl TaskOrchestrator {
                             &session_id,
                             "warning",
                             "Token budget reached",
+                            &msg,
+                            None,
+                            settings.privacy.save_task_history,
+                        );
+                        return Ok(msg);
+                    }
+                }
+
+                // Enforce optional per-task USD spend budget guard
+                if let Some(cost_cap) = settings
+                    .agent
+                    .max_cost_usd_per_task
+                    .filter(|c| c.is_finite() && *c > 0.0)
+                {
+                    let spent = self.current_state().metrics.estimated_cost_usd;
+                    if spent >= cost_cap {
+                        let msg = format!(
+                            "Stopped cleanly: task reached configured cost budget (${:.4} / ${:.4} USD).",
+                            spent, cost_cap
+                        );
+                        self.record_event(
+                            &session_id,
+                            "warning",
+                            "Cost budget reached",
                             &msg,
                             None,
                             settings.privacy.save_task_history,
@@ -1828,6 +1859,70 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_write_denied".into(),
                                         detail: format!("Directory creation failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::FindFiles {
+                                path,
+                                pattern,
+                                extension,
+                                max_results,
+                                ..
+                            } => {
+                                let target = path.clone();
+                                let pat = pattern.clone();
+                                let ext = extension.clone();
+                                let cap = *max_results;
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_find_files(
+                                        &target,
+                                        pat.as_deref(),
+                                        ext.as_deref(),
+                                        cap,
+                                        &roots,
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(Ok(listing)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: listing,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("File discovery failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::MoveOrRenamePath {
+                                from_path,
+                                to_path,
+                                overwrite,
+                                ..
+                            } => {
+                                let f = from_path.clone();
+                                let t = to_path.clone();
+                                let ov = *overwrite;
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_move_or_rename_path(&f, &t, ov, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(msg)) => ActionExecutionReport {
+                                        method: "fs_write".into(),
+                                        detail: msg,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_write_denied".into(),
+                                        detail: format!("Move/rename failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),

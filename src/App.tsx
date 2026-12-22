@@ -669,10 +669,92 @@ export const App: React.FC = () => {
         notify(`Coin flip -> ${face}`, "success");
         return;
       }
+      if (cmd === "/cost") {
+        setInstruction("");
+        const m = agentState.metrics;
+        const tok = m?.total_tokens ?? 0;
+        const usd = m?.estimated_cost_usd ?? 0;
+        const cap = settings.agent.max_cost_usd_per_task;
+        notify(
+          `Session usage: ${tok.toLocaleString()} tok • Est. spend: $${usd.toFixed(4)} USD${
+            cap ? ` (budget cap $${cap.toFixed(2)})` : ""
+          }`,
+          "info"
+        );
+        return;
+      }
+      if (cmd === "/profile") {
+        setInstruction("");
+        const target = arg.trim().toLowerCase();
+        if (target === "strict") {
+          await handleSaveSettings({
+            ...settings,
+            observation: { ...settings.observation, allow_filesystem_read: false },
+            execution: {
+              ...settings.execution,
+              allow_mouse_control: true,
+              allow_keyboard_input: true,
+              allow_app_switching: true,
+              allow_app_launch: false,
+              allow_shell_commands: false,
+              allow_filesystem_write: false,
+              require_confirmation_for_consequential: true,
+              require_confirmation_for_all_actions: true,
+              require_confirmation_for_sensitive_windows: true,
+              require_confirmation_for_form_submit: true,
+              require_confirmation_for_file_deletion: true,
+            },
+          });
+          notify("Applied 'Strict' Safety Profile.", "success");
+        } else if (target === "balanced") {
+          await handleSaveSettings({
+            ...settings,
+            observation: { ...settings.observation, allow_filesystem_read: false },
+            execution: {
+              ...settings.execution,
+              allow_mouse_control: true,
+              allow_keyboard_input: true,
+              allow_app_switching: true,
+              allow_app_launch: false,
+              allow_shell_commands: false,
+              allow_filesystem_write: false,
+              require_confirmation_for_consequential: true,
+              require_confirmation_for_all_actions: false,
+              require_confirmation_for_sensitive_windows: true,
+              require_confirmation_for_form_submit: true,
+              require_confirmation_for_file_deletion: true,
+            },
+          });
+          notify("Applied 'Balanced' Safety Profile.", "success");
+        } else if (target === "power" || target === "poweruser") {
+          await handleSaveSettings({
+            ...settings,
+            observation: { ...settings.observation, allow_filesystem_read: true },
+            execution: {
+              ...settings.execution,
+              allow_mouse_control: true,
+              allow_keyboard_input: true,
+              allow_app_switching: true,
+              allow_app_launch: true,
+              allow_shell_commands: false,
+              allow_filesystem_write: true,
+              require_confirmation_for_consequential: true,
+              require_confirmation_for_all_actions: false,
+              require_confirmation_for_sensitive_windows: true,
+              require_confirmation_for_form_submit: true,
+              require_confirmation_for_file_deletion: true,
+            },
+          });
+          notify("Applied 'Power User' Safety Profile.", "success");
+        } else {
+          notify("Usage: /profile <strict|balanced|power>", "info");
+        }
+        return;
+      }
       if (cmd === "/help") {
         setInstruction("");
         notify(
-          "Slash commands: /dry, /step, /blur, /mini, /inspect, /queue <task>, /clearqueue, /memory <fact>, /surprise, /stats, /roll [NdM], /coin, /party, /confetti, /clear • Ctrl+P Palette.",
+          "Slash commands: /dry, /step, /blur, /mini, /inspect, /profile <strict|balanced|power>, /cost, /queue <task>, /clearqueue, /memory <fact>, /surprise, /stats, /roll [NdM], /coin, /party, /confetti, /clear • Ctrl+P Palette.",
           "info"
         );
         return;

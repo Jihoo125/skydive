@@ -2803,6 +2803,140 @@ async fn test_v040_write_text_file_approval_gate_and_token_budget_guard() {
     );
 }
 
+#[tokio::test]
+async fn test_v050_find_files_move_rename_and_cost_budget_guard() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root_str = workspace.path().to_string_lossy().to_string();
+    let src_file = workspace.path().join("draft.txt");
+    let dst_file = workspace.path().join("Archive").join("draft.txt");
+    std::fs::write(&src_file, "v0.5.0 archive content").unwrap();
+
+    let root_for_srv = root_str.clone();
+    let src_for_srv = src_file.to_string_lossy().to_string();
+    let dst_for_srv = dst_file.to_string_lossy().to_string();
+
+    let (base_url, _) = spawn_mock_server(move |_req, s| {
+        let plan = if s == 0 {
+            serde_json::json!({
+                "reasoning_summary": "Discovering text files and moving draft.txt into Archive",
+                "plan_steps": ["Find txt files", "Move draft.txt into Archive"],
+                "goal_status": "in_progress",
+                "actions": [
+                    {
+                        "type": "find_files",
+                        "path": root_for_srv,
+                        "extension": "txt",
+                        "description": "Find txt files"
+                    },
+                    {
+                        "type": "move_or_rename_path",
+                        "from_path": src_for_srv,
+                        "to_path": dst_for_srv,
+                        "overwrite": false,
+                        "description": "Move draft.txt to Archive"
+                    }
+                ]
+            })
+        } else {
+            serde_json::json!({
+                "reasoning_summary": "Organized cleanly",
+                "plan_steps": [],
+                "goal_status": "completed",
+                "user_message": "Done organizing.",
+                "actions": []
+            })
+        };
+        // At $10/1M input & $20/1M output: 20_000 in ($0.20) + 10_000 out ($0.20) = $0.40 per call
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "v050-mock",
+                "usage": { "prompt_tokens": 20000, "completion_tokens": 10000, "total_tokens": 30000 },
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.observation.allow_filesystem_read = true;
+    settings.observation.allowed_fs_roots = vec![root_str.clone()];
+    settings.execution.allow_filesystem_write = true;
+    settings.agent.action_settle_delay_ms = 20;
+    settings.agent.max_cost_usd_per_task = Some(0.50); // Step 1 = $0.40 (< $0.50), Step 2 = $0.80 (>= $0.50 -> clean cost budget halt!)
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "v050 Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "v050-mock".into();
+    ep.capabilities.supports_streaming = false;
+    ep.input_cost_per_1m_usd = Some(10.0);
+    ep.output_cost_per_1m_usd = Some(20.0);
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Workspace"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+
+    let _sid = orch
+        .start_task("Organize txt files into Archive".into(), Some(ep.id))
+        .unwrap();
+
+    // Must pause for High-risk approval before move_or_rename_path executes
+    let mut appr_id = None;
+    for _ in 0..80 {
+        if let Some(req) = orch.current_state().pending_approval {
+            appr_id = Some(req.id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    orch.submit_approval(
+        &appr_id.expect("expected move_or_rename_path approval"),
+        ApprovalDecision::Approve,
+    )
+    .unwrap();
+
+    let mut final_state = None;
+    for _ in 0..100 {
+        let st = orch.current_state();
+        if st.status == AgentStatus::Completed {
+            final_state = Some(st);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let st = final_state.expect("task should complete cleanly via cost budget guard");
+    assert!(!src_file.exists());
+    assert_eq!(std::fs::read_to_string(&dst_file).unwrap(), "v0.5.0 archive content");
+    assert!(
+        (st.metrics.estimated_cost_usd - 0.80).abs() < 0.001,
+        "Expected ~$0.80 cumulative spend, got {}",
+        st.metrics.estimated_cost_usd
+    );
+    assert!(
+        st.final_message.unwrap_or_default().contains("cost budget"),
+        "Expected clean cost budget halt message on step 2"
+    );
+}
+
 
 
 

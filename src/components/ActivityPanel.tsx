@@ -29,6 +29,7 @@ import type {
   TaskEventRecord,
   TaskSessionRecord,
 } from "@/types";
+import { computePilotRank } from "@/utils/fun";
 
 interface ActivityPanelProps {
   agentState: AgentStateSnapshot;
@@ -701,6 +702,38 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
           </>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {sessions.length > 0 && (() => {
+              const completed = sessions.filter((s) => s.status === "completed").length;
+              const rate = Math.round((completed / sessions.length) * 100);
+              const totalSteps = sessions.reduce((acc, s) => acc + (s.step_count || 0), 0);
+              const { rank } = computePilotRank(completed);
+              return (
+                <div
+                  data-testid="history-analytics-bar"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    background: "var(--bg-input)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 12,
+                  }}
+                >
+                  <span style={{ fontWeight: 650, color: "var(--accent-hover)" }}>
+                    Pilot Rank: {rank}
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <span className="badge badge-neutral">{sessions.length} runs</span>
+                    <span className="badge badge-success">{rate}% success</span>
+                    <span className="badge badge-purple">{totalSteps} steps</span>
+                  </div>
+                </div>
+              );
+            })()}
             {sessions.length > 0 && (
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                 <div style={{ position: "relative", flex: 1, minWidth: 160 }}>

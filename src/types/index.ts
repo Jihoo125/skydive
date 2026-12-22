@@ -31,6 +31,8 @@ export interface EndpointConfig {
   temperature: number | null;
   custom_params: Record<string, unknown>;
   capabilities: ModelCapabilities;
+  input_cost_per_1m_usd?: number | null;
+  output_cost_per_1m_usd?: number | null;
   is_default: boolean;
   has_api_key: boolean;
   created_at: string;
@@ -151,6 +153,7 @@ export interface PrivacySettings {
 export interface AgentSettings {
   max_steps_per_task: number;
   max_tokens_per_task?: number | null;
+  max_cost_usd_per_task?: number | null;
   action_settle_delay_ms: number;
   smooth_cursor_movement: boolean;
   prefer_uia_over_coordinates: boolean;
@@ -369,6 +372,7 @@ export interface SessionMetrics {
   model_calls?: number;
   last_model_latency_ms?: number;
   total_model_latency_ms?: number;
+  estimated_cost_usd?: number;
 }
 
 export interface UserQuestionPayload {

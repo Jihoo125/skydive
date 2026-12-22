@@ -230,6 +230,7 @@ pub fn assess_action_full(
         ResolvedAction::ListDirectory { .. }
             | ResolvedAction::ReadTextFile { .. }
             | ResolvedAction::SearchInFiles { .. }
+            | ResolvedAction::FindFiles { .. }
     ) {
         if !obs_perms.allow_filesystem_read {
             return SafetyAssessment {
@@ -420,13 +421,33 @@ pub fn assess_action_full(
                 ));
             }
         }
+        ResolvedAction::MoveOrRenamePath {
+            from_path, to_path, ..
+        } => {
+            if !perms.allow_filesystem_write {
+                permitted = false;
+                risk_level = RiskLevel::Blocked;
+                reasons.push(format!(
+                    "Workspace file writing permission is disabled (move '{}' -> '{}').",
+                    from_path, to_path
+                ));
+            } else {
+                risk_level = RiskLevel::High;
+                requires_approval = true;
+                reasons.push(format!(
+                    "Moving/renaming '{}' to '{}' modifies local workspace files and requires explicit confirmation.",
+                    from_path, to_path
+                ));
+            }
+        }
         ResolvedAction::Wait { .. }
         | ResolvedAction::WaitForChange { .. }
         | ResolvedAction::AskUser { .. }
         | ResolvedAction::ClipboardRead { .. }
         | ResolvedAction::ListDirectory { .. }
         | ResolvedAction::ReadTextFile { .. }
-        | ResolvedAction::SearchInFiles { .. } => {}
+        | ResolvedAction::SearchInFiles { .. }
+        | ResolvedAction::FindFiles { .. } => {}
     }
 
     if !permitted {

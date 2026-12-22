@@ -895,6 +895,49 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
             </div>
           </div>
 
+          <div className="form-grid-2">
+            <div className="field">
+              <label>Input Price ($ USD / 1M tokens, optional)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.01"
+                min={0}
+                max={10000}
+                aria-label="Input cost per 1M tokens USD"
+                placeholder="e.g. 2.50 (blank or 0 for local)"
+                value={draft.input_cost_per_1m_usd ?? ""}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    input_cost_per_1m_usd:
+                      e.target.value.trim() === "" ? null : Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Output Price ($ USD / 1M tokens, optional)</label>
+              <input
+                className="input"
+                type="number"
+                step="0.01"
+                min={0}
+                max={10000}
+                aria-label="Output cost per 1M tokens USD"
+                placeholder="e.g. 10.00 (blank or 0 for local)"
+                value={draft.output_cost_per_1m_usd ?? ""}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    output_cost_per_1m_usd:
+                      e.target.value.trim() === "" ? null : Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+              />
+            </div>
+          </div>
+
           {/* Model Capabilities */}
           <div>
             <div style={{ fontWeight: 600, fontSize: 12, color: "var(--text-secondary)", marginBottom: 6 }}>

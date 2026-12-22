@@ -211,6 +211,19 @@ impl EndpointManager {
                 ));
             }
         }
+        for (label, rate) in [
+            ("Input cost per 1M tokens", config.input_cost_per_1m_usd),
+            ("Output cost per 1M tokens", config.output_cost_per_1m_usd),
+        ] {
+            if let Some(val) = rate {
+                if !val.is_finite() || val < 0.0 || val > 10_000.0 {
+                    return Err(AppError::Config(format!(
+                        "{} must be between 0.0 and 10000.0 USD",
+                        label
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 

@@ -44,7 +44,7 @@ pub struct CliPathStatus {
     pub on_path: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Help,
     Version,
@@ -80,6 +80,12 @@ pub enum CliCommand {
     },
     EndpointsImport {
         file_path: String,
+    },
+    EndpointsPricing {
+        endpoint_id: String,
+        input_per_1m: Option<f64>,
+        output_per_1m: Option<f64>,
+        clear: bool,
     },
     SettingsExport {
         out_path: Option<String>,
@@ -125,6 +131,7 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         max_tokens: Option<u64>,
+        max_cost_usd: Option<f64>,
         as_json: bool,
         dangerously_skip_permissions: bool,
     },
@@ -143,6 +150,18 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         max_tokens: Option<u64>,
+        max_cost_usd: Option<f64>,
+        dangerously_skip_permissions: bool,
+    },
+    Watch {
+        instruction: String,
+        interval_secs: u64,
+        max_runs: Option<u32>,
+        endpoint_id: Option<String>,
+        dry_run: bool,
+        max_steps: Option<u32>,
+        max_tokens: Option<u64>,
+        max_cost_usd: Option<f64>,
         dangerously_skip_permissions: bool,
     },
     History {
@@ -169,6 +188,7 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         max_tokens: Option<u64>,
+        max_cost_usd: Option<f64>,
         stop_on_error: bool,
         dangerously_skip_permissions: bool,
     },
@@ -198,6 +218,7 @@ pub enum CliCommand {
         dry_run: bool,
         max_steps: Option<u32>,
         max_tokens: Option<u64>,
+        max_cost_usd: Option<f64>,
         as_json: bool,
         dangerously_skip_permissions: bool,
     },
@@ -270,6 +291,7 @@ COMMANDS:
       --dry-run                    Simulate planning & safety gates without OS input
       --max-steps <n>              Override max steps for this run
       --max-tokens <n>             Stop cleanly if token usage reaches this budget
+      --max-cost <usd>             Stop cleanly if estimated USD spend reaches this budget
       --json                       Print machine-readable JSON run summary on completion
       --dangerously-skip-permissions
                                    Unlock all execution permissions (including app launch & shell)
@@ -279,8 +301,18 @@ COMMANDS:
       --dry-run                    Simulate planning without OS input
       --max-steps <n>              Override max steps per turn
       --max-tokens <n>             Set per-turn token budget cap
+      --max-cost <usd>             Set per-turn estimated USD spend budget cap
       --dangerously-skip-permissions
                                    Unlock all execution permissions for this chat session
+  watch --interval <sec> "<task>"  Run a recurring desktop task on a timer (Ctrl+C to stop)
+      --max-runs <n>               Optional cap on total iterations
+      --endpoint <id>              Override endpoint for each run
+      --dry-run                    Simulate without OS input
+      --max-steps <n>              Override max steps per iteration
+      --max-tokens <n>             Set per-iteration token budget cap
+      --max-cost <usd>             Set per-iteration estimated USD spend cap
+      --dangerously-skip-permissions
+                                   Unlock all execution permissions for this watch loop only
   batch <file.txt|-> [OPTIONS]     Run a newline-delimited list of tasks sequentially (# comments ignored)
       --stop-on-error              Halt batch immediately if any task fails
       --endpoint <id>              Override endpoint for all tasks
@@ -320,6 +352,8 @@ COMMANDS:
                                    Scan localhost (Ollama/LM Studio/vLLM/llama.cpp) for models
   endpoints export [--out <file>]  Export redacted endpoint configs as JSON (zero API keys)
   endpoints import <file.json>     Import endpoints from a redacted JSON bundle
+  endpoints pricing <id> --input <$/1M> --output <$/1M> | --clear
+                                   Configure per-1M token pricing for live USD spend estimation
   settings export [--out <file>]   Export redacted app settings backup JSON (zero secrets)
   settings import <file.json>      Restore app settings from a JSON backup file
   vault list [--json]              List encrypted credential vault entries (secrets never printed)
@@ -500,6 +534,64 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         .cloned()
                         .ok_or_else(|| "Usage: skydive endpoints import <file.json>".to_string())?;
                     Ok(CliCommand::EndpointsImport { file_path: fp })
+                }
+                "pricing" | "price" => {
+                    let endpoint_id = args.get(2).cloned().ok_or_else(|| {
+                        "Usage: skydive endpoints pricing <endpoint_id> --input <$/1M> --output <$/1M> | --clear"
+                            .to_string()
+                    })?;
+                    let mut input_per_1m = None;
+                    let mut output_per_1m = None;
+                    let mut clear = false;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--input" | "--in" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--input requires a USD/1M number".to_string())?;
+                                let v: f64 = raw.parse().map_err(|_| {
+                                    format!("Invalid --input price '{}'", raw)
+                                })?;
+                                if !v.is_finite() || v < 0.0 {
+                                    return Err("--input price must be >= 0".into());
+                                }
+                                input_per_1m = Some(v);
+                                i += 2;
+                            }
+                            "--output" | "--out-cost" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--output requires a USD/1M number".to_string())?;
+                                let v: f64 = raw.parse().map_err(|_| {
+                                    format!("Invalid --output price '{}'", raw)
+                                })?;
+                                if !v.is_finite() || v < 0.0 {
+                                    return Err("--output price must be >= 0".into());
+                                }
+                                output_per_1m = Some(v);
+                                i += 2;
+                            }
+                            "--clear" | "--reset" => {
+                                clear = true;
+                                i += 1;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'endpoints pricing' option '{}'", other))
+                            }
+                        }
+                    }
+                    if !clear && input_per_1m.is_none() && output_per_1m.is_none() {
+                        return Err(
+                            "Provide --input <$/1M>, --output <$/1M>, or --clear".into(),
+                        );
+                    }
+                    Ok(CliCommand::EndpointsPricing {
+                        endpoint_id,
+                        input_per_1m,
+                        output_per_1m,
+                        clear,
+                    })
                 }
                 "default" | "use" => {
                     let id = args
@@ -838,6 +930,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     let mut dry_run = false;
                     let mut max_steps = None;
                     let mut max_tokens = None;
+                    let mut max_cost_usd = None;
                     let mut as_json = false;
                     let mut dangerously_skip_permissions = false;
                     let mut i = 2;
@@ -892,6 +985,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                                 max_tokens = Some(n.max(500));
                                 i += 2;
                             }
+                            "--max-cost" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--max-cost requires a USD amount".to_string())?;
+                                let c: f64 = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --max-cost value '{}'", val))?;
+                                if !c.is_finite() || c <= 0.0 {
+                                    return Err("--max-cost must be a positive USD number".into());
+                                }
+                                max_cost_usd = Some(c);
+                                i += 2;
+                            }
                             "--json" => {
                                 as_json = true;
                                 i += 1;
@@ -916,6 +1022,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         dry_run,
                         max_steps,
                         max_tokens,
+                        max_cost_usd,
                         as_json,
                         dangerously_skip_permissions,
                     })
@@ -1184,6 +1291,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut dry_run = false;
             let mut max_steps = None;
             let mut max_tokens = None;
+            let mut max_cost_usd = None;
             let mut dangerously_skip_permissions = false;
             let mut i = 1;
             while i < args.len() {
@@ -1224,6 +1332,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         max_tokens = Some(n.max(500));
                         i += 2;
                     }
+                    "--max-cost" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-cost requires a USD amount".to_string())?;
+                        let c: f64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-cost value '{}'", val))?;
+                        if !c.is_finite() || c <= 0.0 {
+                            return Err("--max-cost must be a positive USD number".into());
+                        }
+                        max_cost_usd = Some(c);
+                        i += 2;
+                    }
                     other => return Err(format!("Unknown 'chat' option '{}'", other)),
                 }
             }
@@ -1232,6 +1353,117 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                max_cost_usd,
+                dangerously_skip_permissions,
+            })
+        }
+        "watch" => {
+            let mut interval_secs: u64 = 60;
+            let mut max_runs: Option<u32> = None;
+            let mut endpoint_id = None;
+            let mut dry_run = false;
+            let mut max_steps = None;
+            let mut max_tokens = None;
+            let mut max_cost_usd = None;
+            let mut dangerously_skip_permissions = false;
+            let mut prompt_parts = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--interval" | "-i" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--interval requires seconds".to_string())?;
+                        let secs: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --interval value '{}'", val))?;
+                        interval_secs = secs.clamp(5, 86_400);
+                        i += 2;
+                    }
+                    "--max-runs" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-runs requires a positive integer".to_string())?;
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-runs value '{}'", val))?;
+                        if n == 0 {
+                            return Err("--max-runs must be at least 1".into());
+                        }
+                        max_runs = Some(n);
+                        i += 2;
+                    }
+                    "--endpoint" | "-e" => {
+                        endpoint_id = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--endpoint requires an endpoint ID".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--dangerously-skip-permissions" => {
+                        dangerously_skip_permissions = true;
+                        i += 1;
+                    }
+                    "--max-steps" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-steps requires a number".to_string())?;
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-steps value '{}'", val))?;
+                        max_steps = Some(n.clamp(1, 100));
+                        i += 2;
+                    }
+                    "--max-tokens" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-tokens requires a number".to_string())?;
+                        let n: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-tokens value '{}'", val))?;
+                        max_tokens = Some(n.max(500));
+                        i += 2;
+                    }
+                    "--max-cost" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-cost requires a USD amount".to_string())?;
+                        let c: f64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-cost value '{}'", val))?;
+                        if !c.is_finite() || c <= 0.0 {
+                            return Err("--max-cost must be a positive USD number".into());
+                        }
+                        max_cost_usd = Some(c);
+                        i += 2;
+                    }
+                    other => {
+                        prompt_parts.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            let instruction = prompt_parts.join(" ").trim().to_string();
+            if instruction.is_empty() {
+                return Err(
+                    "Usage: skydive watch --interval <sec> \"<instruction>\" [--max-runs <n>] [--dry-run] [--max-cost <usd>]"
+                        .into(),
+                );
+            }
+            Ok(CliCommand::Watch {
+                instruction,
+                interval_secs,
+                max_runs,
+                endpoint_id,
+                dry_run,
+                max_steps,
+                max_tokens,
+                max_cost_usd,
                 dangerously_skip_permissions,
             })
         }
@@ -1241,6 +1473,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut dry_run = false;
             let mut max_steps = None;
             let mut max_tokens = None;
+            let mut max_cost_usd = None;
             let mut stop_on_error = false;
             let mut dangerously_skip_permissions = false;
             let mut i = 1;
@@ -1286,6 +1519,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         max_tokens = Some(n.max(500));
                         i += 2;
                     }
+                    "--max-cost" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-cost requires a USD amount".to_string())?;
+                        let c: f64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-cost value '{}'", val))?;
+                        if !c.is_finite() || c <= 0.0 {
+                            return Err("--max-cost must be a positive USD number".into());
+                        }
+                        max_cost_usd = Some(c);
+                        i += 2;
+                    }
                     other if file_path.is_empty() && (other == "-" || !other.starts_with('-')) => {
                         file_path = other.to_string();
                         i += 1;
@@ -1295,7 +1541,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
             if file_path.is_empty() {
                 return Err(
-                    "Usage: skydive batch <tasks.txt|-> [--dry-run] [--stop-on-error] [--max-tokens <n>]"
+                    "Usage: skydive batch <tasks.txt|-> [--dry-run] [--stop-on-error] [--max-tokens <n>] [--max-cost <usd>]"
                         .into(),
                 );
             }
@@ -1305,6 +1551,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                max_cost_usd,
                 stop_on_error,
                 dangerously_skip_permissions,
             })
@@ -1314,6 +1561,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let mut dry_run = false;
             let mut max_steps = None;
             let mut max_tokens = None;
+            let mut max_cost_usd = None;
             let mut as_json = false;
             let mut dangerously_skip_permissions = false;
             let mut prompt_parts = Vec::new();
@@ -1359,6 +1607,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         max_tokens = Some(n.max(500));
                         i += 2;
                     }
+                    "--max-cost" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-cost requires a USD amount".to_string())?;
+                        let c: f64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-cost value '{}'", val))?;
+                        if !c.is_finite() || c <= 0.0 {
+                            return Err("--max-cost must be a positive USD number".into());
+                        }
+                        max_cost_usd = Some(c);
+                        i += 2;
+                    }
                     other => {
                         prompt_parts.push(other.to_string());
                         i += 1;
@@ -1368,7 +1629,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let instruction = prompt_parts.join(" ").trim().to_string();
             if instruction.is_empty() {
                 return Err(
-                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--max-tokens <n>] [--json] [--dangerously-skip-permissions]"
+                    "Usage: skydive run \"<instruction>\" [--dry-run] [--endpoint <id>] [--max-tokens <n>] [--max-cost <usd>] [--json] [--dangerously-skip-permissions]"
                         .into(),
                 );
             }
@@ -1378,6 +1639,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                max_cost_usd,
                 as_json,
                 dangerously_skip_permissions,
             })
@@ -1715,8 +1977,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat batch observe monitors windows clipboard open endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --stop-on-error --json --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --markdown --title --process --hwnd --help --version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --markdown --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -2650,6 +2912,7 @@ async fn execute_interactive_task(
     dry_run: bool,
     max_steps: Option<u32>,
     max_tokens: Option<u64>,
+    max_cost_usd: Option<f64>,
     as_json: bool,
     dangerously_skip_permissions: bool,
     continue_context: bool,
@@ -2670,8 +2933,11 @@ async fn execute_interactive_task(
 
     let original_settings = db.load_settings()?;
     let mut effective_settings = original_settings.clone();
-    let needs_override =
-        dry_run || max_steps.is_some() || max_tokens.is_some() || dangerously_skip_permissions;
+    let needs_override = dry_run
+        || max_steps.is_some()
+        || max_tokens.is_some()
+        || max_cost_usd.is_some()
+        || dangerously_skip_permissions;
     if dry_run {
         effective_settings.agent.dry_run_mode = true;
     }
@@ -2680,6 +2946,9 @@ async fn execute_interactive_task(
     }
     if let Some(mt) = max_tokens {
         effective_settings.agent.max_tokens_per_task = Some(mt);
+    }
+    if let Some(mc) = max_cost_usd {
+        effective_settings.agent.max_cost_usd_per_task = Some(mc);
     }
     if dangerously_skip_permissions {
         apply_dangerously_skip_permissions(&mut effective_settings);
@@ -2816,6 +3085,17 @@ async fn execute_interactive_task(
             crate::agent::AgentStatus::Completed => {
                 if let Some(msg) = final_state.final_message {
                     println!("\nResult:\n{}", msg);
+                }
+                if final_state.metrics.total_tokens > 0 || final_state.metrics.estimated_cost_usd > 0.0 {
+                    let cost_str = if final_state.metrics.estimated_cost_usd > 0.0 {
+                        format!(" | est. cost ${:.4}", final_state.metrics.estimated_cost_usd)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "Stats: {} step(s) | {} token(s){}",
+                        final_state.step_number, final_state.metrics.total_tokens, cost_str
+                    );
                 }
             }
             crate::agent::AgentStatus::Cancelled => {
@@ -3202,13 +3482,20 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 return Ok(0);
             }
             for ep in eps {
+                let pricing = match (ep.input_cost_per_1m_usd, ep.output_cost_per_1m_usd) {
+                    (Some(i), Some(o)) => format!(" | ${:.2}/${:.2} per 1M", i, o),
+                    (Some(i), None) => format!(" | ${:.2}/- per 1M", i),
+                    (None, Some(o)) => format!(" | -/${:.2} per 1M", o),
+                    (None, None) => String::new(),
+                };
                 println!(
-                    "{} {} | model={} | protocol={:?} | key={} | id={}",
+                    "{} {} | model={} | protocol={:?} | key={}{} | id={}",
                     if ep.is_default { "*" } else { " " },
                     ep.display_name,
                     ep.model_id,
                     ep.protocol,
                     if ep.has_api_key { "stored" } else { "none" },
+                    pricing,
                     ep.id
                 );
             }
@@ -3403,6 +3690,37 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 "Imported {} endpoint(s) from '{}' (re-add API keys securely via OS Credential Manager).",
                 imported.len(),
                 file_path
+            );
+            Ok(0)
+        }
+        CliCommand::EndpointsPricing {
+            endpoint_id,
+            input_per_1m,
+            output_per_1m,
+            clear,
+        } => {
+            let mut ep = endpoints.get_endpoint(&endpoint_id)?;
+            if clear {
+                ep.input_cost_per_1m_usd = None;
+                ep.output_cost_per_1m_usd = None;
+            } else {
+                if let Some(i) = input_per_1m {
+                    ep.input_cost_per_1m_usd = Some(i);
+                }
+                if let Some(o) = output_per_1m {
+                    ep.output_cost_per_1m_usd = Some(o);
+                }
+            }
+            let saved = endpoints.upsert_endpoint(EndpointUpsertRequest {
+                config: ep,
+                api_key: None,
+            })?;
+            println!(
+                "Updated pricing for '{}' ({}): input={:?} USD/1M, output={:?} USD/1M.",
+                saved.display_name,
+                saved.id,
+                saved.input_cost_per_1m_usd,
+                saved.output_cost_per_1m_usd
             );
             Ok(0)
         }
@@ -3614,6 +3932,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             dry_run,
             max_steps,
             max_tokens,
+            max_cost_usd,
             as_json,
             dangerously_skip_permissions,
         } => {
@@ -3660,6 +3979,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                max_cost_usd,
                 as_json,
                 dangerously_skip_permissions,
                 false,
@@ -3716,6 +4036,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             mut dry_run,
             max_steps,
             max_tokens,
+            max_cost_usd,
             dangerously_skip_permissions,
         } => {
             println!(
@@ -3767,6 +4088,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     dry_run,
                     max_steps,
                     max_tokens,
+                    max_cost_usd,
                     false,
                     dangerously_skip_permissions,
                     turn > 0,
@@ -3776,12 +4098,76 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::Watch {
+            instruction,
+            interval_secs,
+            max_runs,
+            endpoint_id,
+            dry_run,
+            max_steps,
+            max_tokens,
+            max_cost_usd,
+            dangerously_skip_permissions,
+        } => {
+            println!(
+                "Open Skydive Watch Mode — running every {}s{} (press Ctrl+C to stop).",
+                interval_secs,
+                max_runs
+                    .map(|n| format!(", max {} run(s)", n))
+                    .unwrap_or_default()
+            );
+            let mut run_num = 0u32;
+            loop {
+                run_num += 1;
+                println!(
+                    "\n=== Watch Run #{}{} [{}] ===",
+                    run_num,
+                    max_runs.map(|n| format!("/{}", n)).unwrap_or_default(),
+                    Utc::now().format("%H:%M:%S")
+                );
+                let code = execute_interactive_task(
+                    &db,
+                    &endpoints,
+                    vault.clone(),
+                    logger.clone(),
+                    instruction.clone(),
+                    endpoint_id.clone(),
+                    dry_run,
+                    max_steps,
+                    max_tokens,
+                    max_cost_usd,
+                    false,
+                    dangerously_skip_permissions,
+                    false,
+                )
+                .await?;
+                if code == 130 {
+                    println!("Watch mode stopped by user.");
+                    return Ok(130);
+                }
+                if let Some(cap) = max_runs {
+                    if run_num >= cap {
+                        println!("Completed all {} scheduled watch run(s).", cap);
+                        return Ok(0);
+                    }
+                }
+                println!("Waiting {}s until next watch check (Ctrl+C to stop)...", interval_secs);
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        println!("\nWatch mode stopped by user.");
+                        return Ok(130);
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(interval_secs)) => {}
+                }
+            }
+        }
         CliCommand::Batch {
             file_path,
             endpoint_id,
             dry_run,
             max_steps,
             max_tokens,
+            max_cost_usd,
             stop_on_error,
             dangerously_skip_permissions,
         } => {
@@ -3817,6 +4203,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     dry_run,
                     max_steps,
                     max_tokens,
+                    max_cost_usd,
                     false,
                     dangerously_skip_permissions,
                     false,
@@ -4218,6 +4605,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             dry_run,
             max_steps,
             max_tokens,
+            max_cost_usd,
             as_json,
             dangerously_skip_permissions,
         } => {
@@ -4231,6 +4619,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                max_cost_usd,
                 as_json,
                 dangerously_skip_permissions,
                 false,
@@ -4351,6 +4740,7 @@ mod tests {
                 dry_run: true,
                 max_steps: Some(10),
                 max_tokens: Some(25000),
+                max_cost_usd: None,
                 as_json: true,
                 dangerously_skip_permissions: true,
             })
@@ -4374,6 +4764,7 @@ mod tests {
                 dry_run: true,
                 max_steps: None,
                 max_tokens: None,
+                max_cost_usd: None,
                 as_json: false,
                 dangerously_skip_permissions: true,
             })
@@ -4412,6 +4803,7 @@ mod tests {
                 dry_run: true,
                 max_steps: None,
                 max_tokens: Some(12000),
+                max_cost_usd: None,
                 dangerously_skip_permissions: false,
             })
         );
@@ -4846,6 +5238,7 @@ mod tests {
                 dry_run: true,
                 max_steps: None,
                 max_tokens: Some(15000),
+                max_cost_usd: None,
                 stop_on_error: true,
                 dangerously_skip_permissions: false,
             })
@@ -4956,5 +5349,77 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_v050_watch_pricing_and_max_cost_commands() {
+        assert_eq!(
+            parse_cli_args(&[
+                "watch".into(),
+                "--interval".into(),
+                "30".into(),
+                "--max-runs".into(),
+                "5".into(),
+                "--max-cost".into(),
+                "0.25".into(),
+                "--dry-run".into(),
+                "Check".into(),
+                "build".into(),
+                "status".into()
+            ]),
+            Ok(CliCommand::Watch {
+                instruction: "Check build status".into(),
+                interval_secs: 30,
+                max_runs: Some(5),
+                endpoint_id: None,
+                dry_run: true,
+                max_steps: None,
+                max_tokens: None,
+                max_cost_usd: Some(0.25),
+                dangerously_skip_permissions: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "endpoints".into(),
+                "pricing".into(),
+                "ep-1".into(),
+                "--input".into(),
+                "2.5".into(),
+                "--output".into(),
+                "10.0".into()
+            ]),
+            Ok(CliCommand::EndpointsPricing {
+                endpoint_id: "ep-1".into(),
+                input_per_1m: Some(2.5),
+                output_per_1m: Some(10.0),
+                clear: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "run".into(),
+                "--max-cost".into(),
+                "0.5".into(),
+                "Organize".into(),
+                "folder".into()
+            ]),
+            Ok(CliCommand::Run {
+                instruction: "Organize folder".into(),
+                endpoint_id: None,
+                dry_run: false,
+                max_steps: None,
+                max_tokens: None,
+                max_cost_usd: Some(0.5),
+                as_json: false,
+                dangerously_skip_permissions: false,
+            })
+        );
+        assert!(parse_cli_args(&["run".into(), "--max-cost".into(), "-1".into(), "x".into()]).is_err());
+        assert!(parse_cli_args(&["watch".into()]).is_err());
+
+        let bash = generate_shell_completions("bash").unwrap();
+        assert!(bash.contains("watch"));
+        assert!(bash.contains("--max-cost"));
     }
 }

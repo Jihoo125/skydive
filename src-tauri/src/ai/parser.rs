@@ -103,6 +103,17 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    FindFiles {
+        path: String,
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        extension: Option<String>,
+        #[serde(default)]
+        max_results: Option<usize>,
+        #[serde(default)]
+        description: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -119,6 +130,14 @@ pub enum ProposedAction {
     },
     CreateDirectory {
         path: String,
+        #[serde(default)]
+        description: String,
+    },
+    MoveOrRenamePath {
+        from_path: String,
+        to_path: String,
+        #[serde(default)]
+        overwrite: bool,
         #[serde(default)]
         description: String,
     },
@@ -361,6 +380,38 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Create directory '{}'", path)
+                }
+            }
+            ProposedAction::FindFiles {
+                path,
+                pattern,
+                extension,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!(
+                        "Find files ({}) in '{}'",
+                        pattern
+                            .as_deref()
+                            .or(extension.as_deref())
+                            .unwrap_or("*"),
+                        path
+                    )
+                }
+            }
+            ProposedAction::MoveOrRenamePath {
+                from_path,
+                to_path,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Move '{}' -> '{}'", from_path, to_path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {

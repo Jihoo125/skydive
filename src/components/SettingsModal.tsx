@@ -701,6 +701,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
                   <div className="field">
+                    <label>Cost Budget Cap ($ USD, Optional)</label>
+                    <input
+                      className="input"
+                      type="number"
+                      min={0}
+                      step="0.05"
+                      placeholder="Unlimited"
+                      aria-label="Max USD cost budget per task"
+                      value={draft.agent.max_cost_usd_per_task ?? ""}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const parsed = raw === "" ? null : Math.max(0, Number(raw) || 0);
+                        void commitSettings({
+                          ...draft,
+                          agent: {
+                            ...draft.agent,
+                            max_cost_usd_per_task: parsed && parsed > 0 ? parsed : null,
+                          },
+                        });
+                      }}
+                    />
+                  </div>
+                  <div className="field">
                     <label>UI Settle Delay After Action (ms)</label>
                     <input
                       className="input"

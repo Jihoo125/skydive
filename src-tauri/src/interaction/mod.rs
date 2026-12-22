@@ -99,6 +99,13 @@ pub enum ResolvedAction {
         max_results: Option<usize>,
         label: String,
     },
+    FindFiles {
+        path: String,
+        pattern: Option<String>,
+        extension: Option<String>,
+        max_results: Option<usize>,
+        label: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -112,6 +119,12 @@ pub enum ResolvedAction {
     },
     CreateDirectory {
         path: String,
+        label: String,
+    },
+    MoveOrRenamePath {
+        from_path: String,
+        to_path: String,
+        overwrite: bool,
         label: String,
     },
     KeyPress {
@@ -173,9 +186,11 @@ impl ResolvedAction {
             | ResolvedAction::ListDirectory { label, .. }
             | ResolvedAction::ReadTextFile { label, .. }
             | ResolvedAction::SearchInFiles { label, .. }
+            | ResolvedAction::FindFiles { label, .. }
             | ResolvedAction::WriteTextFile { label, .. }
             | ResolvedAction::AppendTextFile { label, .. }
             | ResolvedAction::CreateDirectory { label, .. }
+            | ResolvedAction::MoveOrRenamePath { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -382,6 +397,26 @@ pub fn resolve_proposed_action(
                 label,
             })
         }
+        ProposedAction::FindFiles {
+            path,
+            pattern,
+            extension,
+            max_results,
+            ..
+        } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "find_files requires a non-empty folder path".into(),
+                ));
+            }
+            Ok(ResolvedAction::FindFiles {
+                path: path.trim().to_string(),
+                pattern: pattern.clone(),
+                extension: extension.clone(),
+                max_results: *max_results,
+                label,
+            })
+        }
         ProposedAction::WriteTextFile {
             path,
             content,
@@ -420,6 +455,24 @@ pub fn resolve_proposed_action(
             }
             Ok(ResolvedAction::CreateDirectory {
                 path: path.trim().to_string(),
+                label,
+            })
+        }
+        ProposedAction::MoveOrRenamePath {
+            from_path,
+            to_path,
+            overwrite,
+            ..
+        } => {
+            if from_path.trim().is_empty() || to_path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "move_or_rename_path requires non-empty from_path and to_path".into(),
+                ));
+            }
+            Ok(ResolvedAction::MoveOrRenamePath {
+                from_path: from_path.trim().to_string(),
+                to_path: to_path.trim().to_string(),
+                overwrite: *overwrite,
                 label,
             })
         }
@@ -840,6 +893,54 @@ impl InteractionBackend for Win32InteractionBackend {
                 let target = path.clone();
                 let msg = tokio::task::spawn_blocking(move || {
                     crate::perception::fs_tools::safe_create_directory(&target, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_write".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::FindFiles {
+                path,
+                pattern,
+                extension,
+                max_results,
+                ..
+            } => {
+                let target = path.clone();
+                let pat = pattern.clone();
+                let ext = extension.clone();
+                let cap = *max_results;
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_find_files(
+                        &target,
+                        pat.as_deref(),
+                        ext.as_deref(),
+                        cap,
+                        &[],
+                    )
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::MoveOrRenamePath {
+                from_path,
+                to_path,
+                overwrite,
+                ..
+            } => {
+                let f = from_path.clone();
+                let t = to_path.clone();
+                let ov = *overwrite;
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_move_or_rename_path(&f, &t, ov, &[])
                 })
                 .await
                 .map_err(|e| AppError::Perception(e.to_string()))??;

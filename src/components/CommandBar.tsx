@@ -418,6 +418,35 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             );
           })()}
 
+          {metrics && (metrics.estimated_cost_usd ?? 0) > 0 && (() => {
+            const spent = metrics.estimated_cost_usd ?? 0;
+            const costCap = settings.agent.max_cost_usd_per_task;
+            const hasCostCap = typeof costCap === "number" && costCap > 0;
+            const pct = hasCostCap ? Math.min(999, Math.round((spent / costCap) * 100)) : 0;
+            const cls = hasCostCap
+              ? pct >= 100
+                ? "badge-danger"
+                : pct >= 80
+                ? "badge-warning"
+                : "badge-success"
+              : "badge-neutral";
+            return (
+              <span
+                className={`badge ${cls}`}
+                data-testid="cost-budget-badge"
+                title={
+                  hasCostCap
+                    ? `Estimated spend: $${spent.toFixed(4)} / $${costCap.toFixed(4)} USD (${pct}%)`
+                    : `Estimated model spend: $${spent.toFixed(4)} USD`
+                }
+              >
+                {hasCostCap
+                  ? `$${spent.toFixed(4)} / $${costCap.toFixed(2)} (${pct}%)`
+                  : `$${spent.toFixed(4)}`}
+              </span>
+            );
+          })()}
+
           {metrics && metrics.elapsed_ms > 0 && (
             <span className="badge badge-neutral">
               {(metrics.elapsed_ms / 1000).toFixed(1)}s
