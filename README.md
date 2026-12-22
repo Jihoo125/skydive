@@ -88,6 +88,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Encrypted Credential Vault Manager (v0.4.6)**: Added `skydive vault list [--json]`, `add --label ... [--secret-env VAR]`, and `delete <id|prefix|label>` to manage OS-keystore-backed vault entries from the terminal without ever printing stored secrets.
   - **CLI Sequential Batch Runner & History Maintenance (v0.4.7)**: Added `skydive batch <tasks.txt|-> [--stop-on-error]` for running comment-aware multi-task files sequentially, plus `skydive history delete <id|latest>`, `prune --keep <n>`, and `clear --yes`.
   - **CLI Desktop Monitors & Window Control (v0.4.8)**: Added `skydive monitors [--json]`, `skydive windows list [--json]`, `windows focus`, and `windows action <maximize|minimize|restore|snap_left|snap_right|close>` for direct multi-monitor and window management from the terminal.
+  - **CLI Clipboard Utilities, Safe HTTP(S) URL Opener & Synced Shell Completions (v0.4.9)**: Added `skydive clipboard get [--redact]`, `clipboard set <text|->`, HTTP(S)-only `skydive open <url>` (blocking `file://`/`javascript:`), and synchronized Bash/Zsh/Fish/PowerShell tab-completions across all v0.4.x commands.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

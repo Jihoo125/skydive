@@ -1,7 +1,10 @@
 use crate::agent::{AgentEventSink, AgentStateSnapshot, StreamDeltaPayload, TaskOrchestrator};
 use crate::ai::EndpointManager;
 use crate::error::{AppError, AppResult};
-use crate::logging::DiagnosticLogger;
+use crate::interaction::input_win32::{
+    open_url_in_browser, read_clipboard_text, validate_safe_url, write_clipboard_text,
+};
+use crate::logging::{redact_secrets, DiagnosticLogger};
 use crate::models::{
     apply_permission_profile, ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest,
     MemoryItemRecord, PermissionProfile, TaskEventRecord, VaultEntryMetadata, VaultUpsertRequest,
@@ -244,6 +247,15 @@ pub enum CliCommand {
         title: Option<String>,
         process: Option<String>,
     },
+    ClipboardGet {
+        redact: bool,
+    },
+    ClipboardSet {
+        text: String,
+    },
+    OpenUrl {
+        url: String,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -284,6 +296,9 @@ COMMANDS:
                                    Bring a matching desktop window to the foreground
   windows action <maximize|minimize|restore|snap_left|snap_right|close> [--title <q>] [--process <p>] [--hwnd <h>]
                                    Snap, resize, restore, or close a desktop window from CLI
+  clipboard get [--redact]         Read OS clipboard text (pass --redact to mask API keys/tokens)
+  clipboard set <text|->           Copy text (or stdin via "-") into the OS clipboard
+  open <https://...>               Open a validated HTTP(S) URL safely in the default browser
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
   permissions profile <strict|balanced|power>
@@ -1553,6 +1568,34 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "clipboard" | "clip" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("get");
+            match sub {
+                "get" | "read" | "paste" => {
+                    let redact = args[2..].iter().any(|a| a == "--redact" || a == "-r");
+                    Ok(CliCommand::ClipboardGet { redact })
+                }
+                "set" | "write" | "copy" => {
+                    let text = args[2..].join(" ");
+                    if text.is_empty() {
+                        return Err("Usage: skydive clipboard set \"<text>\" (or '-' for stdin)".into());
+                    }
+                    Ok(CliCommand::ClipboardSet { text })
+                }
+                other => Err(format!(
+                    "Unknown 'clipboard' subcommand '{}'. Use 'get [--redact]' or 'set <text|->'.",
+                    other
+                )),
+            }
+        }
+        "open" | "open-url" => {
+            let url = args
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "Usage: skydive open <https://example.com>".to_string())?;
+            let safe = validate_safe_url(&url).map_err(|e| e.to_string())?;
+            Ok(CliCommand::OpenUrl { url: safe })
+        }
         "path" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("status");
             let mut dir = None;
@@ -1672,8 +1715,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat observe endpoints workflows permissions history memory doctor stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --json --dangerously-skip-permissions --ocr --blur --out --limit --var --name --url --model --protocol --api-key-env --default --no-vision --import --markdown --help --version";
+    let cmds = "run chat batch observe monitors windows clipboard open endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --stop-on-error --json --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --markdown --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -1686,16 +1729,31 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
     fi
     case "${{COMP_WORDS[1]}}" in
         endpoints)
-            COMPREPLY=( $(compgen -W "list add default delete test scan --import --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add default delete test scan export import --import --json --out" -- "$cur") )
             ;;
         workflows)
-            COMPREPLY=( $(compgen -W "list run --var --dry-run --json --dangerously-skip-permissions" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add delete export import run --var --dry-run --json --dangerously-skip-permissions --out" -- "$cur") )
             ;;
         permissions)
-            COMPREPLY=( $(compgen -W "show set allow_app_launch allow_shell_commands allow_filesystem_read --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "show set profile strict balanced power allow_app_launch allow_shell_commands allow_filesystem_read allow_filesystem_write --json" -- "$cur") )
+            ;;
+        settings)
+            COMPREPLY=( $(compgen -W "export import --out" -- "$cur") )
+            ;;
+        vault)
+            COMPREPLY=( $(compgen -W "list add delete --label --username --hints --secret-env --json" -- "$cur") )
+            ;;
+        memory)
+            COMPREPLY=( $(compgen -W "list add search delete pin unpin enable disable --category" -- "$cur") )
             ;;
         history)
-            COMPREPLY=( $(compgen -W "show latest --limit --json --markdown" -- "$cur") )
+            COMPREPLY=( $(compgen -W "show delete prune clear latest --limit --keep --yes --json --markdown" -- "$cur") )
+            ;;
+        windows)
+            COMPREPLY=( $(compgen -W "list focus action maximize minimize restore snap_left snap_right close --title --process --hwnd --json" -- "$cur") )
+            ;;
+        clipboard)
+            COMPREPLY=( $(compgen -W "get set --redact" -- "$cur") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
@@ -1732,12 +1790,18 @@ complete -c skydive -f
 for cmd in {cmds}
     complete -c skydive -n "__fish_use_subcommand" -a "$cmd"
 end
-complete -c skydive -n "__fish_seen_subcommand_from run workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
-complete -c skydive -n "__fish_seen_subcommand_from run workflows" -l dry-run -d "Simulate without OS input"
-complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints update-check" -l json -d "Emit machine-readable JSON"
-complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan"
-complete -c skydive -n "__fish_seen_subcommand_from history" -a "show"
-complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set"
+complete -c skydive -n "__fish_seen_subcommand_from run chat batch workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
+complete -c skydive -n "__fish_seen_subcommand_from run chat batch workflows" -l dry-run -d "Simulate without OS input"
+complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints monitors windows vault update-check" -l json -d "Emit machine-readable JSON"
+complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan export import"
+complete -c skydive -n "__fish_seen_subcommand_from workflows" -a "list add delete export import run"
+complete -c skydive -n "__fish_seen_subcommand_from settings" -a "export import"
+complete -c skydive -n "__fish_seen_subcommand_from vault" -a "list add delete"
+complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search delete pin unpin enable disable"
+complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear"
+complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
+complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
+complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
 complete -c skydive -n "__fish_seen_subcommand_from completions" -a "bash zsh fish powershell"
 complete -c skydive -n "__fish_seen_subcommand_from path" -a "install uninstall status"
 "#
@@ -2909,6 +2973,32 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 "Performed {:?} on window '{}' (process={}, hwnd={}).",
                 operation, win.title, win.process_name, win.hwnd
             );
+            return Ok(0);
+        }
+        CliCommand::ClipboardGet { redact } => {
+            let raw = read_clipboard_text()?;
+            let out = if redact { redact_secrets(&raw) } else { raw };
+            print!("{}", out);
+            if !out.ends_with('\n') && !out.is_empty() {
+                println!();
+            }
+            return Ok(0);
+        }
+        CliCommand::ClipboardSet { text } => {
+            let payload = if text == "-" {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                text
+            };
+            write_clipboard_text(&payload)?;
+            println!("Copied {} character(s) to OS clipboard.", payload.chars().count());
+            return Ok(0);
+        }
+        CliCommand::OpenUrl { url } => {
+            let opened = open_url_in_browser(&url)?;
+            println!("Opened URL in default browser: {}", opened);
             return Ok(0);
         }
         CliCommand::UpdateCheck { as_json } => {
@@ -4830,5 +4920,41 @@ mod tests {
         );
         assert!(parse_cli_args(&["windows".into(), "focus".into()]).is_err());
         assert!(parse_cli_args(&["windows".into(), "action".into(), "explode".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_v049_clipboard_open_and_updated_completions() {
+        assert_eq!(
+            parse_cli_args(&["clipboard".into(), "get".into(), "--redact".into()]),
+            Ok(CliCommand::ClipboardGet { redact: true })
+        );
+        assert_eq!(
+            parse_cli_args(&["clipboard".into(), "set".into(), "hello".into(), "world".into()]),
+            Ok(CliCommand::ClipboardSet {
+                text: "hello world".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["open".into(), "https://github.com/Jihoo125/skydive".into()]),
+            Ok(CliCommand::OpenUrl {
+                url: "https://github.com/Jihoo125/skydive".into()
+            })
+        );
+        // Must strictly block non-HTTP(S) schemes at CLI parse time
+        assert!(parse_cli_args(&["open".into(), "file:///etc/passwd".into()]).is_err());
+        assert!(parse_cli_args(&["open".into(), "javascript:alert(1)".into()]).is_err());
+
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(shell).unwrap();
+            for expected in ["batch", "vault", "settings", "monitors", "windows", "clipboard", "open"]
+            {
+                assert!(
+                    script.contains(expected),
+                    "shell '{}' completion missing '{}'",
+                    shell,
+                    expected
+                );
+            }
+        }
     }
 }
