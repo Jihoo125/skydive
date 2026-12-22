@@ -9,6 +9,9 @@ use crate::models::{
 };
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
+use crate::perception::windows_info::{
+    focus_window, list_visible_windows, perform_window_action, WindowOperation,
+};
 use crate::perception::{observe_desktop, DesktopObservation};
 use crate::safety::ApprovalDecision;
 use crate::storage::credentials::default_credential_store;
@@ -224,6 +227,23 @@ pub enum CliCommand {
     UpdateCheck {
         as_json: bool,
     },
+    Monitors {
+        as_json: bool,
+    },
+    WindowsList {
+        as_json: bool,
+    },
+    WindowsFocus {
+        hwnd: Option<isize>,
+        title: Option<String>,
+        process: Option<String>,
+    },
+    WindowsAction {
+        operation: WindowOperation,
+        hwnd: Option<isize>,
+        title: Option<String>,
+        process: Option<String>,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -258,6 +278,12 @@ COMMANDS:
       --dangerously-skip-permissions
                                    Unlock all execution permissions for this batch only
   observe [--ocr] [--json]         Inspect active window, monitors, UI elements, and optional OCR
+  monitors [--json]                List detected displays with resolution, coordinates, and DPI scale
+  windows list [--json]            List visible desktop windows (HWND, PID, process, title, bounds)
+  windows focus [--title <q>] [--process <p>] [--hwnd <h>]
+                                   Bring a matching desktop window to the foreground
+  windows action <maximize|minimize|restore|snap_left|snap_right|close> [--title <q>] [--process <p>] [--hwnd <h>]
+                                   Snap, resize, restore, or close a desktop window from CLI
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
   permissions profile <strict|balanced|power>
@@ -1402,6 +1428,130 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "update-check" | "check-update" => {
             let as_json = args[1..].iter().any(|a| a == "--json");
             Ok(CliCommand::UpdateCheck { as_json })
+        }
+        "monitors" | "displays" => {
+            let as_json = args[1..].iter().any(|a| a == "--json");
+            Ok(CliCommand::Monitors { as_json })
+        }
+        "windows" | "win" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            match sub {
+                "list" | "ls" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::WindowsList { as_json })
+                }
+                "focus" | "activate" => {
+                    let mut hwnd: Option<isize> = None;
+                    let mut title: Option<String> = None;
+                    let mut process: Option<String> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--title" | "-t" => {
+                                title = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--title requires a substring".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--process" | "-p" => {
+                                process = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--process requires a process name".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--hwnd" | "--id" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--hwnd requires a numeric window ID".to_string())?;
+                                let parsed = if let Some(hex) = raw.strip_prefix("0x") {
+                                    isize::from_str_radix(hex, 16)
+                                } else {
+                                    raw.parse::<isize>()
+                                }
+                                .map_err(|_| format!("Invalid --hwnd value '{}'", raw))?;
+                                hwnd = Some(parsed);
+                                i += 2;
+                            }
+                            other => return Err(format!("Unknown 'windows focus' option '{}'", other)),
+                        }
+                    }
+                    if hwnd.is_none() && title.is_none() && process.is_none() {
+                        return Err(
+                            "Usage: skydive windows focus --title <query> | --process <name> | --hwnd <id>"
+                                .into(),
+                        );
+                    }
+                    Ok(CliCommand::WindowsFocus {
+                        hwnd,
+                        title,
+                        process,
+                    })
+                }
+                "action" | "do" => {
+                    let op_raw = args.get(2).ok_or_else(|| {
+                        "Usage: skydive windows action <maximize|minimize|restore|snap_left|snap_right|close> [--title <q>] [--process <p>]"
+                            .to_string()
+                    })?;
+                    let operation = WindowOperation::parse_strict(op_raw).ok_or_else(|| {
+                        format!(
+                            "Unsupported window action '{}'. Use maximize, minimize, restore, snap_left, snap_right, or close.",
+                            op_raw
+                        )
+                    })?;
+                    let mut hwnd: Option<isize> = None;
+                    let mut title: Option<String> = None;
+                    let mut process: Option<String> = None;
+                    let mut i = 3;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--title" | "-t" => {
+                                title = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--title requires a substring".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--process" | "-p" => {
+                                process = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--process requires a process name".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--hwnd" | "--id" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--hwnd requires a numeric window ID".to_string())?;
+                                let parsed = if let Some(hex) = raw.strip_prefix("0x") {
+                                    isize::from_str_radix(hex, 16)
+                                } else {
+                                    raw.parse::<isize>()
+                                }
+                                .map_err(|_| format!("Invalid --hwnd value '{}'", raw))?;
+                                hwnd = Some(parsed);
+                                i += 2;
+                            }
+                            other => return Err(format!("Unknown 'windows action' option '{}'", other)),
+                        }
+                    }
+                    Ok(CliCommand::WindowsAction {
+                        operation,
+                        hwnd,
+                        title,
+                        process,
+                    })
+                }
+                other => Err(format!(
+                    "Unknown 'windows' subcommand '{}'. Use 'list', 'focus', or 'action'.",
+                    other
+                )),
+            }
         }
         "path" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("status");
@@ -2676,6 +2826,89 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
         CliCommand::Completions { shell } => {
             let script = generate_shell_completions(&shell).map_err(AppError::InvalidInput)?;
             print!("{}", script);
+            return Ok(0);
+        }
+        CliCommand::Monitors { as_json } => {
+            let monitors = list_monitors()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&monitors)?);
+                return Ok(0);
+            }
+            if monitors.is_empty() {
+                println!("No monitors detected.");
+                return Ok(0);
+            }
+            for (idx, m) in monitors.iter().enumerate() {
+                println!(
+                    "#{} {} {} | {}x{} at ({},{}) | scale {:.0}%",
+                    idx + 1,
+                    if m.is_primary { "[PRIMARY]" } else { "         " },
+                    m.name,
+                    m.width,
+                    m.height,
+                    m.x,
+                    m.y,
+                    m.scale_factor * 100.0
+                );
+            }
+            return Ok(0);
+        }
+        CliCommand::WindowsList { as_json } => {
+            let windows = list_visible_windows()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&windows)?);
+                return Ok(0);
+            }
+            if windows.is_empty() {
+                println!("No visible windows found.");
+                return Ok(0);
+            }
+            for w in windows {
+                let flag = if w.is_foreground {
+                    "*"
+                } else if w.is_minimized {
+                    "-"
+                } else {
+                    " "
+                };
+                println!(
+                    "{} hwnd={:<10} pid={:<6} {:<20} {}x{} @({},{})  {}",
+                    flag,
+                    w.hwnd,
+                    w.process_id,
+                    w.process_name.chars().take(20).collect::<String>(),
+                    w.width,
+                    w.height,
+                    w.x,
+                    w.y,
+                    w.title
+                );
+            }
+            return Ok(0);
+        }
+        CliCommand::WindowsFocus {
+            hwnd,
+            title,
+            process,
+        } => {
+            let win = focus_window(hwnd, title.as_deref(), process.as_deref())?;
+            println!(
+                "Focused window '{}' (process={}, hwnd={}).",
+                win.title, win.process_name, win.hwnd
+            );
+            return Ok(0);
+        }
+        CliCommand::WindowsAction {
+            operation,
+            hwnd,
+            title,
+            process,
+        } => {
+            let win = perform_window_action(operation, hwnd, title.as_deref(), process.as_deref())?;
+            println!(
+                "Performed {:?} on window '{}' (process={}, hwnd={}).",
+                operation, win.title, win.process_name, win.hwnd
+            );
             return Ok(0);
         }
         CliCommand::UpdateCheck { as_json } => {
@@ -4553,5 +4786,49 @@ mod tests {
             lines,
             vec!["Summarize active window".to_string(), "Open Notepad".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_v048_monitors_and_windows_commands() {
+        assert_eq!(
+            parse_cli_args(&["monitors".into(), "--json".into()]),
+            Ok(CliCommand::Monitors { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&["windows".into(), "list".into(), "--json".into()]),
+            Ok(CliCommand::WindowsList { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "windows".into(),
+                "focus".into(),
+                "--title".into(),
+                "Notepad".into(),
+                "--process".into(),
+                "notepad.exe".into()
+            ]),
+            Ok(CliCommand::WindowsFocus {
+                hwnd: None,
+                title: Some("Notepad".into()),
+                process: Some("notepad.exe".into()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "windows".into(),
+                "action".into(),
+                "snap_left".into(),
+                "--hwnd".into(),
+                "0x2a".into()
+            ]),
+            Ok(CliCommand::WindowsAction {
+                operation: WindowOperation::SnapLeft,
+                hwnd: Some(42),
+                title: None,
+                process: None,
+            })
+        );
+        assert!(parse_cli_args(&["windows".into(), "focus".into()]).is_err());
+        assert!(parse_cli_args(&["windows".into(), "action".into(), "explode".into()]).is_err());
     }
 }
