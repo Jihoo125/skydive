@@ -2148,4 +2148,71 @@ describe("Open Skydive Frontend", () => {
     expect(badge.textContent).toContain("8,500 / 10,000 tok (85%)");
     expect(badge.className).toContain("badge-warning");
   });
+
+  it("filters local agent memories by search/category and exports JSON in MemoryManager", async () => {
+    const now = new Date().toISOString();
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_memories") {
+        return [
+          {
+            id: "m-1",
+            category: "Paths",
+            content: "Projects live in A:\\skydv",
+            enabled: true,
+            pinned: true,
+            created_at: now,
+            updated_at: now,
+          },
+          {
+            id: "m-2",
+            category: "Preferences",
+            content: "Prefer concise bullet summaries",
+            enabled: true,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+          },
+        ];
+      }
+      return undefined;
+    });
+
+    const createUrlSpy = vi.fn(() => "blob:mock-mem");
+    const revokeUrlSpy = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", { value: createUrlSpy, configurable: true });
+    Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrlSpy, configurable: true });
+
+    const { MemoryManager } = await import("@/components/MemoryManager");
+    const onNotify = vi.fn();
+    render(<MemoryManager onNotify={onNotify} />);
+
+    expect(await screen.findByText("Projects live in A:\\skydv")).toBeInTheDocument();
+    expect(screen.getByText("Prefer concise bullet summaries")).toBeInTheDocument();
+
+    // Filter by category
+    fireEvent.change(screen.getByLabelText("Filter memories by category"), {
+      target: { value: "Paths" },
+    });
+    expect(screen.getByText("Projects live in A:\\skydv")).toBeInTheDocument();
+    expect(screen.queryByText("Prefer concise bullet summaries")).not.toBeInTheDocument();
+
+    // Reset category and filter by search query
+    fireEvent.change(screen.getByLabelText("Filter memories by category"), {
+      target: { value: "All" },
+    });
+    fireEvent.change(screen.getByLabelText("Search agent memories"), {
+      target: { value: "concise" },
+    });
+    expect(screen.getByText("Prefer concise bullet summaries")).toBeInTheDocument();
+    expect(screen.queryByText("Projects live in A:\\skydv")).not.toBeInTheDocument();
+
+    // Export JSON
+    fireEvent.click(screen.getByRole("button", { name: /Export memories JSON/i }));
+    expect(createUrlSpy).toHaveBeenCalledTimes(1);
+    expect(revokeUrlSpy).toHaveBeenCalledWith("blob:mock-mem");
+    expect(onNotify).toHaveBeenCalledWith(
+      expect.stringContaining("Exported 2 memory item(s)"),
+      "success"
+    );
+  });
 });

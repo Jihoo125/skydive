@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { Bookmark, Brain, Plus, Save, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { Bookmark, Brain, Download, Plus, Save, Search, Trash2 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import type { MemoryItemRecord } from "@/types";
 
@@ -26,6 +26,49 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
   const [memories, setMemories] = useState<MemoryItemRecord[]>([]);
   const [draft, setDraft] = useState<MemoryItemRecord>(blankMemory());
   const [editing, setEditing] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("All");
+
+  const availableCategories = useMemo(() => {
+    const set = new Set<string>(CATEGORIES);
+    for (const m of memories) {
+      if (m.category.trim()) set.add(m.category.trim());
+    }
+    return ["All", ...Array.from(set)];
+  }, [memories]);
+
+  const filteredMemories = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return memories.filter((m) => {
+      if (categoryFilter !== "All" && m.category !== categoryFilter) return false;
+      if (!q) return true;
+      return (
+        m.content.toLowerCase().includes(q) || m.category.toLowerCase().includes(q)
+      );
+    });
+  }, [memories, searchQuery, categoryFilter]);
+
+  const handleExportJson = () => {
+    const payload = JSON.stringify(
+      {
+        schema_version: 1,
+        exported_at: new Date().toISOString(),
+        memories,
+      },
+      null,
+      2
+    );
+    const blob = new Blob([payload], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "open-skydive-memories.json";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    onNotify(`Exported ${memories.length} memory item(s) to JSON.`, "success");
+  };
 
   const loadMemories = useCallback(async () => {
     try {
@@ -85,17 +128,72 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
               Teach Open Skydive durable facts and preferences (stored 100% locally in SQLite — zero cloud sync). Enabled facts are injected into task prompts without ever overriding safety rules. Never store passwords here; use the encrypted Credential Vault instead.
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => {
-              setDraft(blankMemory());
-              setEditing(true);
-            }}
-          >
-            <Plus size={13} /> Add Memory
-          </button>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={memories.length === 0}
+              onClick={handleExportJson}
+              aria-label="Export memories JSON"
+              title="Download saved local agent memories as portable JSON"
+            >
+              <Download size={13} /> Export JSON
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                setDraft(blankMemory());
+                setEditing(true);
+              }}
+            >
+              <Plus size={13} /> Add Memory
+            </button>
+          </div>
         </div>
+
+        {memories.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ position: "relative", flex: "1 1 220px" }}>
+              <Search
+                size={13}
+                style={{
+                  position: "absolute",
+                  left: 9,
+                  top: "50%",
+                  transform: "translateY(-50%)",
+                  color: "var(--text-muted)",
+                  pointerEvents: "none",
+                }}
+              />
+              <input
+                type="search"
+                className="input"
+                style={{ paddingLeft: 28, fontSize: 12.5 }}
+                aria-label="Search agent memories"
+                placeholder="Search memories by keyword or category…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+            <select
+              className="select"
+              style={{ width: "auto", minWidth: 130, fontSize: 12.5 }}
+              aria-label="Filter memories by category"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+            >
+              {availableCategories.map((c) => (
+                <option key={c} value={c}>
+                  {c === "All" ? "All Categories" : c}
+                </option>
+              ))}
+            </select>
+            <span className="badge badge-neutral">
+              {filteredMemories.length} / {memories.length}
+            </span>
+          </div>
+        )}
 
         {editing && (
           <form
@@ -163,9 +261,13 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
           <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "12px 4px" }}>
             No saved memories yet. Click <strong>Add Memory</strong> to store persistent local preferences for your desktop agent.
           </div>
+        ) : filteredMemories.length === 0 ? (
+          <div style={{ fontSize: 12.5, color: "var(--text-muted)", padding: "12px 4px" }}>
+            No memories match your current search or category filter.
+          </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {memories.map((m) => (
+            {filteredMemories.map((m) => (
               <div
                 key={m.id}
                 className="section-card"
