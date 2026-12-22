@@ -91,6 +91,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Clipboard Utilities, Safe HTTP(S) URL Opener & Synced Shell Completions (v0.4.9)**: Added `skydive clipboard get [--redact]`, `clipboard set <text|->`, HTTP(S)-only `skydive open <url>` (blocking `file://`/`javascript:`), and synchronized Bash/Zsh/Fish/PowerShell tab-completions across all v0.4.x commands.
   - **Command Palette Safety Profiles & Live Token Budget Meter (v0.4.10)**: Added 1-click `Safety Profile: Strict / Balanced / Power User` actions to the `Ctrl+P` Command Palette and upgraded the CommandBar token pill into a live `used / budget (%)` meter with automatic warning/danger color thresholds.
   - **GUI Agent Memory Search, Category Filter & JSON Export (v0.4.11)**: Added real-time keyword search, category filtering with match count badge, and 1-click portable JSON export to **Settings → Agent Memory**.
+  - **Release Notifier Verification, Docs Sync & Full Suite Audit (v0.4.12)**: Added automated Vitest coverage for the Discord release announcement builder (verifying `@everyone` mentions, changelog extraction, Windows/Linux asset URLs, and zero hardcoded webhooks), refreshed README download links to `0.4.12`, and verified the full frontend + Rust unit & integration test suites with 0 npm audit vulnerabilities.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -127,12 +128,12 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 ### Installation (Windows x64 & Linux x64)
 
 #### Windows 10/11 x64 (GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.4.0_x64-setup.exe` (NSIS) or `Open-Skydive_0.4.0_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `Open-Skydive_0.4.12_x64-setup.exe` (NSIS) or `Open-Skydive_0.4.12_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also toggle it anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints**.
 
 #### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
-1. Download `open-skydive_0.4.0_amd64.deb`, `open-skydive-0.4.0-1.x86_64.rpm`, or `Open-Skydive_0.4.0_amd64.AppImage` (plus standalone `skydive-0.4.0-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive_0.4.12_amd64.deb`, `open-skydive-0.4.12-1.x86_64.rpm`, or `Open-Skydive_0.4.12_amd64.AppImage` (plus standalone `skydive-0.4.12-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -141,7 +142,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.4.0_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.4.12_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

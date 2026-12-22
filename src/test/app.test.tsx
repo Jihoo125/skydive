@@ -2179,6 +2179,9 @@ describe("Open Skydive Frontend", () => {
 
     const createUrlSpy = vi.fn(() => "blob:mock-mem");
     const revokeUrlSpy = vi.fn();
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
     Object.defineProperty(URL, "createObjectURL", { value: createUrlSpy, configurable: true });
     Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrlSpy, configurable: true });
 
@@ -2209,10 +2212,12 @@ describe("Open Skydive Frontend", () => {
     // Export JSON
     fireEvent.click(screen.getByRole("button", { name: /Export memories JSON/i }));
     expect(createUrlSpy).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
     expect(revokeUrlSpy).toHaveBeenCalledWith("blob:mock-mem");
     expect(onNotify).toHaveBeenCalledWith(
       expect.stringContaining("Exported 2 memory item(s)"),
       "success"
     );
+    clickSpy.mockRestore();
   });
 });
