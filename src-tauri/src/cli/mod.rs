@@ -4,7 +4,7 @@ use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
     apply_permission_profile, ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest,
-    MemoryItemRecord, PermissionProfile, TaskEventRecord,
+    MemoryItemRecord, PermissionProfile, TaskEventRecord, WorkflowRecord,
 };
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
@@ -69,6 +69,22 @@ pub enum CliCommand {
         as_json: bool,
     },
     WorkflowsList,
+    WorkflowsAdd {
+        name: String,
+        instruction: String,
+        category: String,
+        description: String,
+        pinned: bool,
+    },
+    WorkflowsDelete {
+        name_or_id: String,
+    },
+    WorkflowsExport {
+        out_path: Option<String>,
+    },
+    WorkflowsImport {
+        file_path: String,
+    },
     WorkflowsRun {
         name_or_id: String,
         vars: HashMap<String, String>,
@@ -209,6 +225,11 @@ COMMANDS:
   endpoints scan [--import] [--json]
                                    Scan localhost (Ollama/LM Studio/vLLM/llama.cpp) for models
   workflows list                   List saved SQLite workflows
+  workflows add --name <n> --prompt <p> [--category <c>] [--pin]
+                                   Create a new reusable workflow from CLI
+  workflows delete <name|id>       Delete a saved workflow by name or ID prefix
+  workflows export [--out <file>]  Export all workflows as portable JSON
+  workflows import <file.json>     Import workflows from a JSON file
   workflows run <name|id>          Run a saved workflow with optional {{var}} substitution
       --var key=value              Provide template variable (repeatable)
       --endpoint <id>              Override endpoint for this run
@@ -459,6 +480,95 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
             match sub {
                 "list" | "ls" => Ok(CliCommand::WorkflowsList),
+                "add" | "create" => {
+                    let mut name = String::new();
+                    let mut instruction = String::new();
+                    let mut category = "General".to_string();
+                    let mut description = String::new();
+                    let mut pinned = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--name" => {
+                                name = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--name requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--prompt" | "--instruction" => {
+                                instruction = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--prompt requires an instruction".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--category" => {
+                                category = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--category requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--description" | "--desc" => {
+                                description = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--description requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--pin" | "--pinned" => {
+                                pinned = true;
+                                i += 1;
+                            }
+                            other => return Err(format!("Unknown 'workflows add' option '{}'", other)),
+                        }
+                    }
+                    if name.trim().is_empty() || instruction.trim().is_empty() {
+                        return Err(
+                            "Usage: skydive workflows add --name \"<name>\" --prompt \"<instruction>\" [--category <cat>] [--pin]".into(),
+                        );
+                    }
+                    Ok(CliCommand::WorkflowsAdd {
+                        name: name.trim().to_string(),
+                        instruction: instruction.trim().to_string(),
+                        category: category.trim().to_string(),
+                        description: description.trim().to_string(),
+                        pinned,
+                    })
+                }
+                "delete" | "rm" | "remove" => {
+                    let target = args[2..].join(" ").trim().to_string();
+                    if target.is_empty() {
+                        return Err("Usage: skydive workflows delete <name-or-id>".into());
+                    }
+                    Ok(CliCommand::WorkflowsDelete { name_or_id: target })
+                }
+                "export" => {
+                    let mut out_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--out" | "-o") {
+                            out_path = Some(
+                                args.get(i + 1)
+                                    .ok_or_else(|| "--out requires a file path".to_string())?
+                                    .clone(),
+                            );
+                            i += 2;
+                        } else {
+                            out_path = Some(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                    Ok(CliCommand::WorkflowsExport { out_path })
+                }
+                "import" => {
+                    let fp = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive workflows import <file.json>".to_string())?;
+                    Ok(CliCommand::WorkflowsImport { file_path: fp })
+                }
                 "run" => {
                     let mut name_parts = Vec::new();
                     let mut vars = HashMap::new();
@@ -2559,6 +2669,88 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::WorkflowsAdd {
+            name,
+            instruction,
+            category,
+            description,
+            pinned,
+        } => {
+            let now = Utc::now();
+            let wf = WorkflowRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.clone(),
+                description,
+                instruction,
+                category: if category.is_empty() { "General".into() } else { category },
+                endpoint_id: None,
+                pinned,
+                run_count: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            db.upsert_workflow(&wf)?;
+            println!("Saved workflow '{}' (id={}).", wf.name, wf.id);
+            Ok(0)
+        }
+        CliCommand::WorkflowsDelete { name_or_id } => {
+            let wfs = db.list_workflows()?;
+            let q = name_or_id.trim().to_ascii_lowercase();
+            let found = wfs
+                .into_iter()
+                .find(|w| {
+                    w.id.to_ascii_lowercase() == q
+                        || w.id.to_ascii_lowercase().starts_with(&q)
+                        || w.name.to_ascii_lowercase() == q
+                })
+                .ok_or_else(|| {
+                    AppError::InvalidInput(format!("No workflow found matching '{}'", name_or_id))
+                })?;
+            db.delete_workflow(&found.id)?;
+            println!("Deleted workflow '{}' ({}).", found.name, found.id);
+            Ok(0)
+        }
+        CliCommand::WorkflowsExport { out_path } => {
+            let wfs = db.list_workflows()?;
+            let payload = serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "exported_at": Utc::now().to_rfc3339(),
+                "workflows": wfs,
+            }))?;
+            if let Some(p) = out_path {
+                std::fs::write(&p, &payload)?;
+                println!("Exported {} workflow(s) to '{}'.", wfs.len(), p);
+            } else {
+                println!("{}", payload);
+            }
+            Ok(0)
+        }
+        CliCommand::WorkflowsImport { file_path } => {
+            let raw = std::fs::read_to_string(&file_path).map_err(|e| {
+                AppError::InvalidInput(format!("Failed reading '{}': {}", file_path, e))
+            })?;
+            let val: serde_json::Value = serde_json::from_str(&raw)
+                .map_err(|e| AppError::InvalidInput(format!("Invalid workflows JSON: {}", e)))?;
+            let arr = val
+                .get("workflows")
+                .or(Some(&val))
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| AppError::InvalidInput("JSON must contain a 'workflows' array".into()))?;
+            let now = Utc::now();
+            let mut imported = 0usize;
+            for item in arr {
+                let mut wf: WorkflowRecord = serde_json::from_value(item.clone())
+                    .map_err(|e| AppError::InvalidInput(format!("Invalid workflow item: {}", e)))?;
+                if wf.id.trim().is_empty() {
+                    wf.id = uuid::Uuid::new_v4().to_string();
+                }
+                wf.updated_at = now;
+                db.upsert_workflow(&wf)?;
+                imported += 1;
+            }
+            println!("Imported {} workflow(s) from '{}'.", imported, file_path);
+            Ok(0)
+        }
         CliCommand::WorkflowsRun {
             name_or_id,
             vars,
@@ -3543,5 +3735,47 @@ mod tests {
         db.upsert_memory(&m).unwrap();
         assert_eq!(resolve_memory_by_prefix(&db, "deadbe").unwrap().id, m.id);
         assert!(resolve_memory_by_prefix(&db, "ffffff").is_err());
+    }
+
+    #[test]
+    fn parses_v044_workflow_crud_and_transfer_commands() {
+        assert_eq!(
+            parse_cli_args(&[
+                "workflows".into(),
+                "add".into(),
+                "--name".into(),
+                "Morning Brief".into(),
+                "--prompt".into(),
+                "Summarize active window".into(),
+                "--category".into(),
+                "Daily".into(),
+                "--pin".into()
+            ]),
+            Ok(CliCommand::WorkflowsAdd {
+                name: "Morning Brief".into(),
+                instruction: "Summarize active window".into(),
+                category: "Daily".into(),
+                description: String::new(),
+                pinned: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["workflows".into(), "delete".into(), "Morning".into(), "Brief".into()]),
+            Ok(CliCommand::WorkflowsDelete {
+                name_or_id: "Morning Brief".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["workflows".into(), "export".into(), "--out".into(), "wf.json".into()]),
+            Ok(CliCommand::WorkflowsExport {
+                out_path: Some("wf.json".into())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["workflows".into(), "import".into(), "wf.json".into()]),
+            Ok(CliCommand::WorkflowsImport {
+                file_path: "wf.json".into()
+            })
+        );
     }
 }
