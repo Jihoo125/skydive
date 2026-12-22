@@ -68,6 +68,18 @@ pub enum CliCommand {
         import_found: bool,
         as_json: bool,
     },
+    EndpointsExport {
+        out_path: Option<String>,
+    },
+    EndpointsImport {
+        file_path: String,
+    },
+    SettingsExport {
+        out_path: Option<String>,
+    },
+    SettingsImport {
+        file_path: String,
+    },
     WorkflowsList,
     WorkflowsAdd {
         name: String,
@@ -224,6 +236,10 @@ COMMANDS:
   endpoints test [id]              Test connectivity to default or specified endpoint
   endpoints scan [--import] [--json]
                                    Scan localhost (Ollama/LM Studio/vLLM/llama.cpp) for models
+  endpoints export [--out <file>]  Export redacted endpoint configs as JSON (zero API keys)
+  endpoints import <file.json>     Import endpoints from a redacted JSON bundle
+  settings export [--out <file>]   Export redacted app settings backup JSON (zero secrets)
+  settings import <file.json>      Restore app settings from a JSON backup file
   workflows list                   List saved SQLite workflows
   workflows add --name <n> --prompt <p> [--category <c>] [--pin]
                                    Create a new reusable workflow from CLI
@@ -370,6 +386,31 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         as_json,
                     })
                 }
+                "export" => {
+                    let mut out_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--out" | "-o") {
+                            out_path = Some(
+                                args.get(i + 1)
+                                    .ok_or_else(|| "--out requires a file path".to_string())?
+                                    .clone(),
+                            );
+                            i += 2;
+                        } else {
+                            out_path = Some(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                    Ok(CliCommand::EndpointsExport { out_path })
+                }
+                "import" => {
+                    let fp = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive endpoints import <file.json>".to_string())?;
+                    Ok(CliCommand::EndpointsImport { file_path: fp })
+                }
                 "default" | "use" => {
                     let id = args
                         .get(2)
@@ -471,7 +512,41 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     })
                 }
                 other => Err(format!(
-                    "Unknown 'endpoints' subcommand '{}'. Use 'list', 'add', 'default <id>', 'delete <id>', 'test [id]', or 'scan [--import]'.",
+                    "Unknown 'endpoints' subcommand '{}'. Use 'list', 'add', 'default <id>', 'delete <id>', 'test [id]', 'scan', 'export', or 'import'.",
+                    other
+                )),
+            }
+        }
+        "settings" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "export" => {
+                    let mut out_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--out" | "-o") {
+                            out_path = Some(
+                                args.get(i + 1)
+                                    .ok_or_else(|| "--out requires a file path".to_string())?
+                                    .clone(),
+                            );
+                            i += 2;
+                        } else {
+                            out_path = Some(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                    Ok(CliCommand::SettingsExport { out_path })
+                }
+                "import" => {
+                    let fp = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive settings import <file.json>".to_string())?;
+                    Ok(CliCommand::SettingsImport { file_path: fp })
+                }
+                other => Err(format!(
+                    "Unknown 'settings' subcommand '{}'. Use 'export [--out <file>]' or 'import <file.json>'.",
                     other
                 )),
             }
@@ -1270,6 +1345,30 @@ Register-ArgumentCompleter -Native -CommandName skydive,skydive.exe -ScriptBlock
             other
         )),
     }
+}
+
+/// Serializes `AppSettings` as a portable, strictly redacted JSON backup (zero secrets).
+pub fn export_redacted_settings_json(settings: &AppSettings) -> AppResult<String> {
+    let mut sanitized = settings.clone();
+    sanitized.voice.has_voice_api_key = false;
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "note": "API keys and OS credentials are intentionally excluded from settings backups.",
+        "settings": sanitized,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+/// Parses a redacted settings backup JSON (supports wrapped `{ "settings": ... }` or raw `AppSettings`).
+pub fn parse_redacted_settings_json(raw: &str) -> AppResult<AppSettings> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid settings JSON: {}", e)))?;
+    let target = val.get("settings").cloned().unwrap_or(val);
+    let mut parsed: AppSettings = serde_json::from_value(target)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid settings payload: {}", e)))?;
+    parsed.voice.has_voice_api_key = false;
+    Ok(parsed)
 }
 
 /// Resolves a memory item by exact ID or unique prefix.
@@ -2650,6 +2749,55 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::EndpointsExport { out_path } => {
+            let bundle = endpoints.export_endpoints()?;
+            let count = bundle.endpoints.len();
+            let payload = serde_json::to_string_pretty(&bundle)?;
+            if let Some(p) = out_path {
+                std::fs::write(&p, &payload)?;
+                println!(
+                    "Exported {} redacted endpoint(s) to '{}' (zero API keys included).",
+                    count, p
+                );
+            } else {
+                println!("{}", payload);
+            }
+            Ok(0)
+        }
+        CliCommand::EndpointsImport { file_path } => {
+            let raw = std::fs::read_to_string(&file_path).map_err(|e| {
+                AppError::InvalidInput(format!("Failed reading '{}': {}", file_path, e))
+            })?;
+            let imported = endpoints.import_endpoints(&raw)?;
+            println!(
+                "Imported {} endpoint(s) from '{}' (re-add API keys securely via OS Credential Manager).",
+                imported.len(),
+                file_path
+            );
+            Ok(0)
+        }
+        CliCommand::SettingsExport { out_path } => {
+            let settings = db.load_settings()?;
+            let payload = export_redacted_settings_json(&settings)?;
+            if let Some(p) = out_path {
+                std::fs::write(&p, &payload)?;
+                println!("Exported redacted settings backup to '{}'.", p);
+            } else {
+                println!("{}", payload);
+            }
+            Ok(0)
+        }
+        CliCommand::SettingsImport { file_path } => {
+            let raw = std::fs::read_to_string(&file_path).map_err(|e| {
+                AppError::InvalidInput(format!("Failed reading '{}': {}", file_path, e))
+            })?;
+            let mut imported = parse_redacted_settings_json(&raw)?;
+            let current = db.load_settings()?;
+            imported.voice.has_voice_api_key = current.voice.has_voice_api_key;
+            db.save_settings(&imported)?;
+            println!("Restored Open Skydive settings from '{}'.", file_path);
+            Ok(0)
+        }
         CliCommand::WorkflowsList => {
             let wfs = db.list_workflows()?;
             if wfs.is_empty() {
@@ -3777,5 +3925,44 @@ mod tests {
                 file_path: "wf.json".into()
             })
         );
+    }
+
+    #[test]
+    fn parses_v045_settings_and_endpoints_backup_roundtrip() {
+        assert_eq!(
+            parse_cli_args(&["settings".into(), "export".into(), "--out".into(), "s.json".into()]),
+            Ok(CliCommand::SettingsExport {
+                out_path: Some("s.json".into())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["settings".into(), "import".into(), "s.json".into()]),
+            Ok(CliCommand::SettingsImport {
+                file_path: "s.json".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "export".into(), "--out".into(), "ep.json".into()]),
+            Ok(CliCommand::EndpointsExport {
+                out_path: Some("ep.json".into())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "import".into(), "ep.json".into()]),
+            Ok(CliCommand::EndpointsImport {
+                file_path: "ep.json".into()
+            })
+        );
+
+        let mut cfg = AppSettings::default();
+        cfg.voice.has_voice_api_key = true;
+        cfg.agent.max_steps_per_task = 42;
+        cfg.agent.max_tokens_per_task = Some(75_000);
+        let json = export_redacted_settings_json(&cfg).unwrap();
+        assert!(json.contains("\"has_voice_api_key\": false"));
+        let restored = parse_redacted_settings_json(&json).unwrap();
+        assert_eq!(restored.agent.max_steps_per_task, 42);
+        assert_eq!(restored.agent.max_tokens_per_task, Some(75_000));
+        assert!(!restored.voice.has_voice_api_key);
     }
 }

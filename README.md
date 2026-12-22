@@ -84,6 +84,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Approval-Gated `append_text_file` & `create_directory` Agent Actions (v0.4.2)**: Wired both workspace creation/append actions end-to-end across prompts, JSON parser, interaction resolver, High-risk confirmation gates, and the agent orchestrator.
   - **Full CLI Agent Memory Manager (v0.4.3)**: Added `skydive memory search "<query>"`, `delete <id|prefix>`, `pin`/`unpin`, and `enable`/`disable` with short ID display.
   - **CLI Workflows Authoring & Portability (v0.4.4)**: Added `skydive workflows add`, `delete`, `export [--out <file>]`, and `import <file.json>` for terminal-first macro management.
+  - **CLI Redacted Settings & Endpoints Backup/Restore (v0.4.5)**: Added `skydive settings export|import` and `skydive endpoints export|import` with strict secret redaction so portable JSON backups never include API keys or OS credentials.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
