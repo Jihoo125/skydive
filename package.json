@@ -1,7 +1,7 @@
 {
   "name": "open-skydive",
   "private": true,
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Independent open-source AI desktop agent for Windows & Linux (GUI + CLI) with custom AI endpoint support",
   "author": "Jihoo Lee <jihoo.lee@jihoo125.it.kr>",
   "license": "MIT",

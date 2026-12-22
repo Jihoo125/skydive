@@ -110,6 +110,17 @@ pub enum CliCommand {
         category: String,
         content: String,
     },
+    MemorySearch {
+        query: String,
+    },
+    MemoryDelete {
+        id_or_prefix: String,
+    },
+    MemoryUpdateFlag {
+        id_or_prefix: String,
+        pinned: Option<bool>,
+        enabled: Option<bool>,
+    },
     Observe {
         include_ocr: bool,
         as_json: bool,
@@ -212,6 +223,10 @@ COMMANDS:
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
+  memory search "<query>"          Search saved memory facts by keyword or category
+  memory delete <id|prefix>        Delete a saved memory fact by ID or short prefix
+  memory pin|unpin <id|prefix>     Pin or unpin a memory fact for top prompt priority
+  memory enable|disable <id|pref>  Enable or disable a memory fact without deleting it
   doctor [--json]                  Print OS, monitors, backend tool readiness, and PATH status
   stats [--json]                   Show lifetime Pilot Rank, completion rate, and SQLite telemetry
   snap [--out <file>] [--blur]     Capture desktop screenshot to PNG/JPEG (optional sensitive blur)
@@ -665,8 +680,66 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     }
                     Ok(CliCommand::MemoryAdd { category, content })
                 }
+                "search" | "find" => {
+                    let q = args[2..].join(" ").trim().to_string();
+                    if q.is_empty() {
+                        return Err("Usage: skydive memory search \"<query>\"".into());
+                    }
+                    Ok(CliCommand::MemorySearch { query: q })
+                }
+                "delete" | "rm" | "remove" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory delete <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::MemoryDelete { id_or_prefix: id })
+                }
+                "pin" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory pin <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::MemoryUpdateFlag {
+                        id_or_prefix: id,
+                        pinned: Some(true),
+                        enabled: None,
+                    })
+                }
+                "unpin" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory unpin <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::MemoryUpdateFlag {
+                        id_or_prefix: id,
+                        pinned: Some(false),
+                        enabled: None,
+                    })
+                }
+                "enable" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory enable <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::MemoryUpdateFlag {
+                        id_or_prefix: id,
+                        pinned: None,
+                        enabled: Some(true),
+                    })
+                }
+                "disable" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory disable <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::MemoryUpdateFlag {
+                        id_or_prefix: id,
+                        pinned: None,
+                        enabled: Some(false),
+                    })
+                }
                 other => Err(format!(
-                    "Unknown 'memory' subcommand '{}'. Use 'list' or 'add \"<fact>\"'.",
+                    "Unknown 'memory' subcommand '{}'. Use list, add, search, delete, pin, unpin, enable, or disable.",
                     other
                 )),
             }
@@ -1086,6 +1159,30 @@ Register-ArgumentCompleter -Native -CommandName skydive,skydive.exe -ScriptBlock
             "Unsupported shell '{}'. Use bash, zsh, fish, or powershell.",
             other
         )),
+    }
+}
+
+/// Resolves a memory item by exact ID or unique prefix.
+pub fn resolve_memory_by_prefix(db: &Database, query: &str) -> AppResult<MemoryItemRecord> {
+    let mems = db.list_memories()?;
+    let q = query.trim().to_ascii_lowercase();
+    if let Some(exact) = mems.iter().find(|m| m.id.to_ascii_lowercase() == q) {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<_> = mems
+        .into_iter()
+        .filter(|m| m.id.to_ascii_lowercase().starts_with(&q))
+        .collect();
+    match matches.len() {
+        0 => Err(AppError::InvalidInput(format!(
+            "No saved memory found matching '{}'. Run 'skydive memory list' to see IDs.",
+            query
+        ))),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(AppError::InvalidInput(format!(
+            "Prefix '{}' matched {} memories; provide a longer ID prefix.",
+            query, n
+        ))),
     }
 }
 
@@ -2848,14 +2945,71 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 return Ok(0);
             }
             for m in mems {
+                let short_id: String = m.id.chars().take(8).collect();
                 println!(
-                    "[{}] ({}{}) {}",
-                    if m.enabled { "ON" } else { "OFF" },
+                    "{} | [{}] ({}{}) {}",
+                    short_id,
+                    if m.enabled { "ON " } else { "OFF" },
                     m.category,
                     if m.pinned { ", pinned" } else { "" },
                     m.content
                 );
             }
+            Ok(0)
+        }
+        CliCommand::MemorySearch { query } => {
+            let q = query.to_ascii_lowercase();
+            let hits: Vec<_> = db
+                .list_memories()?
+                .into_iter()
+                .filter(|m| {
+                    m.content.to_ascii_lowercase().contains(&q)
+                        || m.category.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            if hits.is_empty() {
+                println!("No saved memory facts matching '{}'.", query);
+                return Ok(0);
+            }
+            for m in hits {
+                let short_id: String = m.id.chars().take(8).collect();
+                println!(
+                    "{} | [{}] ({}{}) {}",
+                    short_id,
+                    if m.enabled { "ON " } else { "OFF" },
+                    m.category,
+                    if m.pinned { ", pinned" } else { "" },
+                    m.content
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::MemoryDelete { id_or_prefix } => {
+            let m = resolve_memory_by_prefix(&db, &id_or_prefix)?;
+            db.delete_memory(&m.id)?;
+            println!("Deleted memory {} ({}).", &m.id[..m.id.len().min(8)], m.content);
+            Ok(0)
+        }
+        CliCommand::MemoryUpdateFlag {
+            id_or_prefix,
+            pinned,
+            enabled,
+        } => {
+            let mut m = resolve_memory_by_prefix(&db, &id_or_prefix)?;
+            if let Some(p) = pinned {
+                m.pinned = p;
+            }
+            if let Some(e) = enabled {
+                m.enabled = e;
+            }
+            m.updated_at = Utc::now();
+            db.upsert_memory(&m)?;
+            println!(
+                "Updated memory {} -> enabled={}, pinned={}",
+                &m.id[..m.id.len().min(8)],
+                m.enabled,
+                m.pinned
+            );
             Ok(0)
         }
         CliCommand::MemoryAdd { category, content } => {
@@ -3341,5 +3495,53 @@ mod tests {
         assert!(md.contains("# Open Skydive Session Report"));
         assert!(md.contains("Open calculator"));
         assert!(md.contains("Launch calc"));
+    }
+
+    #[test]
+    fn parses_v043_memory_management_commands_and_prefix_lookup() {
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "search".into(), "rust".into(), "repo".into()]),
+            Ok(CliCommand::MemorySearch {
+                query: "rust repo".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "delete".into(), "mem123".into()]),
+            Ok(CliCommand::MemoryDelete {
+                id_or_prefix: "mem123".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "pin".into(), "mem123".into()]),
+            Ok(CliCommand::MemoryUpdateFlag {
+                id_or_prefix: "mem123".into(),
+                pinned: Some(true),
+                enabled: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "disable".into(), "mem123".into()]),
+            Ok(CliCommand::MemoryUpdateFlag {
+                id_or_prefix: "mem123".into(),
+                pinned: None,
+                enabled: Some(false),
+            })
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mem.db")).unwrap();
+        let now = Utc::now();
+        let m = MemoryItemRecord {
+            id: "deadbeef-0000-4000-8000-000000000001".into(),
+            category: "Workspace".into(),
+            content: "Prefer PowerShell".into(),
+            enabled: true,
+            pinned: false,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_memory(&m).unwrap();
+        assert_eq!(resolve_memory_by_prefix(&db, "deadbe").unwrap().id, m.id);
+        assert!(resolve_memory_by_prefix(&db, "ffffff").is_err());
     }
 }
