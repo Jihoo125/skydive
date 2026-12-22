@@ -390,11 +390,33 @@ export const CommandBar: React.FC<CommandBarProps> = ({
             </span>
           )}
 
-          {metrics && metrics.total_tokens > 0 && (
-            <span className="badge badge-purple" title="Total model tokens used in this session">
-              {metrics.total_tokens.toLocaleString()} tok
-            </span>
-          )}
+          {metrics && metrics.total_tokens > 0 && (() => {
+            const cap = settings.agent.max_tokens_per_task;
+            const hasCap = typeof cap === "number" && cap > 0;
+            const pct = hasCap ? Math.min(999, Math.round((metrics.total_tokens / cap) * 100)) : 0;
+            const cls = hasCap
+              ? pct >= 100
+                ? "badge-danger"
+                : pct >= 80
+                ? "badge-warning"
+                : "badge-purple"
+              : "badge-purple";
+            return (
+              <span
+                className={`badge ${cls}`}
+                data-testid="token-budget-badge"
+                title={
+                  hasCap
+                    ? `Token budget: ${metrics.total_tokens.toLocaleString()} / ${cap.toLocaleString()} (${pct}%)`
+                    : "Total model tokens used in this session"
+                }
+              >
+                {hasCap
+                  ? `${metrics.total_tokens.toLocaleString()} / ${cap.toLocaleString()} tok (${pct}%)`
+                  : `${metrics.total_tokens.toLocaleString()} tok`}
+              </span>
+            );
+          })()}
 
           {metrics && metrics.elapsed_ms > 0 && (
             <span className="badge badge-neutral">

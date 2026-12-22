@@ -1981,4 +1981,171 @@ describe("Open Skydive Frontend", () => {
     expect(screen.getByText("Step 2 plan")).toBeInTheDocument();
     expect(screen.queryByText("Clicked Search")).not.toBeInTheDocument();
   });
+
+  it("switches Safety Profiles from Ctrl+P Command Palette and renders live token budget meter warnings", async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Open Skydive")).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    const strictBtn = await screen.findByText("Safety Profile: Strict");
+    fireEvent.click(strictBtn);
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "save_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            execution: expect.objectContaining({
+              require_confirmation_for_all_actions: true,
+              allow_shell_commands: false,
+            }),
+          }),
+        })
+      );
+    });
+
+    const { CommandBar } = await import("@/components/CommandBar");
+    const baseState: AgentStateSnapshot = {
+      session_id: "s-budget",
+      status: "thinking",
+      instruction: "Test budget",
+      endpoint_id: "ep-1",
+      model_id: "gpt-4o",
+      step_number: 3,
+      max_steps: 25,
+      reasoning_summary: "",
+      plan_steps: [],
+      current_action: "Planning",
+      final_message: null,
+      pending_approval: null,
+      pending_question: null,
+      error_message: null,
+      paused: false,
+      metrics: {
+        prompt_tokens: 6000,
+        completion_tokens: 2500,
+        total_tokens: 8500,
+        model_calls: 3,
+        actions_executed: 2,
+        uia_actions: 2,
+        coordinate_actions: 0,
+        approvals_requested: 0,
+        sensitive_regions_blurred: 0,
+        elapsed_ms: 4200,
+      },
+    };
+    const baseSettings = {
+      observation: {
+        allow_screen_capture: true,
+        allow_uia_inspection: true,
+        allow_ocr: true,
+        redact_password_fields: true,
+        blur_sensitive_regions_in_capture: true,
+        blur_sensitive_in_overlay: true,
+        mask_sensitive_replies: true,
+        blocked_window_patterns: [],
+      },
+      execution: {
+        allow_mouse_control: true,
+        allow_keyboard_input: true,
+        allow_app_switching: true,
+        allow_app_launch: false,
+        allow_shell_commands: false,
+        require_confirmation_for_consequential: true,
+        require_confirmation_for_all_actions: false,
+        require_confirmation_for_sensitive_windows: true,
+        require_confirmation_for_form_submit: true,
+        require_confirmation_for_file_deletion: true,
+      },
+      capture: {
+        target_monitor_id: null,
+        capture_all_monitors: false,
+        max_image_dimension: 1280,
+        jpeg_quality: 78,
+        image_format: "jpeg" as const,
+        min_capture_interval_ms: 400,
+        max_uia_elements: 220,
+        uia_max_depth: 10,
+        ocr_language: null,
+      },
+      shortcuts: {
+        global_stop_shortcut: "Ctrl+Shift+X",
+        push_to_talk_shortcut: "Ctrl+Shift+Space",
+        toggle_window_shortcut: "Ctrl+Shift+K",
+      },
+      voice: {
+        enabled: false,
+        stt_provider: "browser_speech" as const,
+        stt_base_url: "",
+        stt_api_path: "/audio/transcriptions",
+        stt_model: "",
+        stt_language: "en-US",
+        tts_enabled: false,
+        tts_provider: "windows_speech" as const,
+        tts_base_url: "",
+        tts_api_path: "/audio/speech",
+        tts_model: "",
+        tts_voice: "",
+        tts_rate: 1,
+        microphone_device_id: null,
+        input_mode: "push_to_talk" as const,
+        vad_threshold: 0.04,
+        vad_silence_ms: 1200,
+        has_voice_api_key: false,
+      },
+      appearance: {
+        theme: "dark" as const,
+        compact_mode: false,
+        show_desktop_overlay: true,
+        highlight_ui_elements: true,
+        show_cursor_annotations: true,
+        reduce_motion: false,
+      },
+      privacy: {
+        save_task_history: true,
+        store_screenshots_in_history: false,
+        privacy_blur_mode: false,
+        log_level: "info",
+        max_history_sessions: 100,
+      },
+      agent: {
+        max_steps_per_task: 25,
+        max_tokens_per_task: 10000,
+        action_settle_delay_ms: 650,
+        smooth_cursor_movement: true,
+        prefer_uia_over_coordinates: true,
+        stream_responses: true,
+        auto_hide_window_during_capture: false,
+      },
+    };
+
+    render(
+      <CommandBar
+        instruction=""
+        onInstructionChange={vi.fn()}
+        onSubmit={vi.fn()}
+        onStop={vi.fn()}
+        onPause={vi.fn()}
+        onResume={vi.fn()}
+        agentState={baseState}
+        settings={baseSettings}
+        hasEndpoint={true}
+        workflows={[]}
+        onRunWorkflow={vi.fn()}
+        onOpenWorkflows={vi.fn()}
+        voiceState="idle"
+        voiceLevel={0}
+        interimTranscript=""
+        onVoiceStart={vi.fn()}
+        onVoiceStop={vi.fn()}
+        onVoiceInterrupt={vi.fn()}
+      />
+    );
+
+    const badge = screen.getByTestId("token-budget-badge");
+    expect(badge.textContent).toContain("8,500 / 10,000 tok (85%)");
+    expect(badge.className).toContain("badge-warning");
+  });
 });
