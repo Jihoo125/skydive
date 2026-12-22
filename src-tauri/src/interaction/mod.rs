@@ -105,6 +105,15 @@ pub enum ResolvedAction {
         overwrite: bool,
         label: String,
     },
+    AppendTextFile {
+        path: String,
+        content: String,
+        label: String,
+    },
+    CreateDirectory {
+        path: String,
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -165,6 +174,8 @@ impl ResolvedAction {
             | ResolvedAction::ReadTextFile { label, .. }
             | ResolvedAction::SearchInFiles { label, .. }
             | ResolvedAction::WriteTextFile { label, .. }
+            | ResolvedAction::AppendTextFile { label, .. }
+            | ResolvedAction::CreateDirectory { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -386,6 +397,29 @@ pub fn resolve_proposed_action(
                 path: path.trim().to_string(),
                 content: content.clone(),
                 overwrite: *overwrite,
+                label,
+            })
+        }
+        ProposedAction::AppendTextFile { path, content, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "append_text_file requires a non-empty path".into(),
+                ));
+            }
+            Ok(ResolvedAction::AppendTextFile {
+                path: path.trim().to_string(),
+                content: content.clone(),
+                label,
+            })
+        }
+        ProposedAction::CreateDirectory { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "create_directory requires a non-empty path".into(),
+                ));
+            }
+            Ok(ResolvedAction::CreateDirectory {
+                path: path.trim().to_string(),
                 label,
             })
         }
@@ -779,6 +813,33 @@ impl InteractionBackend for Win32InteractionBackend {
                 let ov = *overwrite;
                 let msg = tokio::task::spawn_blocking(move || {
                     crate::perception::fs_tools::safe_write_text_file(&target, &body, ov, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_write".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::AppendTextFile { path, content, .. } => {
+                let target = path.clone();
+                let body = content.clone();
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_append_text_file(&target, &body, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_write".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::CreateDirectory { path, .. } => {
+                let target = path.clone();
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_create_directory(&target, &[])
                 })
                 .await
                 .map_err(|e| AppError::Perception(e.to_string()))??;

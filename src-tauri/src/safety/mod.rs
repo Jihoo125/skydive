@@ -385,6 +385,41 @@ pub fn assess_action_full(
                 ));
             }
         }
+        ResolvedAction::AppendTextFile { path, content, .. } => {
+            if !perms.allow_filesystem_write {
+                permitted = false;
+                risk_level = RiskLevel::Blocked;
+                reasons.push(format!(
+                    "Workspace file writing permission is disabled ('{}').",
+                    path
+                ));
+            } else {
+                risk_level = RiskLevel::High;
+                requires_approval = true;
+                reasons.push(format!(
+                    "Appending {} bytes to '{}' modifies local workspace files and requires explicit confirmation.",
+                    content.len(),
+                    path
+                ));
+            }
+        }
+        ResolvedAction::CreateDirectory { path, .. } => {
+            if !perms.allow_filesystem_write {
+                permitted = false;
+                risk_level = RiskLevel::Blocked;
+                reasons.push(format!(
+                    "Workspace file writing permission is disabled (create directory '{}').",
+                    path
+                ));
+            } else {
+                risk_level = RiskLevel::High;
+                requires_approval = true;
+                reasons.push(format!(
+                    "Creating directory '{}' modifies the local workspace and requires explicit confirmation.",
+                    path
+                ));
+            }
+        }
         ResolvedAction::Wait { .. }
         | ResolvedAction::WaitForChange { .. }
         | ResolvedAction::AskUser { .. }
@@ -940,5 +975,23 @@ mod tests {
         crate::models::apply_permission_profile(&mut settings, crate::models::PermissionProfile::Strict);
         assert!(!settings.execution.allow_filesystem_write);
         assert!(settings.execution.require_confirmation_for_all_actions);
+
+        // AppendTextFile & CreateDirectory follow the same opt-in + High-risk approval gate
+        let append_act = ResolvedAction::AppendTextFile {
+            path: "C:\\Workspace\\notes.md".into(),
+            content: "hi\n".into(),
+            label: "Append notes.md".into(),
+        };
+        let mkdir_act = ResolvedAction::CreateDirectory {
+            path: "C:\\Workspace\\sub".into(),
+            label: "Create sub".into(),
+        };
+        assert!(!assess_action_full(&append_act, None, &settings.execution, &settings.observation).permitted);
+        assert!(!assess_action_full(&mkdir_act, None, &settings.execution, &settings.observation).permitted);
+        crate::models::apply_permission_profile(&mut settings, crate::models::PermissionProfile::PowerUser);
+        let a_res = assess_action_full(&append_act, None, &settings.execution, &settings.observation);
+        let d_res = assess_action_full(&mkdir_act, None, &settings.execution, &settings.observation);
+        assert!(a_res.permitted && a_res.requires_approval && a_res.risk_level == RiskLevel::High);
+        assert!(d_res.permitted && d_res.requires_approval && d_res.risk_level == RiskLevel::High);
     }
 }

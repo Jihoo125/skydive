@@ -13,7 +13,8 @@ use crate::models::{
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
 use crate::perception::fs_tools::{
-    safe_list_directory, safe_read_text_file, safe_search_in_files, safe_write_text_file,
+    safe_append_text_file, safe_create_directory, safe_list_directory, safe_read_text_file,
+    safe_search_in_files, safe_write_text_file,
 };
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
@@ -1784,6 +1785,49 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_write_denied".into(),
                                         detail: format!("File write failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::AppendTextFile { path, content, .. } => {
+                                let target = path.clone();
+                                let body = content.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_append_text_file(&target, &body, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(msg)) => ActionExecutionReport {
+                                        method: "fs_write".into(),
+                                        detail: msg,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_write_denied".into(),
+                                        detail: format!("File append failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::CreateDirectory { path, .. } => {
+                                let target = path.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_create_directory(&target, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(msg)) => ActionExecutionReport {
+                                        method: "fs_write".into(),
+                                        detail: msg,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_write_denied".into(),
+                                        detail: format!("Directory creation failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),

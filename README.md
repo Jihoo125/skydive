@@ -81,6 +81,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Per-Task Token Budget Guard (`max_tokens_per_task` / `--max-tokens`)**: Set a hard token cap in Settings or CLI so runs halt cleanly with a budget summary before burning runaway API credits.
     - **Live Activity Timeline Search & 1-Click Copy**: Filter live reasoning/action events in real time and copy visible timeline logs with one click.
   - **Sandboxed File Append & Directory Creation Primitives (v0.4.1)**: Added `safe_create_directory` and `safe_append_text_file` to `fs_tools` with strict allowed-root canonical containment, symlink & traversal rejection, sensitive-path blocks, and 256 KiB cumulative write caps.
+  - **Approval-Gated `append_text_file` & `create_directory` Agent Actions (v0.4.2)**: Wired both workspace creation/append actions end-to-end across prompts, JSON parser, interaction resolver, High-risk confirmation gates, and the agent orchestrator.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

@@ -111,6 +111,17 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    AppendTextFile {
+        path: String,
+        content: String,
+        #[serde(default)]
+        description: String,
+    },
+    CreateDirectory {
+        path: String,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -332,6 +343,24 @@ impl ProposedAction {
                         path,
                         content.len()
                     )
+                }
+            }
+            ProposedAction::AppendTextFile {
+                path,
+                content,
+                description,
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Append {} bytes to '{}'", content.len(), path)
+                }
+            }
+            ProposedAction::CreateDirectory { path, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Create directory '{}'", path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {
