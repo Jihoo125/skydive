@@ -85,6 +85,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Full CLI Agent Memory Manager (v0.4.3)**: Added `skydive memory search "<query>"`, `delete <id|prefix>`, `pin`/`unpin`, and `enable`/`disable` with short ID display.
   - **CLI Workflows Authoring & Portability (v0.4.4)**: Added `skydive workflows add`, `delete`, `export [--out <file>]`, and `import <file.json>` for terminal-first macro management.
   - **CLI Redacted Settings & Endpoints Backup/Restore (v0.4.5)**: Added `skydive settings export|import` and `skydive endpoints export|import` with strict secret redaction so portable JSON backups never include API keys or OS credentials.
+  - **CLI Encrypted Credential Vault Manager (v0.4.6)**: Added `skydive vault list [--json]`, `add --label ... [--secret-env VAR]`, and `delete <id|prefix|label>` to manage OS-keystore-backed vault entries from the terminal without ever printing stored secrets.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

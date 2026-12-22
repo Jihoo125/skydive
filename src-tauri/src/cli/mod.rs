@@ -4,7 +4,8 @@ use crate::error::{AppError, AppResult};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
     apply_permission_profile, ApiProtocol, AppSettings, EndpointConfig, EndpointUpsertRequest,
-    MemoryItemRecord, PermissionProfile, TaskEventRecord, WorkflowRecord,
+    MemoryItemRecord, PermissionProfile, TaskEventRecord, VaultEntryMetadata, VaultUpsertRequest,
+    WorkflowRecord,
 };
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::capture::list_monitors;
@@ -79,6 +80,20 @@ pub enum CliCommand {
     },
     SettingsImport {
         file_path: String,
+    },
+    VaultList {
+        as_json: bool,
+    },
+    VaultAdd {
+        label: String,
+        username: Option<String>,
+        hints: Vec<String>,
+        notes: String,
+        secret: Option<String>,
+        secret_env: Option<String>,
+    },
+    VaultDelete {
+        target: String,
     },
     WorkflowsList,
     WorkflowsAdd {
@@ -240,6 +255,10 @@ COMMANDS:
   endpoints import <file.json>     Import endpoints from a redacted JSON bundle
   settings export [--out <file>]   Export redacted app settings backup JSON (zero secrets)
   settings import <file.json>      Restore app settings from a JSON backup file
+  vault list [--json]              List encrypted credential vault entries (secrets never printed)
+  vault add --label <l> [--username <u>] [--hints "a,b"] [--secret-env VAR | --secret <s>]
+                                   Save an encrypted credential entry to the OS Credential Store
+  vault delete <id|prefix|label>   Delete a vault entry and wipe its secret from the OS keystore
   workflows list                   List saved SQLite workflows
   workflows add --name <n> --prompt <p> [--category <c>] [--pin]
                                    Create a new reusable workflow from CLI
@@ -547,6 +566,103 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 other => Err(format!(
                     "Unknown 'settings' subcommand '{}'. Use 'export [--out <file>]' or 'import <file.json>'.",
+                    other
+                )),
+            }
+        }
+        "vault" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            match sub {
+                "list" | "ls" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::VaultList { as_json })
+                }
+                "add" | "create" => {
+                    let mut label = String::new();
+                    let mut username = None;
+                    let mut hints: Vec<String> = Vec::new();
+                    let mut notes = String::new();
+                    let mut secret = None;
+                    let mut secret_env = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--label" | "--name" => {
+                                label = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--label requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--username" | "--user" => {
+                                username = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--username requires a value".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--hints" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--hints requires comma-separated keywords".to_string())?;
+                                hints.extend(
+                                    raw.split(',')
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty()),
+                                );
+                                i += 2;
+                            }
+                            "--notes" => {
+                                notes = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--notes requires a value".to_string())?
+                                    .clone();
+                                i += 2;
+                            }
+                            "--secret-env" => {
+                                secret_env = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--secret-env requires an env var name".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--secret" => {
+                                secret = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--secret requires a value".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => return Err(format!("Unknown 'vault add' option '{}'", other)),
+                        }
+                    }
+                    if label.trim().is_empty() {
+                        return Err(
+                            "Usage: skydive vault add --label \"<name>\" [--username <u>] [--hints \"sudo,wsl\"] [--secret-env VAR]"
+                                .into(),
+                        );
+                    }
+                    Ok(CliCommand::VaultAdd {
+                        label: label.trim().to_string(),
+                        username,
+                        hints,
+                        notes,
+                        secret,
+                        secret_env,
+                    })
+                }
+                "delete" | "rm" | "remove" => {
+                    let target = args[2..].join(" ").trim().to_string();
+                    if target.is_empty() {
+                        return Err("Usage: skydive vault delete <id|prefix|label>".into());
+                    }
+                    Ok(CliCommand::VaultDelete { target })
+                }
+                other => Err(format!(
+                    "Unknown 'vault' subcommand '{}'. Use 'list', 'add', or 'delete <id|prefix|label>'.",
                     other
                 )),
             }
@@ -1369,6 +1485,36 @@ pub fn parse_redacted_settings_json(raw: &str) -> AppResult<AppSettings> {
         .map_err(|e| AppError::InvalidInput(format!("Invalid settings payload: {}", e)))?;
     parsed.voice.has_voice_api_key = false;
     Ok(parsed)
+}
+
+/// Resolves a vault entry by exact ID, unique ID prefix, or case-insensitive label.
+pub fn resolve_vault_entry_by_target(
+    vault: &CredentialVault,
+    target: &str,
+) -> AppResult<VaultEntryMetadata> {
+    let entries = vault.list_entries()?;
+    let q = target.trim().to_ascii_lowercase();
+    if let Some(exact) = entries
+        .iter()
+        .find(|e| e.id.to_ascii_lowercase() == q || e.label.to_ascii_lowercase() == q)
+    {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<_> = entries
+        .into_iter()
+        .filter(|e| e.id.to_ascii_lowercase().starts_with(&q))
+        .collect();
+    match matches.len() {
+        0 => Err(AppError::InvalidInput(format!(
+            "No vault entry found matching '{}'. Run 'skydive vault list' to see entries.",
+            target
+        ))),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(AppError::InvalidInput(format!(
+            "Prefix '{}' matched {} vault entries; provide a longer ID prefix or exact label.",
+            target, n
+        ))),
+    }
 }
 
 /// Resolves a memory item by exact ID or unique prefix.
@@ -2798,6 +2944,84 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("Restored Open Skydive settings from '{}'.", file_path);
             Ok(0)
         }
+        CliCommand::VaultList { as_json } => {
+            let entries = vault.list_entries()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(0);
+            }
+            if entries.is_empty() {
+                println!("No encrypted credential vault entries stored.");
+                return Ok(0);
+            }
+            for e in entries {
+                let short_id: String = e.id.chars().take(8).collect();
+                let user = e.username.as_deref().unwrap_or("-");
+                let hints = if e.match_hints.is_empty() {
+                    "-".into()
+                } else {
+                    e.match_hints.join(",")
+                };
+                println!(
+                    "{} | {} | user={} | secret={} | hints=[{}]",
+                    short_id,
+                    e.label,
+                    user,
+                    if e.has_secret { "stored" } else { "empty" },
+                    hints
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::VaultAdd {
+            label,
+            username,
+            hints,
+            notes,
+            secret,
+            secret_env,
+        } => {
+            let resolved_secret = if let Some(var_name) = secret_env {
+                let val = std::env::var(&var_name).map_err(|_| {
+                    AppError::Config(format!(
+                        "Environment variable '{}' is not set",
+                        var_name
+                    ))
+                })?;
+                Some(val)
+            } else {
+                secret
+            };
+            let saved = vault.upsert_entry(VaultUpsertRequest {
+                id: None,
+                label,
+                username,
+                match_hints: hints,
+                notes,
+                secret: resolved_secret,
+            })?;
+            println!(
+                "Saved vault entry '{}' (id={}, secret={}).",
+                saved.label,
+                &saved.id[..saved.id.len().min(8)],
+                if saved.has_secret {
+                    "encrypted in OS keystore"
+                } else {
+                    "none"
+                }
+            );
+            Ok(0)
+        }
+        CliCommand::VaultDelete { target } => {
+            let found = resolve_vault_entry_by_target(&vault, &target)?;
+            vault.delete_entry(&found.id)?;
+            println!(
+                "Deleted vault entry '{}' ({}) and wiped any stored OS credential.",
+                found.label,
+                &found.id[..found.id.len().min(8)]
+            );
+            Ok(0)
+        }
         CliCommand::WorkflowsList => {
             let wfs = db.list_workflows()?;
             if wfs.is_empty() {
@@ -3964,5 +4188,65 @@ mod tests {
         assert_eq!(restored.agent.max_steps_per_task, 42);
         assert_eq!(restored.agent.max_tokens_per_task, Some(75_000));
         assert!(!restored.voice.has_voice_api_key);
+    }
+
+    #[test]
+    fn parses_v046_vault_commands_and_resolves_entries_without_leaking_secrets() {
+        assert_eq!(
+            parse_cli_args(&["vault".into(), "list".into(), "--json".into()]),
+            Ok(CliCommand::VaultList { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "vault".into(),
+                "add".into(),
+                "--label".into(),
+                "WSL Sudo".into(),
+                "--username".into(),
+                "iris8".into(),
+                "--hints".into(),
+                "sudo, wsl, ubuntu".into(),
+                "--secret-env".into(),
+                "WSL_PASS".into()
+            ]),
+            Ok(CliCommand::VaultAdd {
+                label: "WSL Sudo".into(),
+                username: Some("iris8".into()),
+                hints: vec!["sudo".into(), "wsl".into(), "ubuntu".into()],
+                notes: String::new(),
+                secret: None,
+                secret_env: Some("WSL_PASS".into()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["vault".into(), "delete".into(), "WSL".into(), "Sudo".into()]),
+            Ok(CliCommand::VaultDelete {
+                target: "WSL Sudo".into()
+            })
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let creds = Arc::new(crate::storage::credentials::MemoryCredentialStore::new());
+        let vault = CredentialVault::new(db, creds, DiagnosticLogger::new(None));
+        let saved = vault
+            .upsert_entry(VaultUpsertRequest {
+                id: None,
+                label: "GitHub Token".into(),
+                username: Some("jihoo125".into()),
+                match_hints: vec!["github".into()],
+                notes: String::new(),
+                secret: Some("SuperSecretValue!123".into()),
+            })
+            .unwrap();
+        let json = serde_json::to_string(&vault.list_entries().unwrap()).unwrap();
+        assert!(!json.contains("SuperSecretValue!123"));
+        assert_eq!(
+            resolve_vault_entry_by_target(&vault, "github token").unwrap().id,
+            saved.id
+        );
+        assert_eq!(
+            resolve_vault_entry_by_target(&vault, &saved.id[..8]).unwrap().id,
+            saved.id
+        );
     }
 }
