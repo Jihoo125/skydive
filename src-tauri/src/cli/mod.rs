@@ -148,6 +148,24 @@ pub enum CliCommand {
         as_json: bool,
         as_markdown: bool,
     },
+    HistoryDelete {
+        session_id: String,
+    },
+    HistoryPrune {
+        keep: usize,
+    },
+    HistoryClear {
+        confirmed: bool,
+    },
+    Batch {
+        file_path: String,
+        endpoint_id: Option<String>,
+        dry_run: bool,
+        max_steps: Option<u32>,
+        max_tokens: Option<u64>,
+        stop_on_error: bool,
+        dangerously_skip_permissions: bool,
+    },
     MemoryList,
     MemoryAdd {
         category: String,
@@ -231,6 +249,14 @@ COMMANDS:
       --max-tokens <n>             Set per-turn token budget cap
       --dangerously-skip-permissions
                                    Unlock all execution permissions for this chat session
+  batch <file.txt|-> [OPTIONS]     Run a newline-delimited list of tasks sequentially (# comments ignored)
+      --stop-on-error              Halt batch immediately if any task fails
+      --endpoint <id>              Override endpoint for all tasks
+      --dry-run                    Simulate without OS input
+      --max-steps <n>              Override max steps per task
+      --max-tokens <n>             Set per-task token budget cap
+      --dangerously-skip-permissions
+                                   Unlock all execution permissions for this batch only
   observe [--ocr] [--json]         Inspect active window, monitors, UI elements, and optional OCR
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
@@ -276,6 +302,10 @@ COMMANDS:
   history [--limit <n>] [--json]   List recent local SQLite task sessions
   history show <id|latest> [--json|--markdown]
                                    Inspect or export a session's chronological event timeline
+  history delete <id|prefix|latest>
+                                   Delete a single local task session from SQLite
+  history prune --keep <n>         Keep only the newest <n> task sessions and prune older ones
+  history clear --yes              Delete all local task history sessions (requires --yes)
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
@@ -905,31 +935,79 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             }
         }
         "history" => {
-            if args.get(1).map(String::as_str) == Some("show") {
-                let mut session_id = String::new();
-                let mut as_json = false;
-                let mut as_markdown = false;
-                for a in &args[2..] {
-                    match a.as_str() {
-                        "--json" => as_json = true,
-                        "--markdown" | "--md" => as_markdown = true,
-                        other if !other.starts_with('-') && session_id.is_empty() => {
-                            session_id = other.to_string();
+            if let Some(sub) = args.get(1).map(String::as_str) {
+                match sub {
+                    "show" => {
+                        let mut session_id = String::new();
+                        let mut as_json = false;
+                        let mut as_markdown = false;
+                        for a in &args[2..] {
+                            match a.as_str() {
+                                "--json" => as_json = true,
+                                "--markdown" | "--md" => as_markdown = true,
+                                other if !other.starts_with('-') && session_id.is_empty() => {
+                                    session_id = other.to_string();
+                                }
+                                other => {
+                                    return Err(format!("Unknown 'history show' option '{}'", other))
+                                }
+                            }
                         }
-                        other => return Err(format!("Unknown 'history show' option '{}'", other)),
+                        if session_id.is_empty() {
+                            return Err(
+                                "Usage: skydive history show <session-id|latest> [--json|--markdown]"
+                                    .into(),
+                            );
+                        }
+                        return Ok(CliCommand::HistoryShow {
+                            session_id,
+                            as_json,
+                            as_markdown,
+                        });
                     }
+                    "delete" | "rm" | "remove" => {
+                        let sid = args.get(2).cloned().ok_or_else(|| {
+                            "Usage: skydive history delete <session-id|prefix|latest>".to_string()
+                        })?;
+                        return Ok(CliCommand::HistoryDelete { session_id: sid });
+                    }
+                    "prune" => {
+                        let mut keep: Option<usize> = None;
+                        let mut i = 2;
+                        while i < args.len() {
+                            if matches!(args[i].as_str(), "--keep" | "-k") {
+                                let raw = args.get(i + 1).ok_or_else(|| {
+                                    "--keep requires a positive integer".to_string()
+                                })?;
+                                keep = Some(
+                                    raw.parse::<usize>()
+                                        .map_err(|_| format!("Invalid --keep value '{}'", raw))?
+                                        .clamp(1, 5000),
+                                );
+                                i += 2;
+                            } else {
+                                keep = Some(
+                                    args[i]
+                                        .parse::<usize>()
+                                        .map_err(|_| {
+                                            format!("Unknown 'history prune' option '{}'", args[i])
+                                        })?
+                                        .clamp(1, 5000),
+                                );
+                                i += 1;
+                            }
+                        }
+                        let keep = keep.ok_or_else(|| {
+                            "Usage: skydive history prune --keep <n>".to_string()
+                        })?;
+                        return Ok(CliCommand::HistoryPrune { keep });
+                    }
+                    "clear" => {
+                        let confirmed = args[2..].iter().any(|a| a == "--yes" || a == "-y");
+                        return Ok(CliCommand::HistoryClear { confirmed });
+                    }
+                    _ => {}
                 }
-                if session_id.is_empty() {
-                    return Err(
-                        "Usage: skydive history show <session-id|latest> [--json|--markdown]"
-                            .into(),
-                    );
-                }
-                return Ok(CliCommand::HistoryShow {
-                    session_id,
-                    as_json,
-                    as_markdown,
-                });
             }
             let mut limit = 15usize;
             let mut as_json = false;
@@ -1113,6 +1191,80 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 dry_run,
                 max_steps,
                 max_tokens,
+                dangerously_skip_permissions,
+            })
+        }
+        "batch" => {
+            let mut file_path = String::new();
+            let mut endpoint_id = None;
+            let mut dry_run = false;
+            let mut max_steps = None;
+            let mut max_tokens = None;
+            let mut stop_on_error = false;
+            let mut dangerously_skip_permissions = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--endpoint" | "-e" => {
+                        endpoint_id = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--endpoint requires an endpoint ID".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--stop-on-error" => {
+                        stop_on_error = true;
+                        i += 1;
+                    }
+                    "--dangerously-skip-permissions" => {
+                        dangerously_skip_permissions = true;
+                        i += 1;
+                    }
+                    "--max-steps" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-steps requires a number".to_string())?;
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-steps value '{}'", val))?;
+                        max_steps = Some(n.clamp(1, 100));
+                        i += 2;
+                    }
+                    "--max-tokens" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--max-tokens requires a number".to_string())?;
+                        let n: u64 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid --max-tokens value '{}'", val))?;
+                        max_tokens = Some(n.max(500));
+                        i += 2;
+                    }
+                    other if file_path.is_empty() && (other == "-" || !other.starts_with('-')) => {
+                        file_path = other.to_string();
+                        i += 1;
+                    }
+                    other => return Err(format!("Unknown 'batch' option '{}'", other)),
+                }
+            }
+            if file_path.is_empty() {
+                return Err(
+                    "Usage: skydive batch <tasks.txt|-> [--dry-run] [--stop-on-error] [--max-tokens <n>]"
+                        .into(),
+                );
+            }
+            Ok(CliCommand::Batch {
+                file_path,
+                endpoint_id,
+                dry_run,
+                max_steps,
+                max_tokens,
+                stop_on_error,
                 dangerously_skip_permissions,
             })
         }
@@ -1485,6 +1637,15 @@ pub fn parse_redacted_settings_json(raw: &str) -> AppResult<AppSettings> {
         .map_err(|e| AppError::InvalidInput(format!("Invalid settings payload: {}", e)))?;
     parsed.voice.has_voice_api_key = false;
     Ok(parsed)
+}
+
+/// Parses newline-delimited batch task lines, ignoring empty lines and `#` comments.
+pub fn parse_batch_file_lines(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
 }
 
 /// Resolves a vault entry by exact ID, unique ID prefix, or case-insensitive label.
@@ -3292,6 +3453,101 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::Batch {
+            file_path,
+            endpoint_id,
+            dry_run,
+            max_steps,
+            max_tokens,
+            stop_on_error,
+            dangerously_skip_permissions,
+        } => {
+            let raw = if file_path == "-" {
+                let mut buf = String::new();
+                io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                std::fs::read_to_string(&file_path).map_err(|e| {
+                    AppError::InvalidInput(format!("Failed reading batch file '{}': {}", file_path, e))
+                })?
+            };
+            let tasks = parse_batch_file_lines(&raw);
+            if tasks.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "Batch file contains no runnable task lines (only empty lines or # comments)."
+                        .into(),
+                ));
+            }
+            let total = tasks.len();
+            let mut succeeded = 0usize;
+            let mut failed = 0usize;
+            println!("Open Skydive Batch Runner — {} task(s) queued.", total);
+            for (idx, task) in tasks.into_iter().enumerate() {
+                println!("\n=== Batch Task [{}/{}]: {} ===", idx + 1, total, task);
+                let code = execute_interactive_task(
+                    &db,
+                    &endpoints,
+                    vault.clone(),
+                    logger.clone(),
+                    task,
+                    endpoint_id.clone(),
+                    dry_run,
+                    max_steps,
+                    max_tokens,
+                    false,
+                    dangerously_skip_permissions,
+                    false,
+                )
+                .await?;
+                if code == 0 {
+                    succeeded += 1;
+                } else {
+                    failed += 1;
+                    if code == 130 {
+                        eprintln!("Batch cancelled by user (Ctrl+C).");
+                        return Ok(130);
+                    }
+                    if stop_on_error {
+                        eprintln!("Stopping batch early (--stop-on-error).");
+                        break;
+                    }
+                }
+            }
+            println!(
+                "\nBatch summary: {}/{} succeeded, {} failed.",
+                succeeded, total, failed
+            );
+            Ok(if failed == 0 { 0 } else { 1 })
+        }
+        CliCommand::HistoryDelete { session_id } => {
+            let session = resolve_session_by_id_or_prefix(&db, &session_id)?;
+            db.delete_session(&session.id)?;
+            println!(
+                "Deleted task session {} (\"{}\").",
+                &session.id[..session.id.len().min(8)],
+                session.instruction.chars().take(60).collect::<String>()
+            );
+            Ok(0)
+        }
+        CliCommand::HistoryPrune { keep } => {
+            let removed = db.prune_sessions(keep)?;
+            println!(
+                "Pruned {} older task session(s) (kept up to {} newest).",
+                removed, keep
+            );
+            Ok(0)
+        }
+        CliCommand::HistoryClear { confirmed } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "Refusing to wipe all local task history without '--yes'. Run 'skydive history clear --yes' to confirm."
+                        .into(),
+                ));
+            }
+            db.clear_history()?;
+            println!("Cleared all local task history sessions from SQLite.");
+            Ok(0)
+        }
         CliCommand::Snap {
             out_path,
             blur_sensitive,
@@ -4247,6 +4503,55 @@ mod tests {
         assert_eq!(
             resolve_vault_entry_by_target(&vault, &saved.id[..8]).unwrap().id,
             saved.id
+        );
+    }
+
+    #[test]
+    fn parses_v047_batch_and_history_maintenance_commands() {
+        assert_eq!(
+            parse_cli_args(&[
+                "batch".into(),
+                "tasks.txt".into(),
+                "--dry-run".into(),
+                "--stop-on-error".into(),
+                "--max-tokens".into(),
+                "15000".into()
+            ]),
+            Ok(CliCommand::Batch {
+                file_path: "tasks.txt".into(),
+                endpoint_id: None,
+                dry_run: true,
+                max_steps: None,
+                max_tokens: Some(15000),
+                stop_on_error: true,
+                dangerously_skip_permissions: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "delete".into(), "latest".into()]),
+            Ok(CliCommand::HistoryDelete {
+                session_id: "latest".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "prune".into(), "--keep".into(), "10".into()]),
+            Ok(CliCommand::HistoryPrune { keep: 10 })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "clear".into()]),
+            Ok(CliCommand::HistoryClear { confirmed: false })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "clear".into(), "--yes".into()]),
+            Ok(CliCommand::HistoryClear { confirmed: true })
+        );
+
+        let lines = parse_batch_file_lines(
+            "# Daily checklist\n\n  Summarize active window  \n# skip this\nOpen Notepad\n",
+        );
+        assert_eq!(
+            lines,
+            vec!["Summarize active window".to_string(), "Open Notepad".to_string()]
         );
     }
 }
