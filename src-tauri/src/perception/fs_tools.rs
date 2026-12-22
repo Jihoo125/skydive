@@ -427,6 +427,179 @@ pub fn safe_write_text_file(
     ))
 }
 
+/// Safely creates a directory (and missing nested parents) strictly inside configured `allowed_roots`.
+/// Rejects empty roots, `..` traversal, symlinks, and sensitive path segments.
+pub fn safe_create_directory(raw_path: &str, allowed_roots: &[String]) -> AppResult<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Directory path cannot be empty".into()));
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace directory creation requires at least one configured Allowed Folder Root."
+                .into(),
+        ));
+    };
+    if canon_roots.is_empty() {
+        return Err(AppError::PermissionDenied(
+            "None of your configured Allowed Folder Roots exist on disk.".into(),
+        ));
+    }
+
+    let target = PathBuf::from(trimmed);
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::PermissionDenied(
+            "Parent directory traversal ('..') is not allowed in create_directory paths.".into(),
+        ));
+    }
+    if let Some(reason) = is_sensitive_fs_path(&target) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = target.clone();
+    while !probe.exists() {
+        let Some(seg) = probe.file_name() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Directory '{}' does not reside inside any Allowed Folder Root.",
+                target.display()
+            )));
+        };
+        missing_segments.push(seg.to_os_string());
+        let Some(next_p) = probe.parent() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Directory '{}' does not reside inside any Allowed Folder Root.",
+                target.display()
+            )));
+        };
+        probe = next_p.to_path_buf();
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Creating directories through a symlink is blocked.".into(),
+            ));
+        }
+    }
+    let mut canon_cur = std::fs::canonicalize(&probe).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve ancestor '{}': {}", probe.display(), e))
+    })?;
+    if !is_within_canonical_roots(&canon_cur, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Target directory '{}' is outside your configured Allowed Folder Roots.",
+            canon_cur.display()
+        )));
+    }
+
+    for seg in missing_segments.into_iter().rev() {
+        canon_cur = canon_cur.join(&seg);
+        if let Some(reason) = is_sensitive_fs_path(&canon_cur) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+        std::fs::create_dir_all(&canon_cur)?;
+        canon_cur = std::fs::canonicalize(&canon_cur)?;
+        if !is_within_canonical_roots(&canon_cur, &canon_roots) {
+            return Err(AppError::PermissionDenied(
+                "Resolved directory escaped Allowed Folder Roots.".into(),
+            ));
+        }
+    }
+
+    Ok(format!("Ensured directory exists: {}", canon_cur.display()))
+}
+
+/// Safely appends UTF-8 text to a file strictly inside configured `allowed_roots`.
+/// Enforces 256 KiB total file cap, rejects symlinks, NUL bytes, and sensitive filenames.
+pub fn safe_append_text_file(
+    raw_path: &str,
+    content: &str,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Target file path cannot be empty".into()));
+    }
+    if content.as_bytes().contains(&0u8) {
+        return Err(AppError::InvalidInput(
+            "append_text_file only appends plain UTF-8 text (NUL bytes rejected)".into(),
+        ));
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Append payload exceeds maximum allowed size ({} > {} bytes)",
+            content.len(),
+            MAX_WRITE_BYTES
+        )));
+    }
+
+    let target = PathBuf::from(trimmed);
+    if !target.exists() {
+        return safe_write_text_file(raw_path, content, false, allowed_roots);
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace file appending requires at least one configured Allowed Folder Root.".into(),
+        ));
+    };
+    if let Ok(sym_meta) = std::fs::symlink_metadata(&target) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Appending to a symlink target is blocked.".into(),
+            ));
+        }
+    }
+
+    let canonical = std::fs::canonicalize(&target).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve '{}': {}", trimmed, e))
+    })?;
+    if let Some(reason) = is_sensitive_fs_path(&canonical) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if !is_within_canonical_roots(&canonical, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Target file '{}' is outside your configured Allowed Folder Roots.",
+            canonical.display()
+        )));
+    }
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    let new_total = (meta.len() as usize).saturating_add(content.len());
+    if new_total > MAX_WRITE_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Appending {} bytes would exceed the {} byte file limit for '{}'",
+            content.len(),
+            MAX_WRITE_BYTES,
+            canonical.display()
+        )));
+    }
+
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&canonical)
+        .map_err(|e| AppError::Perception(format!("Failed opening '{}' for append: {}", canonical.display(), e)))?;
+    f.write_all(content.as_bytes())
+        .map_err(|e| AppError::Perception(format!("Failed appending to '{}': {}", canonical.display(), e)))?;
+
+    Ok(format!(
+        "Appended {} bytes to {} (total {} bytes)",
+        content.len(),
+        canonical.display(),
+        new_total
+    ))
+}
+
 const SKIP_SEARCH_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -836,6 +1009,58 @@ mod tests {
             &target.to_string_lossy(),
             &huge,
             true,
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn safe_create_directory_and_append_text_file_enforce_roots_and_size_caps() {
+        let allowed_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        // Create nested directory inside allowed root
+        let nested = allowed_dir.path().join("a").join("b").join("c");
+        let created =
+            safe_create_directory(&nested.to_string_lossy(), std::slice::from_ref(&allowed_str))
+                .unwrap();
+        assert!(created.contains("Ensured directory exists"));
+        assert!(nested.is_dir());
+
+        // Reject directory outside roots or sensitive (.ssh)
+        assert!(safe_create_directory(
+            &outside_dir.path().join("nope").to_string_lossy(),
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+        assert!(safe_create_directory(
+            &allowed_dir.path().join(".ssh").to_string_lossy(),
+            std::slice::from_ref(&allowed_str)
+        )
+        .is_err());
+
+        // Append creates new file if absent, then appends cleanly
+        let log_file = nested.join("log.txt");
+        safe_append_text_file(
+            &log_file.to_string_lossy(),
+            "line1\n",
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        safe_append_text_file(
+            &log_file.to_string_lossy(),
+            "line2\n",
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "line1\nline2\n");
+
+        // Rejects exceeding total 256 KiB cap
+        let over_cap = "Z".repeat(260 * 1024);
+        assert!(safe_append_text_file(
+            &log_file.to_string_lossy(),
+            &over_cap,
             std::slice::from_ref(&allowed_str)
         )
         .is_err());

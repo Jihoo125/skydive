@@ -80,6 +80,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Interactive Multi-Turn CLI REPL (`skydive chat`)**: Persistent terminal session carrying context across turns with `/help`, `/dry`, `/clear`, `/exit`, `--max-tokens`, and `--dangerously-skip-permissions`.
     - **Per-Task Token Budget Guard (`max_tokens_per_task` / `--max-tokens`)**: Set a hard token cap in Settings or CLI so runs halt cleanly with a budget summary before burning runaway API credits.
     - **Live Activity Timeline Search & 1-Click Copy**: Filter live reasoning/action events in real time and copy visible timeline logs with one click.
+  - **Sandboxed File Append & Directory Creation Primitives (v0.4.1)**: Added `safe_create_directory` and `safe_append_text_file` to `fs_tools` with strict allowed-root canonical containment, symlink & traversal rejection, sensitive-path blocks, and 256 KiB cumulative write caps.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
