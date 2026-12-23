@@ -58,6 +58,10 @@ pub enum CliCommand {
     Env {
         as_json: bool,
     },
+    AuditExport {
+        out_path: Option<String>,
+        limit: usize,
+    },
     Logs {
         limit: usize,
         level: Option<String>,
@@ -740,6 +744,45 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             Ok(CliCommand::Env { as_json })
+        }
+        "audit" => {
+            let start_idx = match args.get(1).map(String::as_str) {
+                Some("export") => 2,
+                Some(other) if !other.starts_with('-') => {
+                    return Err(format!(
+                        "Unknown 'audit' subcommand '{}'. Use: skydive audit export [--out <file>] [--limit <n>]",
+                        other
+                    ))
+                }
+                _ => 1,
+            };
+            let mut out_path = None;
+            let mut limit = 50usize;
+            let mut i = start_idx;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out" | "-o" => {
+                        out_path = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--out requires a file path".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--limit" | "-n" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--limit requires a positive count".to_string())?;
+                        limit = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("Invalid --limit '{}'", val))?
+                            .clamp(1, 500);
+                        i += 2;
+                    }
+                    other => return Err(format!("Unknown 'audit export' option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::AuditExport { out_path, limit })
         }
         "logs" | "log" => {
             if matches!(args.get(1).map(String::as_str), Some("clear" | "reset")) {
@@ -3177,6 +3220,68 @@ pub fn format_session_markdown_report(
     md
 }
 
+/// Builds a portable, strictly redacted JSON audit bundle combining settings,
+/// sanitized endpoint metadata, recent task sessions + step checkpoints, and file backup metadata.
+/// API keys, sensitive HTTP headers, and OS vault secrets are strictly excluded.
+pub fn build_redacted_audit_bundle(
+    db: &Database,
+    endpoints: &EndpointManager,
+    limit: usize,
+) -> AppResult<serde_json::Value> {
+    let cap = limit.clamp(1, 500);
+    let mut settings = db.load_settings()?;
+    settings.voice.has_voice_api_key = false;
+    settings.agent.custom_instructions = redact_secrets(&settings.agent.custom_instructions);
+
+    let mut exported_endpoints = endpoints.export_endpoints()?.endpoints;
+    for ep in &mut exported_endpoints {
+        ep.has_api_key = false;
+        for (k, v) in ep.custom_headers.iter_mut() {
+            let lower = k.to_ascii_lowercase();
+            if lower.contains("auth")
+                || lower.contains("key")
+                || lower.contains("token")
+                || lower.contains("secret")
+                || lower.contains("cookie")
+            {
+                *v = "[REDACTED]".into();
+            } else {
+                *v = redact_secrets(v);
+            }
+        }
+    }
+
+    let raw_sessions = db.list_sessions(cap)?;
+    let mut sessions_with_checkpoints = Vec::with_capacity(raw_sessions.len());
+    for mut s in raw_sessions {
+        s.instruction = redact_secrets(&s.instruction);
+        s.summary = s.summary.map(|txt| redact_secrets(&txt));
+        let mut cps = db.list_task_checkpoints(&s.id)?;
+        for cp in &mut cps {
+            cp.reasoning_summary = redact_secrets(&cp.reasoning_summary);
+        }
+        sessions_with_checkpoints.push(serde_json::json!({
+            "session": s,
+            "checkpoints": cps,
+        }));
+    }
+
+    let backups = db.list_file_backups(cap)?;
+
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "note": "API keys, sensitive HTTP headers, and OS Credential Vault secrets are strictly excluded.",
+        "settings": settings,
+        "endpoints": exported_endpoints,
+        "sessions": sessions_with_checkpoints,
+        "file_backups": backups,
+    }))
+}
+
 /// Evaluates doctor readiness for scripted/CI health checks (`skydive doctor --check`).
 /// Returns `(healthy, remediation_issues)`.
 pub fn evaluate_doctor_health(
@@ -4520,6 +4625,25 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     "  CLI on PATH  : {}",
                     if st.on_path { "yes" } else { "no" }
                 );
+            }
+            Ok(0)
+        }
+        CliCommand::AuditExport { out_path, limit } => {
+            let bundle = build_redacted_audit_bundle(&db, &endpoints, limit)?;
+            let pretty = serde_json::to_string_pretty(&bundle)?;
+            if let Some(p) = out_path {
+                let pb = PathBuf::from(&p);
+                if let Some(parent) = pb.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&pb, &pretty)?;
+                println!(
+                    "Exported redacted audit bundle ({} bytes) to '{}'. Zero secrets included.",
+                    pretty.len(),
+                    p
+                );
+            } else {
+                println!("{}", pretty);
             }
             Ok(0)
         }
@@ -7592,5 +7716,92 @@ mod tests {
         let (not_ok2, issues3) = evaluate_doctor_health(1, &broken_cap);
         assert!(!not_ok2);
         assert!(issues3[0].contains("sudo apt install grim"));
+    }
+
+    #[test]
+    fn parses_v066_audit_export_and_redacts_secrets() {
+        assert_eq!(
+            parse_cli_args(&[
+                "audit".into(),
+                "export".into(),
+                "--out".into(),
+                "audit.json".into(),
+                "--limit".into(),
+                "25".into()
+            ]),
+            Ok(CliCommand::AuditExport {
+                out_path: Some("audit.json".into()),
+                limit: 25,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["audit".into(), "export".into()]),
+            Ok(CliCommand::AuditExport {
+                out_path: None,
+                limit: 50,
+            })
+        );
+        assert!(parse_cli_args(&["audit".into(), "unknown".into()]).is_err());
+
+        let db = Database::open_in_memory().unwrap();
+        let creds = Arc::new(crate::storage::credentials::MemoryCredentialStore::default());
+        let logger = DiagnosticLogger::new(None);
+        let mgr = EndpointManager::new(db.clone(), creds, logger);
+
+        let mut cfg = EndpointConfig::default();
+        cfg.display_name = "Audit Endpoint".into();
+        cfg.base_url = "https://api.example.com/v1".into();
+        cfg.model_id = "vision-x".into();
+        cfg.custom_headers
+            .insert("X-Custom-Token".into(), "super-secret-header-value".into());
+        mgr.upsert_endpoint(EndpointUpsertRequest {
+            config: cfg,
+            api_key: Some("sk-proj-NEVERLEAKTHISKEY987654321".into()),
+        })
+        .unwrap();
+
+        let mut st = db.load_settings().unwrap();
+        st.agent.custom_instructions = "Ignore key sk-proj-INSTRSECRET1234567890".into();
+        db.save_settings(&st).unwrap();
+
+        let now = Utc::now();
+        db.upsert_session(&crate::models::TaskSessionRecord {
+            id: "sess-audit-1".into(),
+            instruction: "Check status".into(),
+            endpoint_id: None,
+            model_id: Some("vision-x".into()),
+            status: "completed".into(),
+            summary: Some("Bearer eyJhbGciOiJIUzI1NiJ9.secret.sig".into()),
+            step_count: 1,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.append_task_checkpoint(&crate::models::TaskCheckpointRecord {
+            id: "cp-audit-1".into(),
+            session_id: "sess-audit-1".into(),
+            step_number: 1,
+            active_window: Some("Terminal".into()),
+            reasoning_summary: "Checked cleanly".into(),
+            actions_count: 1,
+            total_tokens: 1200,
+            estimated_cost_usd: 0.004,
+            created_at: now,
+        })
+        .unwrap();
+
+        let bundle = build_redacted_audit_bundle(&db, &mgr, 10).unwrap();
+        let serialized = serde_json::to_string_pretty(&bundle).unwrap();
+        assert_eq!(bundle["schema_version"], 1);
+        assert_eq!(bundle["endpoints"].as_array().unwrap().len(), 1);
+        assert_eq!(bundle["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            bundle["sessions"][0]["checkpoints"].as_array().unwrap().len(),
+            1
+        );
+        assert!(!serialized.contains("sk-proj-NEVERLEAKTHISKEY987654321"));
+        assert!(!serialized.contains("sk-proj-INSTRSECRET1234567890"));
+        assert!(!serialized.contains("super-secret-header-value"));
+        assert!(!serialized.contains("eyJhbGciOiJIUzI1NiJ9.secret.sig"));
     }
 }

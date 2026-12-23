@@ -118,6 +118,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI File Checksum, Workspace Diff & Pre-Rollback Backup Diff (v0.6.3)**: Added `skydive fs hash <file>`, `skydive fs diff <a> <b>`, and `skydive backups diff <id|prefix>` to preview secret-redacted line differences before restoring any backup.
   - **CLI Backup Retention Pruning & Cleanup (v0.6.4)**: Added `skydive backups prune --keep <n>` and confirmation-gated `skydive backups clear --yes` backed by SQLite retention helpers that also clean up on-disk `.bak` snapshots.
   - **CLI Health Check & Environment Inspector (v0.6.5)**: Added `skydive doctor --check` (returns exit code `2` with actionable remediation hints when endpoints or capture backends are missing) and `skydive env [--json]` to inspect resolved data, database, log, and backup disk footprint with zero secrets.
+  - **CLI Redacted Audit Bundle Export (v0.6.6)**: Added `skydive audit export [--out <file>] [--limit <n>]` producing a portable JSON bundle of sanitized settings, endpoints, sessions, step checkpoints, and backup metadata with strict API key, sensitive header, and bearer-token redaction.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
