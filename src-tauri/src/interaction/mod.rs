@@ -106,6 +106,10 @@ pub enum ResolvedAction {
         max_results: Option<usize>,
         label: String,
     },
+    FileInfo {
+        path: String,
+        label: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -122,6 +126,12 @@ pub enum ResolvedAction {
         label: String,
     },
     MoveOrRenamePath {
+        from_path: String,
+        to_path: String,
+        overwrite: bool,
+        label: String,
+    },
+    CopyFile {
         from_path: String,
         to_path: String,
         overwrite: bool,
@@ -187,10 +197,12 @@ impl ResolvedAction {
             | ResolvedAction::ReadTextFile { label, .. }
             | ResolvedAction::SearchInFiles { label, .. }
             | ResolvedAction::FindFiles { label, .. }
+            | ResolvedAction::FileInfo { label, .. }
             | ResolvedAction::WriteTextFile { label, .. }
             | ResolvedAction::AppendTextFile { label, .. }
             | ResolvedAction::CreateDirectory { label, .. }
             | ResolvedAction::MoveOrRenamePath { label, .. }
+            | ResolvedAction::CopyFile { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -470,6 +482,35 @@ pub fn resolve_proposed_action(
                 ));
             }
             Ok(ResolvedAction::MoveOrRenamePath {
+                from_path: from_path.trim().to_string(),
+                to_path: to_path.trim().to_string(),
+                overwrite: *overwrite,
+                label,
+            })
+        }
+        ProposedAction::FileInfo { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "file_info requires a non-empty path".into(),
+                ));
+            }
+            Ok(ResolvedAction::FileInfo {
+                path: path.trim().to_string(),
+                label,
+            })
+        }
+        ProposedAction::CopyFile {
+            from_path,
+            to_path,
+            overwrite,
+            ..
+        } => {
+            if from_path.trim().is_empty() || to_path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "copy_file requires non-empty from_path and to_path".into(),
+                ));
+            }
+            Ok(ResolvedAction::CopyFile {
                 from_path: from_path.trim().to_string(),
                 to_path: to_path.trim().to_string(),
                 overwrite: *overwrite,
@@ -941,6 +982,39 @@ impl InteractionBackend for Win32InteractionBackend {
                 let ov = *overwrite;
                 let msg = tokio::task::spawn_blocking(move || {
                     crate::perception::fs_tools::safe_move_or_rename_path(&f, &t, ov, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_write".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::FileInfo { path, .. } => {
+                let target = path.clone();
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_file_info(&target, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::CopyFile {
+                from_path,
+                to_path,
+                overwrite,
+                ..
+            } => {
+                let f = from_path.clone();
+                let t = to_path.clone();
+                let ov = *overwrite;
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_copy_file(&f, &t, ov, &[])
                 })
                 .await
                 .map_err(|e| AppError::Perception(e.to_string()))??;

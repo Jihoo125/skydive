@@ -114,6 +114,11 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    FileInfo {
+        path: String,
+        #[serde(default)]
+        description: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -134,6 +139,14 @@ pub enum ProposedAction {
         description: String,
     },
     MoveOrRenamePath {
+        from_path: String,
+        to_path: String,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        description: String,
+    },
+    CopyFile {
         from_path: String,
         to_path: String,
         #[serde(default)]
@@ -412,6 +425,25 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Move '{}' -> '{}'", from_path, to_path)
+                }
+            }
+            ProposedAction::FileInfo { path, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Inspect metadata for '{}'", path)
+                }
+            }
+            ProposedAction::CopyFile {
+                from_path,
+                to_path,
+                description,
+                ..
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Copy '{}' -> '{}'", from_path, to_path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {
