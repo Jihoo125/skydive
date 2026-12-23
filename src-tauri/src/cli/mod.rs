@@ -50,6 +50,13 @@ pub enum CliCommand {
     Version,
     Doctor {
         as_json: bool,
+        as_markdown: bool,
+    },
+    Logs {
+        limit: usize,
+        level: Option<String>,
+        as_json: bool,
+        clear: bool,
     },
     EndpointsList,
     EndpointsAdd {
@@ -416,7 +423,9 @@ COMMANDS:
   memory delete <id|prefix>        Delete a saved memory fact by ID or short prefix
   memory pin|unpin <id|prefix>     Pin or unpin a memory fact for top prompt priority
   memory enable|disable <id|pref>  Enable or disable a memory fact without deleting it
-  doctor [--json]                  Print OS, monitors, backend tool readiness, and PATH status
+  doctor [--json|--markdown]       Print OS, monitors, backend readiness, and PATH status
+  logs [--level <lvl>] [--limit <n>] [--json] | logs clear
+                                   Tail or clear local secret-redacted diagnostic logs
   stats [--json]                   Show lifetime Pilot Rank, completion rate, and SQLite telemetry
   snap [--out <file>] [--blur]     Capture desktop screenshot to PNG/JPEG (optional sensitive blur)
   fortune [--plain]                Print ASCII skydiver art + a random pilot fortune
@@ -506,13 +515,64 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
         "doctor" => {
             let mut as_json = false;
+            let mut as_markdown = false;
             for arg in &args[1..] {
                 match arg.as_str() {
                     "--json" => as_json = true,
+                    "--markdown" | "--md" => as_markdown = true,
                     other => return Err(format!("Unknown doctor option '{}'", other)),
                 }
             }
-            Ok(CliCommand::Doctor { as_json })
+            Ok(CliCommand::Doctor {
+                as_json,
+                as_markdown,
+            })
+        }
+        "logs" | "log" => {
+            if matches!(args.get(1).map(String::as_str), Some("clear" | "reset")) {
+                return Ok(CliCommand::Logs {
+                    limit: 0,
+                    level: None,
+                    as_json: false,
+                    clear: true,
+                });
+            }
+            let mut limit = 50usize;
+            let mut level = None;
+            let mut as_json = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--limit" | "-n" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--limit requires a line count".to_string())?;
+                        limit = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("Invalid --limit '{}'", val))?
+                            .clamp(1, 2000);
+                        i += 2;
+                    }
+                    "--level" | "-l" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "--level requires info|warn|error|debug".to_string())?;
+                        level = Some(val.trim().to_ascii_uppercase());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("Unknown 'logs' option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::Logs {
+                limit,
+                level,
+                as_json,
+                clear: false,
+            })
         }
         "endpoints" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("list");
@@ -2273,6 +2333,34 @@ pub fn parse_redacted_settings_json(raw: &str) -> AppResult<AppSettings> {
     Ok(parsed)
 }
 
+/// Filters and tails diagnostic log lines by optional severity level while guaranteeing secret redaction.
+pub fn filter_diagnostic_log_lines(
+    raw: &str,
+    level: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
+    let want_tag = level
+        .map(|l| l.trim().to_ascii_uppercase())
+        .filter(|l| !l.is_empty() && l != "ALL")
+        .map(|l| format!("[{}]", l));
+    let mut matched: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            want_tag
+                .as_ref()
+                .map(|tag| l.to_ascii_uppercase().contains(tag))
+                .unwrap_or(true)
+        })
+        .map(redact_secrets)
+        .collect();
+    if matched.len() > limit {
+        matched.drain(0..(matched.len() - limit));
+    }
+    matched
+}
+
 /// Parses newline-delimited batch task lines, ignoring empty lines and `#` comments.
 pub fn parse_batch_file_lines(raw: &str) -> Vec<String> {
     raw.lines()
@@ -3550,7 +3638,10 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
     let vault = CredentialVault::new(db.clone(), creds, logger.clone());
 
     match cmd {
-        CliCommand::Doctor { as_json } => {
+        CliCommand::Doctor {
+            as_json,
+            as_markdown,
+        } => {
             let monitors = list_monitors().unwrap_or_default();
             let eps = endpoints.list_endpoints().unwrap_or_default();
             let ocr_langs = crate::perception::ocr::available_ocr_languages();
@@ -3570,6 +3661,45 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     "platform_tools": tools,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+
+            if as_markdown {
+                println!("## Open Skydive Diagnostic Report");
+                println!("- **Version:** `v{}`", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "- **Platform:** `{}` / `{}`",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+                println!("- **Monitors:** {}", monitors.len());
+                println!(
+                    "- **OCR Packs:** {}",
+                    if ocr_langs.is_empty() {
+                        "none".into()
+                    } else {
+                        ocr_langs.join(", ")
+                    }
+                );
+                println!("- **Endpoints Configured:** {}", eps.len());
+                if let Some(st) = &path_status {
+                    println!("- **CLI on PATH:** `{}`", if st.on_path { "yes" } else { "no" });
+                }
+                if !tools.is_empty() {
+                    println!("\n### Desktop Backends");
+                    for t in &tools {
+                        println!(
+                            "- [{}] **{}** — `{}`{}",
+                            if t.available { "x" } else { " " },
+                            t.role,
+                            t.name,
+                            t.install_hint
+                                .as_ref()
+                                .map(|h| format!(" ({})", h))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
                 return Ok(0);
             }
 
@@ -4844,6 +4974,40 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("{}", out);
             Ok(0)
         }
+        CliCommand::Logs {
+            limit,
+            level,
+            as_json,
+            clear,
+        } => {
+            let log_file = log_dir.join("open-skydive.log");
+            if clear {
+                if log_file.exists() {
+                    std::fs::write(&log_file, "")?;
+                }
+                println!("Cleared local diagnostic log ({}).", log_file.display());
+                return Ok(0);
+            }
+            let raw = std::fs::read_to_string(&log_file).unwrap_or_default();
+            let lines = filter_diagnostic_log_lines(&raw, level.as_deref(), limit);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "log_file": log_file.display().to_string(),
+                        "count": lines.len(),
+                        "lines": lines,
+                    }))?
+                );
+            } else if lines.is_empty() {
+                println!("No diagnostic log entries found in {}.", log_file.display());
+            } else {
+                for l in lines {
+                    println!("{}", l);
+                }
+            }
+            Ok(0)
+        }
         _ => Ok(0),
     }
 }
@@ -4867,11 +5031,17 @@ mod tests {
         assert_eq!(parse_cli_args(&["--version".into()]), Ok(CliCommand::Version));
         assert_eq!(
             parse_cli_args(&["doctor".into()]),
-            Ok(CliCommand::Doctor { as_json: false })
+            Ok(CliCommand::Doctor {
+                as_json: false,
+                as_markdown: false,
+            })
         );
         assert_eq!(
             parse_cli_args(&["doctor".into(), "--json".into()]),
-            Ok(CliCommand::Doctor { as_json: true })
+            Ok(CliCommand::Doctor {
+                as_json: true,
+                as_markdown: false,
+            })
         );
         assert_eq!(
             parse_cli_args(&["endpoints".into(), "list".into()]),
@@ -5702,5 +5872,47 @@ mod tests {
         );
         assert!(parse_cli_args(&["fs".into(), "read".into()]).is_err());
         assert!(parse_cli_args(&["fs".into(), "search".into(), "src".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_v054_logs_and_doctor_markdown_commands() {
+        assert_eq!(
+            parse_cli_args(&["doctor".into(), "--markdown".into()]),
+            Ok(CliCommand::Doctor {
+                as_json: false,
+                as_markdown: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "logs".into(),
+                "--level".into(),
+                "error".into(),
+                "--limit".into(),
+                "20".into(),
+                "--json".into()
+            ]),
+            Ok(CliCommand::Logs {
+                limit: 20,
+                level: Some("ERROR".into()),
+                as_json: true,
+                clear: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["logs".into(), "clear".into()]),
+            Ok(CliCommand::Logs {
+                limit: 0,
+                level: None,
+                as_json: false,
+                clear: true,
+            })
+        );
+
+        let sample = "2026-12-23T00:00:00Z [INFO] [agent] started\n2026-12-23T00:00:01Z [ERROR] [ai] failed with sk-proj-supersecret1234567890\n2026-12-23T00:00:02Z [ERROR] [ai] timeout\n";
+        let errs = filter_diagnostic_log_lines(sample, Some("error"), 10);
+        assert_eq!(errs.len(), 2);
+        assert!(!errs[0].contains("sk-proj-supersecret1234567890"));
+        assert_eq!(filter_diagnostic_log_lines(sample, Some("error"), 1).len(), 1);
     }
 }
