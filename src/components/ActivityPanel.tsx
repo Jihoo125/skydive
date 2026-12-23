@@ -477,6 +477,15 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                         Tokens: {agentState.metrics.total_tokens.toLocaleString()} ({agentState.metrics.prompt_tokens.toLocaleString()} in / {agentState.metrics.completion_tokens.toLocaleString()} out)
                       </span>
                     )}
+                    {(agentState.metrics.estimated_cost_usd ?? 0) > 0 && (
+                      <span
+                        className="badge badge-success"
+                        data-testid="activity-cost-badge"
+                        title="Estimated USD model spend computed from endpoint input/output pricing"
+                      >
+                        Est. Spend: ${(agentState.metrics.estimated_cost_usd ?? 0).toFixed(4)}
+                      </span>
+                    )}
                     {(agentState.metrics.model_calls ?? 0) > 0 && (
                       <span
                         className="badge badge-neutral"

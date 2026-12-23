@@ -2432,4 +2432,70 @@ describe("Open Skydive Frontend", () => {
     expect(inInput.value).toBe("0");
     expect(outInput.value).toBe("0");
   });
+
+  it("sets per-task USD cost caps from Command Palette and displays Est. Spend badge in ActivityPanel", async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Open Skydive")).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "p", ctrlKey: true });
+    const capBtn = await screen.findByText("Cost Budget Cap: $0.25 / task");
+    fireEvent.click(capBtn);
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "save_settings",
+        expect.objectContaining({
+          settings: expect.objectContaining({
+            agent: expect.objectContaining({ max_cost_usd_per_task: 0.25 }),
+          }),
+        })
+      );
+    });
+
+    const spendState: AgentStateSnapshot = {
+      session_id: "s-spend",
+      status: "completed",
+      instruction: "Check spend badge",
+      endpoint_id: "ep-1",
+      model_id: "gpt-4o",
+      step_number: 1,
+      max_steps: 25,
+      reasoning_summary: "Done",
+      plan_steps: [],
+      current_action: null,
+      final_message: "All done",
+      pending_approval: null,
+      pending_question: null,
+      error_message: null,
+      paused: false,
+      metrics: {
+        prompt_tokens: 10000,
+        completion_tokens: 2000,
+        total_tokens: 12000,
+        actions_executed: 1,
+        uia_actions: 1,
+        coordinate_actions: 0,
+        approvals_requested: 0,
+        sensitive_regions_blurred: 0,
+        elapsed_ms: 950,
+        estimated_cost_usd: 0.1234,
+      },
+    };
+    render(
+      <ActivityPanel
+        agentState={spendState}
+        events={[]}
+        streamBuffer=""
+        sessions={[]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={vi.fn()}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId={null}
+        historyEvents={[]}
+      />
+    );
+    expect(screen.getByTestId("activity-cost-badge").textContent).toContain("Est. Spend: $0.1234");
+  });
 });

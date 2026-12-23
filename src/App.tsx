@@ -1190,6 +1190,42 @@ export const App: React.FC = () => {
           }).then(() => notify("Applied 'Power User' Safety Profile.", "success")),
       },
       {
+        id: "budget-cost-025",
+        group: "Budget",
+        label: "Cost Budget Cap: $0.25 / task",
+        hint: "Guardrail",
+        keywords: "spend money usd cap limit",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            agent: { ...settings.agent, max_cost_usd_per_task: 0.25 },
+          }).then(() => notify("Set per-task USD spend cap to $0.25.", "success")),
+      },
+      {
+        id: "budget-cost-100",
+        group: "Budget",
+        label: "Cost Budget Cap: $1.00 / task",
+        hint: "Guardrail",
+        keywords: "spend money usd cap limit",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            agent: { ...settings.agent, max_cost_usd_per_task: 1.0 },
+          }).then(() => notify("Set per-task USD spend cap to $1.00.", "success")),
+      },
+      {
+        id: "budget-cost-none",
+        group: "Budget",
+        label: "Cost Budget Cap: Unlimited",
+        hint: "Clear cap",
+        keywords: "spend money usd cap remove",
+        run: () =>
+          void handleSaveSettings({
+            ...settings,
+            agent: { ...settings.agent, max_cost_usd_per_task: null },
+          }).then(() => notify("Cleared per-task USD spend cap (unlimited).", "info")),
+      },
+      {
         id: "act-surprise",
         group: "Fun",
         label: "Surprise Me! Roll a Random Prompt Idea",
