@@ -1516,6 +1516,281 @@ pub fn safe_archive_delete_file(
     ))
 }
 
+/// Pure-Rust FIPS 180-4 SHA-256 incremental hasher (zero external crate overhead).
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256State {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        let mut idx = 0usize;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            idx += take;
+            if self.buf_len == 64 {
+                let blk = self.buf;
+                self.compress(&blk);
+                self.buf_len = 0;
+            }
+        }
+        while idx + 64 <= data.len() {
+            let mut blk = [0u8; 64];
+            blk.copy_from_slice(&data[idx..idx + 64]);
+            self.compress(&blk);
+            idx += 64;
+        }
+        if idx < data.len() {
+            let rem = data.len() - idx;
+            self.buf[..rem].copy_from_slice(&data[idx..]);
+            self.buf_len = rem;
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let blk = self.buf;
+            self.compress(&blk);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&self.total_bits.to_be_bytes());
+        let blk = self.buf;
+        self.compress(&blk);
+        let mut hex = String::with_capacity(64);
+        for word in self.h {
+            hex.push_str(&format!("{:08x}", word));
+        }
+        hex
+    }
+}
+
+pub fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut st = Sha256State::new();
+    st.update(data);
+    st.finalize_hex()
+}
+
+/// Computes a streaming SHA-256 hex digest of a regular workspace file (up to 50 MiB).
+/// Strictly enforces symlink safety, allowed roots, and sensitive-path blocks.
+pub fn safe_file_checksum(raw_path: &str, allowed_roots: &[String]) -> AppResult<String> {
+    let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    const MAX_HASH_BYTES: u64 = 50 * 1024 * 1024;
+    if meta.len() > MAX_HASH_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "File '{}' exceeds the 50 MiB checksum cap ({} bytes)",
+            canonical.display(),
+            meta.len()
+        )));
+    }
+    let mut file = std::fs::File::open(&canonical)?;
+    let mut st = Sha256State::new();
+    let mut chunk = [0u8; 16_384];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        st.update(&chunk[..n]);
+    }
+    Ok(format!(
+        "SHA-256: {}  ({} bytes)  {}",
+        st.finalize_hex(),
+        meta.len(),
+        canonical.display()
+    ))
+}
+
+/// Produces a concise secret-redacted line diff between two plain-text strings.
+pub fn build_redacted_line_diff(label_a: &str, text_a: &str, label_b: &str, text_b: &str) -> String {
+    let lines_a: Vec<&str> = text_a.lines().collect();
+    let lines_b: Vec<&str> = text_b.lines().collect();
+    let max_len = lines_a.len().max(lines_b.len());
+    let mut out = vec![format!("--- {}", label_a), format!("+++ {}", label_b)];
+    let mut changes = 0usize;
+    const MAX_DIFF_LINES: usize = 160;
+    for i in 0..max_len {
+        let a = lines_a.get(i).copied();
+        let b = lines_b.get(i).copied();
+        if a == b {
+            continue;
+        }
+        changes += 1;
+        if out.len() >= MAX_DIFF_LINES {
+            continue;
+        }
+        if let Some(la) = a {
+            out.push(format!("-L{}: {}", i + 1, redact_secrets(la)));
+        }
+        if let Some(lb) = b {
+            out.push(format!("+L{}: {}", i + 1, redact_secrets(lb)));
+        }
+    }
+    if changes == 0 {
+        format!("No line differences between {} and {}.", label_a, label_b)
+    } else {
+        if out.len() >= MAX_DIFF_LINES {
+            out.push(format!("... ({} total differing line position(s), truncated)", changes));
+        }
+        out.join("\n")
+    }
+}
+
+/// Compares two workspace plain-text files with bounded streaming reads and automatic secret redaction.
+pub fn safe_file_diff(
+    raw_a: &str,
+    raw_b: &str,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let canon_a = validate_safe_read_path(raw_a, allowed_roots)?;
+    let canon_b = validate_safe_read_path(raw_b, allowed_roots)?;
+    let (bytes_a, exc_a, _) = read_file_bounded(&canon_a, MAX_SEARCH_FILE_BYTES)?;
+    let (bytes_b, exc_b, _) = read_file_bounded(&canon_b, MAX_SEARCH_FILE_BYTES)?;
+    if exc_a || exc_b {
+        return Err(AppError::InvalidInput(format!(
+            "file_diff only compares plain-text files up to {} KiB",
+            MAX_SEARCH_FILE_BYTES / 1024
+        )));
+    }
+    if bytes_a.contains(&0u8) || bytes_b.contains(&0u8) {
+        return Err(AppError::InvalidInput(
+            "file_diff only compares plain UTF-8 text files (binary NUL bytes detected)".into(),
+        ));
+    }
+    let text_a = String::from_utf8_lossy(&bytes_a);
+    let text_b = String::from_utf8_lossy(&bytes_b);
+    Ok(build_redacted_line_diff(
+        &canon_a.display().to_string(),
+        &text_a,
+        &canon_b.display().to_string(),
+        &text_b,
+    ))
+}
+
+/// Compares a `FileBackupRecord` snapshot against the current live file on disk (secret-redacted).
+pub fn safe_diff_backup_against_current(
+    record: &FileBackupRecord,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let bak = PathBuf::from(&record.backup_path);
+    let (bak_bytes, exc_bak, _) = read_file_bounded(&bak, MAX_SEARCH_FILE_BYTES)?;
+    if exc_bak || bak_bytes.contains(&0u8) {
+        return Err(AppError::InvalidInput(
+            "Backup file is binary or exceeds 256 KiB diff limit.".into(),
+        ));
+    }
+    let bak_text = String::from_utf8_lossy(&bak_bytes);
+    let orig = PathBuf::from(&record.original_path);
+    if !orig.exists() {
+        return Ok(build_redacted_line_diff(
+            &format!("backup:{}", &record.id[..record.id.len().min(8)]),
+            &bak_text,
+            &format!("current (deleted): {}", record.original_path),
+            "",
+        ));
+    }
+    let canon_orig = validate_safe_read_path(&record.original_path, allowed_roots)?;
+    let (cur_bytes, exc_cur, _) = read_file_bounded(&canon_orig, MAX_SEARCH_FILE_BYTES)?;
+    if exc_cur || cur_bytes.contains(&0u8) {
+        return Err(AppError::InvalidInput(
+            "Current file is binary or exceeds 256 KiB diff limit.".into(),
+        ));
+    }
+    let cur_text = String::from_utf8_lossy(&cur_bytes);
+    Ok(build_redacted_line_diff(
+        &format!("backup:{}", &record.id[..record.id.len().min(8)]),
+        &bak_text,
+        &record.original_path,
+        &cur_text,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2032,5 +2307,38 @@ mod tests {
             None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn sha256_vectors_and_redacted_file_diff_work_accurately() {
+        // Official NIST FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let dir = tempdir().unwrap();
+        let root_str = dir.path().to_string_lossy().to_string();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        std::fs::write(&f1, "line1\nsecret=sk-proj-abc1234567890secret\n").unwrap();
+        std::fs::write(&f2, "line1\nline2-updated\n").unwrap();
+
+        let hash_out = safe_file_checksum(&f2.to_string_lossy(), std::slice::from_ref(&root_str)).unwrap();
+        assert!(hash_out.starts_with("SHA-256: "));
+
+        let diff = safe_file_diff(
+            &f1.to_string_lossy(),
+            &f2.to_string_lossy(),
+            std::slice::from_ref(&root_str),
+        )
+        .unwrap();
+        assert!(diff.contains("-L2:"));
+        assert!(diff.contains("+L2: line2-updated"));
+        assert!(!diff.contains("sk-proj-abc1234567890secret"));
     }
 }
