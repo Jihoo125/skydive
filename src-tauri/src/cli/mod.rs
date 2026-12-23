@@ -277,6 +277,27 @@ pub enum CliCommand {
     OpenUrl {
         url: String,
     },
+    FsList {
+        path: String,
+    },
+    FsRead {
+        path: String,
+        max_bytes: Option<usize>,
+    },
+    FsFind {
+        path: String,
+        pattern: Option<String>,
+        extension: Option<String>,
+        max_results: Option<usize>,
+    },
+    FsSearch {
+        path: String,
+        query: String,
+        max_results: Option<usize>,
+    },
+    FsInfo {
+        path: String,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -331,6 +352,13 @@ COMMANDS:
   clipboard get [--redact]         Read OS clipboard text (pass --redact to mask API keys/tokens)
   clipboard set <text|->           Copy text (or stdin via "-") into the OS clipboard
   open <https://...>               Open a validated HTTP(S) URL safely in the default browser
+  fs list <dir>                    List folder entries safely (skips symlinks & sensitive files)
+  fs read <file> [--max-bytes <n>] Read plain-text file with bounded cap & secret redaction
+  fs find <dir> [--pattern <glob>] [--ext <ext>] [--max <n>]
+                                   Recursively discover files by glob or extension (symlink-safe)
+  fs search <dir> "<query>" [--max <n>]
+                                   Recursively search plain-text workspace files (secret-redacted)
+  fs info <path>                   Inspect file/folder metadata, byte size, modified time & lines
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
   permissions profile <strict|balanced|power>
@@ -1857,6 +1885,136 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 .ok_or_else(|| "Usage: skydive open <https://example.com>".to_string())?;
             let safe = validate_safe_url(&url).map_err(|e| e.to_string())?;
             Ok(CliCommand::OpenUrl { url: safe })
+        }
+        "fs" | "workspace" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "list" | "ls" => {
+                    let path = args.get(2).cloned().unwrap_or_else(|| ".".into());
+                    Ok(CliCommand::FsList { path })
+                }
+                "info" | "stat" => {
+                    let path = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive fs info <path>".to_string())?;
+                    Ok(CliCommand::FsInfo { path })
+                }
+                "read" | "cat" => {
+                    let mut path = String::new();
+                    let mut max_bytes = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--max-bytes" | "-b") {
+                            let val = args
+                                .get(i + 1)
+                                .ok_or_else(|| "--max-bytes requires a byte count".to_string())?;
+                            let n: usize = val
+                                .parse()
+                                .map_err(|_| format!("Invalid --max-bytes '{}'", val))?;
+                            max_bytes = Some(n);
+                            i += 2;
+                        } else if path.is_empty() {
+                            path = args[i].clone();
+                            i += 1;
+                        } else {
+                            return Err(format!("Unknown 'fs read' option '{}'", args[i]));
+                        }
+                    }
+                    if path.is_empty() {
+                        return Err("Usage: skydive fs read <file> [--max-bytes <n>]".into());
+                    }
+                    Ok(CliCommand::FsRead { path, max_bytes })
+                }
+                "find" => {
+                    let mut path = String::new();
+                    let mut pattern = None;
+                    let mut extension = None;
+                    let mut max_results = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--pattern" | "-p" => {
+                                pattern = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--pattern requires a glob or substring".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--ext" | "--extension" => {
+                                extension = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--ext requires a file extension".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--max" | "-n" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--max requires a count".to_string())?;
+                                let n: usize = val
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --max '{}'", val))?;
+                                max_results = Some(n);
+                                i += 2;
+                            }
+                            other if path.is_empty() && !other.starts_with('-') => {
+                                path = other.to_string();
+                                i += 1;
+                            }
+                            other => return Err(format!("Unknown 'fs find' option '{}'", other)),
+                        }
+                    }
+                    if path.is_empty() {
+                        path = ".".into();
+                    }
+                    Ok(CliCommand::FsFind {
+                        path,
+                        pattern,
+                        extension,
+                        max_results,
+                    })
+                }
+                "search" | "grep" => {
+                    let mut path = String::new();
+                    let mut query_parts = Vec::new();
+                    let mut max_results = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--max" | "-n") {
+                            let val = args
+                                .get(i + 1)
+                                .ok_or_else(|| "--max requires a count".to_string())?;
+                            let n: usize = val
+                                .parse()
+                                .map_err(|_| format!("Invalid --max '{}'", val))?;
+                            max_results = Some(n);
+                            i += 2;
+                        } else if path.is_empty() {
+                            path = args[i].clone();
+                            i += 1;
+                        } else {
+                            query_parts.push(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                    let query = query_parts.join(" ").trim().to_string();
+                    if path.is_empty() || query.is_empty() {
+                        return Err("Usage: skydive fs search <dir> \"<query>\" [--max <n>]".into());
+                    }
+                    Ok(CliCommand::FsSearch {
+                        path,
+                        query,
+                        max_results,
+                    })
+                }
+                other => Err(format!(
+                    "Unknown 'fs' subcommand '{}'. Use list, read, find, search, or info.",
+                    other
+                )),
+            }
         }
         "path" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("status");
@@ -4626,6 +4784,66 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             )
             .await
         }
+        CliCommand::FsList { path } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_list_directory(
+                &path,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsRead { path, max_bytes } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_read_text_file(
+                &path,
+                max_bytes,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsFind {
+            path,
+            pattern,
+            extension,
+            max_results,
+        } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_find_files(
+                &path,
+                pattern.as_deref(),
+                extension.as_deref(),
+                max_results,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsSearch {
+            path,
+            query,
+            max_results,
+        } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_search_in_files(
+                &path,
+                &query,
+                max_results,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsInfo { path } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_file_info(
+                &path,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
         _ => Ok(0),
     }
 }
@@ -5421,5 +5639,68 @@ mod tests {
         let bash = generate_shell_completions("bash").unwrap();
         assert!(bash.contains("watch"));
         assert!(bash.contains("--max-cost"));
+    }
+
+    #[test]
+    fn parses_v053_fs_workspace_commands() {
+        assert_eq!(
+            parse_cli_args(&["fs".into(), "list".into(), "src".into()]),
+            Ok(CliCommand::FsList { path: "src".into() })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "fs".into(),
+                "read".into(),
+                "README.md".into(),
+                "--max-bytes".into(),
+                "2048".into()
+            ]),
+            Ok(CliCommand::FsRead {
+                path: "README.md".into(),
+                max_bytes: Some(2048),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "fs".into(),
+                "find".into(),
+                ".".into(),
+                "--pattern".into(),
+                "*.rs".into(),
+                "--ext".into(),
+                "rs".into(),
+                "--max".into(),
+                "25".into()
+            ]),
+            Ok(CliCommand::FsFind {
+                path: ".".into(),
+                pattern: Some("*.rs".into()),
+                extension: Some("rs".into()),
+                max_results: Some(25),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "fs".into(),
+                "search".into(),
+                "src".into(),
+                "safe_find_files".into(),
+                "--max".into(),
+                "10".into()
+            ]),
+            Ok(CliCommand::FsSearch {
+                path: "src".into(),
+                query: "safe_find_files".into(),
+                max_results: Some(10),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["fs".into(), "info".into(), "Cargo.toml".into()]),
+            Ok(CliCommand::FsInfo {
+                path: "Cargo.toml".into()
+            })
+        );
+        assert!(parse_cli_args(&["fs".into(), "read".into()]).is_err());
+        assert!(parse_cli_args(&["fs".into(), "search".into(), "src".into()]).is_err());
     }
 }

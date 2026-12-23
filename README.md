@@ -99,6 +99,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **GUI History Analytics Bar & Inline `/profile` / `/cost` Commands**: Live **Pilot Rank**, completion rate, and step telemetry banner right inside the Activity Panel History tab, plus instant `/profile <strict|balanced|power>` and `/cost` inline slash commands.
   - **Sandboxed `file_info` & `copy_file` Workspace Primitives (v0.5.1)**: Added `safe_file_info` (read-only metadata + text line count) and `safe_copy_file` (root-contained, symlink-safe, sensitive-path-blocked, 25 MiB capped file copy) to `fs_tools`.
   - **Approval-Gated `file_info` & `copy_file` Agent Actions (v0.5.2)**: Wired read-only `file_info` (`allow_filesystem_read`) and High-risk approval-gated `copy_file` (`allow_filesystem_write`) end-to-end across prompts, parser, interaction, safety, and the agent loop.
+  - **CLI Sandboxed Workspace Inspection (`skydive fs`) (v0.5.3)**: Added `skydive fs list`, `read`, `find`, `search`, and `info` reusing Open Skydive's symlink-safe, allowed-root-contained, secret-redacting workspace tools right from the terminal.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
