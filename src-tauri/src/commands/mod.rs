@@ -789,6 +789,41 @@ pub fn delete_file_backup(
 }
 
 #[tauri::command]
+pub fn diff_file_backup(
+    state: State<'_, AppState>,
+    backup_id: String,
+) -> AppResult<String> {
+    let record = state
+        .db
+        .get_file_backup(&backup_id)?
+        .ok_or_else(|| AppError::InvalidInput(format!("Backup '{}' not found", backup_id)))?;
+    let settings = state.db.load_settings()?;
+    crate::perception::fs_tools::safe_diff_backup_against_current(
+        &record,
+        &settings.observation.allowed_fs_roots,
+    )
+}
+
+#[tauri::command]
+pub fn prune_file_backups(
+    state: State<'_, AppState>,
+    keep: usize,
+) -> AppResult<usize> {
+    let pruned = state.db.prune_file_backups(keep)?;
+    for rec in &pruned {
+        let _ = std::fs::remove_file(&rec.backup_path);
+    }
+    let removed = pruned.len();
+    if removed > 0 {
+        state.logger.info(
+            "backups",
+            format!("Pruned {} old workspace file backup(s) (keep={})", removed, keep),
+        );
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
 pub fn list_diagnostic_logs(
     state: State<'_, AppState>,
     limit: Option<usize>,

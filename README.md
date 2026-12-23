@@ -122,6 +122,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Memory JSON Export & Import (v0.6.7)**: Added `skydive memory export [--out <file>]` and `skydive memory import <file.json>` fully compatible with Open Skydive's GUI Memory Manager JSON format.
   - **CLI Per-Command Topic Help & Synced Shell Completions (v0.6.8)**: Added focused `skydive help <topic>` reference pages across all 19 command groups and synchronized Bash, Zsh, Fish, and PowerShell completions for `env`, `audit`, `doctor --check`, `fs hash|diff`, `backups diff|prune|clear`, and `memory export|import`.
   - **GUI Agent Memory 1-Click JSON Import (v0.6.9)**: Added portable **Import JSON** right beside **Export JSON** in **Settings → Agent Memory**, seamlessly compatible with `skydive memory export` backups.
+  - **GUI Workspace Backup Diff Preview & Retention Prune Controls (v0.6.10)**: Added inline secret-redacted **Diff** preview toggles per backup snapshot and a 1-click **Prune (Keep 10)** button in **Settings → Privacy & Backups**, backed by new `diff_file_backup` and `prune_file_backups` Tauri IPC commands.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

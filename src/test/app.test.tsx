@@ -2763,4 +2763,145 @@ describe("Open Skydive Frontend", () => {
     });
     expect(await screen.findByText("Repos live in A:\\skydv")).toBeInTheDocument();
   });
+
+  it("supports v0.6.10 inline Backup Diff preview and Prune Old Backups in Settings", async () => {
+    const now = new Date().toISOString();
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_file_backups") {
+        return [
+          {
+            id: "bak-0610",
+            session_id: "s-0610",
+            operation: "write_text_file",
+            original_path: "A:\\work\\notes.md",
+            backup_path: "A:\\backups\\bak-0610.bak",
+            byte_size: 256,
+            restored: false,
+            created_at: now,
+          },
+        ];
+      }
+      if (cmd === "diff_file_backup") {
+        return "--- backup\n+++ live\n- old line\n+ updated line";
+      }
+      if (cmd === "prune_file_backups") {
+        return 3;
+      }
+      if (cmd === "get_monitors" || cmd === "list_diagnostic_logs") return [];
+      return undefined;
+    });
+
+    const { SettingsModal } = await import("@/components/SettingsModal");
+    const onNotify = vi.fn();
+    render(
+      <SettingsModal
+        open={true}
+        initialTab="privacy"
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+          },
+        }}
+        endpoints={[sampleEndpoint]}
+        onClose={vi.fn()}
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onRefreshEndpoints={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+        onTestSpeak={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText("A:\\work\\notes.md")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Diff backup bak-0610/i }));
+    const preview = await screen.findByTestId("backup-diff-preview");
+    expect(preview.textContent).toContain("+ updated line");
+    expect(mockedInvoke).toHaveBeenCalledWith("diff_file_backup", { backupId: "bak-0610" });
+
+    fireEvent.click(screen.getByRole("button", { name: /Prune old backups keeping 10/i }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith("prune_file_backups", { keep: 10 });
+      expect(onNotify).toHaveBeenCalledWith(
+        "Pruned 3 old backup snapshot(s) (kept newest 10).",
+        "success"
+      );
+    });
+  });
 });

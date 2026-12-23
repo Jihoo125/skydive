@@ -230,6 +230,8 @@ pub fn run() {
             commands::list_file_backups,
             commands::restore_file_backup,
             commands::delete_file_backup,
+            commands::diff_file_backup,
+            commands::prune_file_backups,
             commands::list_diagnostic_logs,
             commands::clear_diagnostic_logs,
             commands::export_diagnostic_logs,

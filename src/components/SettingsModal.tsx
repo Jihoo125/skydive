@@ -90,6 +90,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updatingCliPath, setUpdatingCliPath] = useState(false);
   const [fileBackups, setFileBackups] = useState<FileBackupRecord[]>([]);
+  const [backupDiffs, setBackupDiffs] = useState<Record<string, string>>({});
+  const [loadingDiffId, setLoadingDiffId] = useState<string | null>(null);
   const settingsImportRef = useRef<HTMLInputElement | null>(null);
 
   const handleToggleCliPath = async (install: boolean) => {
@@ -171,7 +173,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     try {
       await api.deleteFileBackup(backupId);
       setFileBackups((prev) => prev.filter((b) => b.id !== backupId));
+      setBackupDiffs((prev) => {
+        const next = { ...prev };
+        delete next[backupId];
+        return next;
+      });
       onNotify("Deleted backup snapshot.", "info");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleToggleBackupDiff = async (backupId: string) => {
+    if (backupDiffs[backupId] !== undefined) {
+      setBackupDiffs((prev) => {
+        const next = { ...prev };
+        delete next[backupId];
+        return next;
+      });
+      return;
+    }
+    setLoadingDiffId(backupId);
+    try {
+      const diffText = await api.diffFileBackup(backupId);
+      setBackupDiffs((prev) => ({ ...prev, [backupId]: diffText }));
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    } finally {
+      setLoadingDiffId(null);
+    }
+  };
+
+  const handlePruneBackups = async (keep: number) => {
+    try {
+      const removed = await api.pruneFileBackups(keep);
+      const list = await api.listFileBackups(50).catch(() => []);
+      if (Array.isArray(list)) setFileBackups(list);
+      setBackupDiffs({});
+      onNotify(
+        removed > 0
+          ? `Pruned ${removed} old backup snapshot(s) (kept newest ${keep}).`
+          : `All backups are already within the ${keep}-snapshot limit.`,
+        removed > 0 ? "success" : "info"
+      );
     } catch (err) {
       onNotify(formatError(err), "error");
     }
@@ -1653,7 +1697,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   style={{ marginTop: 10, padding: 12 }}
                   aria-label="Workspace File Backups and Rollback"
                 >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <div>
                       <div style={{ fontWeight: 650, fontSize: 13 }}>
                         Workspace File Backups &amp; 1-Click Rollback ({fileBackups.length})
@@ -1662,6 +1706,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         Automatic local snapshots captured before agent overwrites, appends, or archive-deletes.
                       </div>
                     </div>
+                    {fileBackups.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        aria-label="Prune old backups keeping 10"
+                        onClick={() => void handlePruneBackups(10)}
+                        title="Keep the 10 newest workspace backup snapshots and delete older ones"
+                      >
+                        <Trash2 size={12} /> Prune (Keep 10)
+                      </button>
+                    )}
                   </div>
                   {fileBackups.length === 0 ? (
                     <div style={{ fontSize: 12, color: "var(--text-muted)", paddingTop: 6 }}>
@@ -1674,43 +1729,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           key={bak.id}
                           style={{
                             display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
+                            flexDirection: "column",
+                            gap: 6,
                             padding: "6px 8px",
                             borderRadius: 6,
                             background: "var(--bg-input)",
                             fontSize: 12,
                           }}
                         >
-                          <div style={{ minWidth: 0, flex: 1 }}>
-                            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, wordBreak: "break-all" }}>
-                              {bak.original_path}
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
+                          >
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, wordBreak: "break-all" }}>
+                                {bak.original_path}
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 11, color: "var(--text-muted)" }}>
+                                <span className="badge badge-neutral">{bak.operation}</span>
+                                <span>{bak.byte_size.toLocaleString()} B</span>
+                                {bak.restored && <span className="badge badge-success">Restored</span>}
+                              </div>
                             </div>
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 11, color: "var(--text-muted)" }}>
-                              <span className="badge badge-neutral">{bak.operation}</span>
-                              <span>{bak.byte_size.toLocaleString()} B</span>
-                              {bak.restored && <span className="badge badge-success">Restored</span>}
+                            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                aria-label={`Diff backup ${bak.id}`}
+                                disabled={loadingDiffId === bak.id}
+                                onClick={() => void handleToggleBackupDiff(bak.id)}
+                                title="Preview secret-redacted line diff between backup and live file"
+                              >
+                                <Eye size={12} /> {backupDiffs[bak.id] !== undefined ? "Hide Diff" : "Diff"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                aria-label={`Restore backup ${bak.id}`}
+                                onClick={() => void handleRestoreBackup(bak.id)}
+                              >
+                                <RotateCcw size={12} /> Restore
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                aria-label={`Delete backup ${bak.id}`}
+                                onClick={() => void handleDeleteBackup(bak.id)}
+                              >
+                                <Trash2 size={12} />
+                              </button>
                             </div>
                           </div>
-                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              aria-label={`Restore backup ${bak.id}`}
-                              onClick={() => void handleRestoreBackup(bak.id)}
+                          {backupDiffs[bak.id] !== undefined && (
+                            <pre
+                              data-testid="backup-diff-preview"
+                              style={{
+                                margin: 0,
+                                padding: 8,
+                                borderRadius: 6,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border)",
+                                fontFamily: "var(--font-mono)",
+                                fontSize: 11,
+                                maxHeight: 200,
+                                overflow: "auto",
+                                whiteSpace: "pre-wrap",
+                                wordBreak: "break-word",
+                              }}
                             >
-                              <RotateCcw size={12} /> Restore
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              aria-label={`Delete backup ${bak.id}`}
-                              onClick={() => void handleDeleteBackup(bak.id)}
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </div>
+                              {backupDiffs[bak.id]}
+                            </pre>
+                          )}
                         </div>
                       ))}
                     </div>

@@ -163,6 +163,10 @@ export const api = {
     invoke<string>("restore_file_backup", { backupId }),
   deleteFileBackup: (backupId: string) =>
     invoke<boolean>("delete_file_backup", { backupId }),
+  diffFileBackup: (backupId: string) =>
+    invoke<string>("diff_file_backup", { backupId }),
+  pruneFileBackups: (keep = 10) =>
+    invoke<number>("prune_file_backups", { keep }),
   listDiagnosticLogs: (limit = 200, level?: string) =>
     invoke<DiagnosticLogEntry[]>("list_diagnostic_logs", { limit, level }),
   clearDiagnosticLogs: () => invoke<void>("clear_diagnostic_logs"),
