@@ -202,6 +202,17 @@ pub enum CliCommand {
     HistoryClear {
         confirmed: bool,
     },
+    HistorySearch {
+        query: String,
+        status: Option<String>,
+        limit: usize,
+        as_json: bool,
+    },
+    HistoryExport {
+        format: String,
+        out_path: Option<String>,
+        limit: usize,
+    },
     Batch {
         file_path: String,
         endpoint_id: Option<String>,
@@ -433,6 +444,10 @@ COMMANDS:
                                    Delete a single local task session from SQLite
   history prune --keep <n>         Keep only the newest <n> task sessions and prune older ones
   history clear --yes              Delete all local task history sessions (requires --yes)
+  history search "<query>" [--status <st>] [--limit <n>] [--json]
+                                   Search saved task history by instruction, summary, or model
+  history export [--format csv|json|markdown] [--out <file>] [--limit <n>]
+                                   Export task history table to CSV, JSON, or Markdown
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
@@ -1315,6 +1330,111 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     "clear" => {
                         let confirmed = args[2..].iter().any(|a| a == "--yes" || a == "-y");
                         return Ok(CliCommand::HistoryClear { confirmed });
+                    }
+                    "search" | "find" => {
+                        let mut status = None;
+                        let mut limit = 50usize;
+                        let mut as_json = false;
+                        let mut q_parts = Vec::new();
+                        let mut i = 2;
+                        while i < args.len() {
+                            match args[i].as_str() {
+                                "--status" | "-s" => {
+                                    status = Some(
+                                        args.get(i + 1)
+                                            .ok_or_else(|| "--status requires a status value".to_string())?
+                                            .trim()
+                                            .to_ascii_lowercase(),
+                                    );
+                                    i += 2;
+                                }
+                                "--limit" | "-n" => {
+                                    let val = args
+                                        .get(i + 1)
+                                        .ok_or_else(|| "--limit requires a positive integer".to_string())?;
+                                    limit = val
+                                        .parse::<usize>()
+                                        .map_err(|_| format!("Invalid --limit '{}'", val))?
+                                        .clamp(1, 500);
+                                    i += 2;
+                                }
+                                "--json" => {
+                                    as_json = true;
+                                    i += 1;
+                                }
+                                other => {
+                                    q_parts.push(other.to_string());
+                                    i += 1;
+                                }
+                            }
+                        }
+                        let query = q_parts.join(" ").trim().to_string();
+                        if query.is_empty() && status.is_none() {
+                            return Err(
+                                "Usage: skydive history search \"<query>\" [--status completed|error|cancelled] [--json]"
+                                    .into(),
+                            );
+                        }
+                        return Ok(CliCommand::HistorySearch {
+                            query,
+                            status,
+                            limit,
+                            as_json,
+                        });
+                    }
+                    "export" => {
+                        let mut format = "csv".to_string();
+                        let mut out_path = None;
+                        let mut limit = 200usize;
+                        let mut i = 2;
+                        while i < args.len() {
+                            match args[i].as_str() {
+                                "--format" | "-f" => {
+                                    let raw = args
+                                        .get(i + 1)
+                                        .ok_or_else(|| "--format requires csv, json, or markdown".to_string())?
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                    let norm = match raw.as_str() {
+                                        "csv" => "csv",
+                                        "json" => "json",
+                                        "markdown" | "md" => "markdown",
+                                        other => {
+                                            return Err(format!(
+                                                "Unsupported history export format '{}'. Use csv, json, or markdown.",
+                                                other
+                                            ))
+                                        }
+                                    };
+                                    format = norm.to_string();
+                                    i += 2;
+                                }
+                                "--out" | "-o" => {
+                                    out_path = Some(
+                                        args.get(i + 1)
+                                            .ok_or_else(|| "--out requires a file path".to_string())?
+                                            .clone(),
+                                    );
+                                    i += 2;
+                                }
+                                "--limit" | "-n" => {
+                                    let val = args
+                                        .get(i + 1)
+                                        .ok_or_else(|| "--limit requires a positive integer".to_string())?;
+                                    limit = val
+                                        .parse::<usize>()
+                                        .map_err(|_| format!("Invalid --limit '{}'", val))?
+                                        .clamp(1, 5000);
+                                    i += 2;
+                                }
+                                other => return Err(format!("Unknown 'history export' option '{}'", other)),
+                            }
+                        }
+                        return Ok(CliCommand::HistoryExport {
+                            format,
+                            out_path,
+                            limit,
+                        });
                     }
                     _ => {}
                 }
@@ -2405,6 +2525,69 @@ pub fn parse_redacted_settings_json(raw: &str) -> AppResult<AppSettings> {
         .map_err(|e| AppError::InvalidInput(format!("Invalid settings payload: {}", e)))?;
     parsed.voice.has_voice_api_key = false;
     Ok(parsed)
+}
+
+/// RFC-4180 CSV cell escaping helper (neutralizes leading spreadsheet formula prefixes).
+pub fn escape_csv_cell(raw: &str) -> String {
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    let safe = if matches!(cleaned.chars().next(), Some('=' | '+' | '-' | '@')) {
+        format!("'{}", cleaned)
+    } else {
+        cleaned
+    };
+    if safe.contains(',') || safe.contains('"') {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+/// Formats task sessions into portable CSV, JSON, or Markdown table output.
+pub fn format_sessions_export(
+    sessions: &[crate::models::TaskSessionRecord],
+    format: &str,
+) -> AppResult<String> {
+    match format {
+        "json" => Ok(serde_json::to_string_pretty(sessions)?),
+        "markdown" => {
+            let mut out = String::from(
+                "| ID | Created | Status | Steps | Model | Instruction |\n|---|---|---|---:|---|---|\n",
+            );
+            for s in sessions {
+                let short_id: String = s.id.chars().take(8).collect();
+                let instr = s
+                    .instruction
+                    .replace('|', "\\|")
+                    .replace(['\r', '\n'], " ");
+                out.push_str(&format!(
+                    "| `{}` | {} | `{}` | {} | {} | {} |\n",
+                    short_id,
+                    s.created_at.format("%Y-%m-%d %H:%M"),
+                    s.status,
+                    s.step_count,
+                    s.model_id.as_deref().unwrap_or("-"),
+                    instr
+                ));
+            }
+            Ok(out)
+        }
+        _ => {
+            let mut out = String::from("id,created_at,status,step_count,model_id,instruction,summary\n");
+            for s in sessions {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{}\n",
+                    escape_csv_cell(&s.id),
+                    escape_csv_cell(&s.created_at.to_rfc3339()),
+                    escape_csv_cell(&s.status),
+                    s.step_count,
+                    escape_csv_cell(s.model_id.as_deref().unwrap_or("")),
+                    escape_csv_cell(&s.instruction),
+                    escape_csv_cell(s.summary.as_deref().unwrap_or("")),
+                ));
+            }
+            Ok(out)
+        }
+    }
 }
 
 /// Filters and tails diagnostic log lines by optional severity level while guaranteeing secret redaction.
@@ -4695,6 +4878,82 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("Cleared all local task history sessions from SQLite.");
             Ok(0)
         }
+        CliCommand::HistorySearch {
+            query,
+            status,
+            limit,
+            as_json,
+        } => {
+            let q = query.to_ascii_lowercase();
+            let hits: Vec<_> = db
+                .list_sessions(2000)?
+                .into_iter()
+                .filter(|s| {
+                    if let Some(ref want_st) = status {
+                        if !s.status.eq_ignore_ascii_case(want_st) {
+                            return false;
+                        }
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    s.instruction.to_ascii_lowercase().contains(&q)
+                        || s.summary
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&q)
+                        || s.model_id
+                            .as_deref()
+                            .unwrap_or("")
+                            .to_ascii_lowercase()
+                            .contains(&q)
+                })
+                .take(limit)
+                .collect();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+                return Ok(0);
+            }
+            if hits.is_empty() {
+                println!("No task sessions matched query '{}'.", query);
+                return Ok(0);
+            }
+            for s in hits {
+                let short_id: String = s.id.chars().take(8).collect();
+                let preview: String = s.instruction.chars().take(64).collect();
+                println!(
+                    "{} | {} | {:<10} | steps={:<2} | {} | {}",
+                    short_id,
+                    s.created_at.format("%Y-%m-%d %H:%M"),
+                    s.status,
+                    s.step_count,
+                    s.model_id.as_deref().unwrap_or("-"),
+                    preview
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::HistoryExport {
+            format,
+            out_path,
+            limit,
+        } => {
+            let sessions = db.list_sessions(limit)?;
+            let rendered = format_sessions_export(&sessions, &format)?;
+            if let Some(p) = out_path {
+                std::fs::write(&p, &rendered)?;
+                println!(
+                    "Exported {} task session(s) as {} to '{}'.",
+                    sessions.len(),
+                    format,
+                    p
+                );
+            } else {
+                print!("{}", rendered);
+            }
+            Ok(0)
+        }
         CliCommand::Snap {
             out_path,
             blur_sensitive,
@@ -6110,5 +6369,60 @@ mod tests {
                 remove: true,
             })
         );
+    }
+
+    #[test]
+    fn parses_v056_history_search_and_csv_markdown_export() {
+        assert_eq!(
+            parse_cli_args(&[
+                "history".into(),
+                "search".into(),
+                "Notepad".into(),
+                "--status".into(),
+                "completed".into(),
+                "--limit".into(),
+                "20".into(),
+                "--json".into()
+            ]),
+            Ok(CliCommand::HistorySearch {
+                query: "Notepad".into(),
+                status: Some("completed".into()),
+                limit: 20,
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "history".into(),
+                "export".into(),
+                "--format".into(),
+                "csv".into(),
+                "--out".into(),
+                "hist.csv".into()
+            ]),
+            Ok(CliCommand::HistoryExport {
+                format: "csv".into(),
+                out_path: Some("hist.csv".into()),
+                limit: 200,
+            })
+        );
+
+        let now = Utc::now();
+        let s = crate::models::TaskSessionRecord {
+            id: "11223344-0000-0000-0000-000000000000".into(),
+            instruction: "=SUM(A1), \"quote\" test".into(),
+            endpoint_id: None,
+            model_id: Some("gpt-4o".into()),
+            status: "completed".into(),
+            summary: Some("Done".into()),
+            step_count: 3,
+            created_at: now,
+            updated_at: now,
+        };
+        let csv = format_sessions_export(&[s.clone()], "csv").unwrap();
+        assert!(csv.contains("id,created_at,status"));
+        assert!(csv.contains("\"'=SUM(A1), \"\"quote\"\" test\""));
+        let md = format_sessions_export(&[s], "markdown").unwrap();
+        assert!(md.contains("| `11223344` |"));
     }
 }
