@@ -53,6 +53,10 @@ pub enum CliCommand {
     Doctor {
         as_json: bool,
         as_markdown: bool,
+        check: bool,
+    },
+    Env {
+        as_json: bool,
     },
     Logs {
         limit: usize,
@@ -712,17 +716,30 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "doctor" => {
             let mut as_json = false;
             let mut as_markdown = false;
+            let mut check = false;
             for arg in &args[1..] {
                 match arg.as_str() {
                     "--json" => as_json = true,
                     "--markdown" | "--md" => as_markdown = true,
+                    "--check" | "--ci" => check = true,
                     other => return Err(format!("Unknown doctor option '{}'", other)),
                 }
             }
             Ok(CliCommand::Doctor {
                 as_json,
                 as_markdown,
+                check,
             })
+        }
+        "env" | "environment" => {
+            let mut as_json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => as_json = true,
+                    other => return Err(format!("Unknown env option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::Env { as_json })
         }
         "logs" | "log" => {
             if matches!(args.get(1).map(String::as_str), Some("clear" | "reset")) {
@@ -3160,6 +3177,33 @@ pub fn format_session_markdown_report(
     md
 }
 
+/// Evaluates doctor readiness for scripted/CI health checks (`skydive doctor --check`).
+/// Returns `(healthy, remediation_issues)`.
+pub fn evaluate_doctor_health(
+    endpoint_count: usize,
+    tools: &[PlatformToolStatus],
+) -> (bool, Vec<String>) {
+    let mut issues = Vec::new();
+    if endpoint_count == 0 {
+        issues.push(
+            "No AI endpoint configured. Add one via 'skydive endpoints add --name ... --url ... --model ...' or run 'skydive endpoints scan --import'.".into(),
+        );
+    }
+    for t in tools {
+        if t.role == "Screen Capture" && !t.available {
+            issues.push(format!(
+                "Screen Capture backend unavailable ({}).{}",
+                t.name,
+                t.install_hint
+                    .as_ref()
+                    .map(|h| format!(" Install: {}", h))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    (issues.is_empty(), issues)
+}
+
 /// Resolves Open Skydive's shared app data directory (matching Tauri 2's `app_data_dir()`).
 pub fn default_app_data_dir() -> PathBuf {
     #[cfg(windows)]
@@ -4408,15 +4452,89 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
     let vault = CredentialVault::new(db.clone(), creds, logger.clone());
 
     match cmd {
+        CliCommand::Env { as_json } => {
+            let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+            let log_file = log_dir.join("open-skydive.log");
+            let log_bytes = std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
+            let backups_dir = crate::perception::fs_tools::default_backups_dir();
+            let mut backup_files = 0usize;
+            let mut backup_bytes = 0u64;
+            if let Ok(rd) = std::fs::read_dir(&backups_dir) {
+                for entry in rd.flatten() {
+                    if let Ok(md) = entry.metadata() {
+                        if md.is_file() {
+                            backup_files += 1;
+                            backup_bytes += md.len();
+                        }
+                    }
+                }
+            }
+            let cli_exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "unknown".into());
+            let path_status = get_cli_path_status(None).ok();
+
+            if as_json {
+                let payload = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "os": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH,
+                    "cli_executable": cli_exe,
+                    "app_data_dir": data_dir.display().to_string(),
+                    "database_path": db_path.display().to_string(),
+                    "database_bytes": db_bytes,
+                    "log_file": log_file.display().to_string(),
+                    "log_bytes": log_bytes,
+                    "backups_dir": backups_dir.display().to_string(),
+                    "backup_files": backup_files,
+                    "backup_bytes": backup_bytes,
+                    "cli_on_path": path_status.map(|s| s.on_path).unwrap_or(false),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+                return Ok(0);
+            }
+
+            println!("Open Skydive Environment");
+            println!("  Version      : v{}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "  Platform     : {} / {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            println!("  CLI Binary   : {}", cli_exe);
+            println!("  App Data Dir : {}", data_dir.display());
+            println!("  SQLite DB    : {} ({} bytes)", db_path.display(), db_bytes);
+            println!(
+                "  Log File     : {} ({} bytes)",
+                log_file.display(),
+                log_bytes
+            );
+            println!(
+                "  Backups Dir  : {} ({} file(s), {} bytes)",
+                backups_dir.display(),
+                backup_files,
+                backup_bytes
+            );
+            if let Some(st) = path_status {
+                println!(
+                    "  CLI on PATH  : {}",
+                    if st.on_path { "yes" } else { "no" }
+                );
+            }
+            Ok(0)
+        }
         CliCommand::Doctor {
             as_json,
             as_markdown,
+            check,
         } => {
             let monitors = list_monitors().unwrap_or_default();
             let eps = endpoints.list_endpoints().unwrap_or_default();
             let ocr_langs = crate::perception::ocr::available_ocr_languages();
             let path_status = get_cli_path_status(None).ok();
             let tools = probe_platform_tools();
+            let (healthy, issues) = evaluate_doctor_health(eps.len(), &tools);
+            let exit_code = if check && !healthy { 2 } else { 0 };
 
             if as_json {
                 let payload = serde_json::json!({
@@ -4429,9 +4547,11 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     "endpoint_count": eps.len(),
                     "cli_path": path_status,
                     "platform_tools": tools,
+                    "healthy": healthy,
+                    "issues": issues,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);
-                return Ok(0);
+                return Ok(exit_code);
             }
 
             if as_markdown {
@@ -4452,6 +4572,10 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     }
                 );
                 println!("- **Endpoints Configured:** {}", eps.len());
+                println!(
+                    "- **Health Check:** `{}`",
+                    if healthy { "PASS" } else { "ACTION REQUIRED" }
+                );
                 if let Some(st) = &path_status {
                     println!("- **CLI on PATH:** `{}`", if st.on_path { "yes" } else { "no" });
                 }
@@ -4470,7 +4594,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                         );
                     }
                 }
-                return Ok(0);
+                return Ok(exit_code);
             }
 
             println!("Open Skydive Diagnostics");
@@ -4529,7 +4653,17 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                     }
                 }
             }
-            Ok(0)
+            if check {
+                if healthy {
+                    println!("  Health Check: PASS");
+                } else {
+                    eprintln!("  Health Check: FAIL");
+                    for issue in &issues {
+                        eprintln!("    - {}", issue);
+                    }
+                }
+            }
+            Ok(exit_code)
         }
         CliCommand::EndpointsList => {
             let eps = endpoints.list_endpoints()?;
@@ -6254,6 +6388,7 @@ mod tests {
             Ok(CliCommand::Doctor {
                 as_json: false,
                 as_markdown: false,
+                check: false,
             })
         );
         assert_eq!(
@@ -6261,6 +6396,7 @@ mod tests {
             Ok(CliCommand::Doctor {
                 as_json: true,
                 as_markdown: false,
+                check: false,
             })
         );
         assert_eq!(
@@ -7101,6 +7237,7 @@ mod tests {
             Ok(CliCommand::Doctor {
                 as_json: false,
                 as_markdown: true,
+                check: false,
             })
         );
         assert_eq!(
@@ -7411,5 +7548,49 @@ mod tests {
             Ok(CliCommand::BackupsClear { confirmed: true })
         );
         assert!(parse_cli_args(&["backups".into(), "prune".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_v065_env_and_doctor_check_commands() {
+        assert_eq!(
+            parse_cli_args(&["doctor".into(), "--check".into(), "--json".into()]),
+            Ok(CliCommand::Doctor {
+                as_json: true,
+                as_markdown: false,
+                check: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["env".into()]),
+            Ok(CliCommand::Env { as_json: false })
+        );
+        assert_eq!(
+            parse_cli_args(&["env".into(), "--json".into()]),
+            Ok(CliCommand::Env { as_json: true })
+        );
+
+        let ready_tools = vec![PlatformToolStatus {
+            name: "Win32 GDI BitBlt".into(),
+            role: "Screen Capture".into(),
+            available: true,
+            install_hint: None,
+        }];
+        let (ok, issues) = evaluate_doctor_health(1, &ready_tools);
+        assert!(ok);
+        assert!(issues.is_empty());
+
+        let (not_ok, issues2) = evaluate_doctor_health(0, &ready_tools);
+        assert!(!not_ok);
+        assert_eq!(issues2.len(), 1);
+
+        let broken_cap = vec![PlatformToolStatus {
+            name: "grim".into(),
+            role: "Screen Capture".into(),
+            available: false,
+            install_hint: Some("sudo apt install grim".into()),
+        }];
+        let (not_ok2, issues3) = evaluate_doctor_health(1, &broken_cap);
+        assert!(!not_ok2);
+        assert!(issues3[0].contains("sudo apt install grim"));
     }
 }
