@@ -113,6 +113,17 @@ pub enum CliCommand {
     SettingsImport {
         file_path: String,
     },
+    ConfigShow {
+        as_json: bool,
+    },
+    ConfigSet {
+        key: String,
+        value: String,
+    },
+    ConfigRoots {
+        action: String,
+        path: Option<String>,
+    },
     VaultList {
         as_json: bool,
     },
@@ -419,6 +430,10 @@ COMMANDS:
                                    Add, update, or remove a custom HTTP header on an endpoint
   settings export [--out <file>]   Export redacted app settings backup JSON (zero secrets)
   settings import <file.json>      Restore app settings from a JSON backup file
+  config show [--json]             Display core agent, capture, and appearance settings
+  config set <key> <value>         Update a setting (e.g. max_cost_usd_per_task 0.50, theme dark)
+  config roots list|add|remove|clear [dir]
+                                   Manage sandboxed Allowed Folder Roots for workspace tools
   vault list [--json]              List encrypted credential vault entries (secrets never printed)
   vault add --label <l> [--username <u>] [--hints "a,b"] [--secret-env VAR | --secret <s>]
                                    Save an encrypted credential entry to the OS Credential Store
@@ -906,6 +921,63 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 other => Err(format!(
                     "Unknown 'settings' subcommand '{}'. Use 'export [--out <file>]' or 'import <file.json>'.",
+                    other
+                )),
+            }
+        }
+        "config" | "cfg" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("show");
+            match sub {
+                "show" | "list" | "get" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::ConfigShow { as_json })
+                }
+                "set" => {
+                    let key = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive config set <key> <value>".to_string())?;
+                    let value = args[3..].join(" ");
+                    if args.len() < 4 {
+                        return Err("Usage: skydive config set <key> <value>".into());
+                    }
+                    Ok(CliCommand::ConfigSet { key, value })
+                }
+                "roots" | "allowed-roots" => {
+                    let action = args
+                        .get(2)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "list".into());
+                    match action.as_str() {
+                        "list" | "ls" => Ok(CliCommand::ConfigRoots {
+                            action: "list".into(),
+                            path: None,
+                        }),
+                        "clear" => Ok(CliCommand::ConfigRoots {
+                            action: "clear".into(),
+                            path: None,
+                        }),
+                        "add" | "remove" | "rm" => {
+                            let p = args[3..].join(" ").trim().to_string();
+                            if p.is_empty() {
+                                return Err(format!(
+                                    "Usage: skydive config roots {} <folder_path>",
+                                    action
+                                ));
+                            }
+                            Ok(CliCommand::ConfigRoots {
+                                action: if action == "rm" { "remove".into() } else { action },
+                                path: Some(p),
+                            })
+                        }
+                        other => Err(format!(
+                            "Unknown 'config roots' action '{}'. Use list, add <dir>, remove <dir>, or clear.",
+                            other
+                        )),
+                    }
+                }
+                other => Err(format!(
+                    "Unknown 'config' subcommand '{}'. Use show, set <key> <value>, or roots.",
                     other
                 )),
             }
@@ -3347,6 +3419,96 @@ pub fn apply_dangerously_skip_permissions(settings: &mut AppSettings) {
     settings.execution.allowed_window_patterns.clear();
 }
 
+fn parse_loose_bool(raw: &str) -> AppResult<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" | "enable" => Ok(true),
+        "false" | "0" | "no" | "off" | "disable" => Ok(false),
+        other => Err(AppError::InvalidInput(format!(
+            "Invalid boolean '{}'. Use true or false.",
+            other
+        ))),
+    }
+}
+
+/// Applies a named configuration key/value update from `skydive config set <key> <value>`.
+pub fn apply_config_setting(settings: &mut AppSettings, key: &str, value: &str) -> AppResult<()> {
+    let k = key.trim().to_ascii_lowercase();
+    let v = value.trim();
+    match k.as_str() {
+        "max_steps_per_task" | "max_steps" => {
+            let n: u32 = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid integer '{}'", v)))?;
+            settings.agent.max_steps_per_task = n.clamp(1, 100);
+        }
+        "max_tokens_per_task" | "max_tokens" => {
+            if matches!(v.to_ascii_lowercase().as_str(), "none" | "null" | "unlimited" | "0") {
+                settings.agent.max_tokens_per_task = None;
+            } else {
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| AppError::InvalidInput(format!("Invalid token cap '{}'", v)))?;
+                settings.agent.max_tokens_per_task = Some(n.max(500));
+            }
+        }
+        "max_cost_usd_per_task" | "max_cost" => {
+            if matches!(v.to_ascii_lowercase().as_str(), "none" | "null" | "unlimited" | "0" | "0.0")
+            {
+                settings.agent.max_cost_usd_per_task = None;
+            } else {
+                let c: f64 = v
+                    .parse()
+                    .map_err(|_| AppError::InvalidInput(format!("Invalid USD cap '{}'", v)))?;
+                if !c.is_finite() || c <= 0.0 {
+                    return Err(AppError::InvalidInput("USD cost cap must be positive".into()));
+                }
+                settings.agent.max_cost_usd_per_task = Some(c);
+            }
+        }
+        "action_settle_delay_ms" => {
+            let ms: u64 = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid delay '{}'", v)))?;
+            settings.agent.action_settle_delay_ms = ms.clamp(100, 5000);
+        }
+        "dry_run_mode" => settings.agent.dry_run_mode = parse_loose_bool(v)?,
+        "step_by_step_mode" => settings.agent.step_by_step_mode = parse_loose_bool(v)?,
+        "corner_failsafe_enabled" => settings.agent.corner_failsafe_enabled = parse_loose_bool(v)?,
+        "stream_responses" => settings.agent.stream_responses = parse_loose_bool(v)?,
+        "prefer_uia_over_coordinates" => {
+            settings.agent.prefer_uia_over_coordinates = parse_loose_bool(v)?
+        }
+        "smooth_cursor_movement" => settings.agent.smooth_cursor_movement = parse_loose_bool(v)?,
+        "custom_instructions" => settings.agent.custom_instructions = v.to_string(),
+        "theme" => {
+            let t = v.to_ascii_lowercase();
+            if !matches!(t.as_str(), "dark" | "light" | "system") {
+                return Err(AppError::InvalidInput(
+                    "theme must be 'dark', 'light', or 'system'".into(),
+                ));
+            }
+            settings.appearance.theme = t;
+        }
+        "annotate_screenshots_with_som" => {
+            settings.capture.annotate_screenshots_with_som = parse_loose_bool(v)?
+        }
+        "max_history_sessions" => {
+            let n: usize = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid integer '{}'", v)))?;
+            settings.privacy.max_history_sessions = n.clamp(10, 5000);
+        }
+        "save_task_history" => settings.privacy.save_task_history = parse_loose_bool(v)?,
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unknown config key '{}'. Run 'skydive config show' to inspect supported keys.",
+                other
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Applies a single named permission boolean from `skydive permissions set <key> <true|false>`.
 pub fn apply_permission_flag(settings: &mut AppSettings, key: &str, value: bool) -> AppResult<()> {
     match key.trim().to_ascii_lowercase().as_str() {
@@ -4364,6 +4526,111 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             imported.voice.has_voice_api_key = current.voice.has_voice_api_key;
             db.save_settings(&imported)?;
             println!("Restored Open Skydive settings from '{}'.", file_path);
+            Ok(0)
+        }
+        CliCommand::ConfigShow { as_json } => {
+            let settings = db.load_settings()?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "agent": settings.agent,
+                        "capture": settings.capture,
+                        "appearance": settings.appearance,
+                        "privacy": settings.privacy,
+                        "allowed_fs_roots": settings.observation.allowed_fs_roots,
+                    }))?
+                );
+                return Ok(0);
+            }
+            println!("Open Skydive Configuration:");
+            println!("  max_steps_per_task            = {}", settings.agent.max_steps_per_task);
+            println!("  max_tokens_per_task           = {:?}", settings.agent.max_tokens_per_task);
+            println!("  max_cost_usd_per_task         = {:?}", settings.agent.max_cost_usd_per_task);
+            println!("  action_settle_delay_ms        = {}", settings.agent.action_settle_delay_ms);
+            println!("  dry_run_mode                  = {}", settings.agent.dry_run_mode);
+            println!("  step_by_step_mode             = {}", settings.agent.step_by_step_mode);
+            println!("  corner_failsafe_enabled       = {}", settings.agent.corner_failsafe_enabled);
+            println!("  stream_responses              = {}", settings.agent.stream_responses);
+            println!("  prefer_uia_over_coordinates   = {}", settings.agent.prefer_uia_over_coordinates);
+            println!("  smooth_cursor_movement        = {}", settings.agent.smooth_cursor_movement);
+            println!("  annotate_screenshots_with_som = {}", settings.capture.annotate_screenshots_with_som);
+            println!("  theme                         = {}", settings.appearance.theme);
+            println!("  save_task_history             = {}", settings.privacy.save_task_history);
+            println!("  max_history_sessions          = {}", settings.privacy.max_history_sessions);
+            println!(
+                "  allowed_fs_roots              = {}",
+                if settings.observation.allowed_fs_roots.is_empty() {
+                    "(none)".into()
+                } else {
+                    settings.observation.allowed_fs_roots.join(", ")
+                }
+            );
+            Ok(0)
+        }
+        CliCommand::ConfigSet { key, value } => {
+            let mut settings = db.load_settings()?;
+            apply_config_setting(&mut settings, &key, &value)?;
+            db.save_settings(&settings)?;
+            println!("Updated config '{}' = {}", key, value);
+            Ok(0)
+        }
+        CliCommand::ConfigRoots { action, path } => {
+            let mut settings = db.load_settings()?;
+            match action.as_str() {
+                "list" => {
+                    if settings.observation.allowed_fs_roots.is_empty() {
+                        println!("No Allowed Folder Roots configured yet. Add one with: skydive config roots add <folder>");
+                    } else {
+                        for r in &settings.observation.allowed_fs_roots {
+                            println!("  - {}", r);
+                        }
+                    }
+                }
+                "clear" => {
+                    settings.observation.allowed_fs_roots.clear();
+                    db.save_settings(&settings)?;
+                    println!("Cleared all Allowed Folder Roots.");
+                }
+                "add" => {
+                    let target = path.unwrap_or_default();
+                    let canon = std::fs::canonicalize(&target).map_err(|e| {
+                        AppError::InvalidInput(format!("Folder '{}' does not exist: {}", target, e))
+                    })?;
+                    if !canon.is_dir() {
+                        return Err(AppError::InvalidInput(format!(
+                            "'{}' is not a directory",
+                            target
+                        )));
+                    }
+                    let clean = target.trim().to_string();
+                    if !settings
+                        .observation
+                        .allowed_fs_roots
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(&clean))
+                    {
+                        settings.observation.allowed_fs_roots.push(clean.clone());
+                        db.save_settings(&settings)?;
+                    }
+                    println!("Added Allowed Folder Root: {}", clean);
+                }
+                "remove" => {
+                    let target = path.unwrap_or_default();
+                    let before = settings.observation.allowed_fs_roots.len();
+                    settings
+                        .observation
+                        .allowed_fs_roots
+                        .retain(|r| !r.eq_ignore_ascii_case(target.trim()));
+                    db.save_settings(&settings)?;
+                    if settings.observation.allowed_fs_roots.len() < before {
+                        println!("Removed Allowed Folder Root: {}", target);
+                    } else {
+                        println!("Root '{}' was not in Allowed Folder Roots.", target);
+                    }
+                }
+                _ => {}
+            }
             Ok(0)
         }
         CliCommand::VaultList { as_json } => {
@@ -6424,5 +6691,47 @@ mod tests {
         assert!(csv.contains("\"'=SUM(A1), \"\"quote\"\" test\""));
         let md = format_sessions_export(&[s], "markdown").unwrap();
         assert!(md.contains("| `11223344` |"));
+    }
+
+    #[test]
+    fn parses_v057_config_and_roots_commands() {
+        assert_eq!(
+            parse_cli_args(&["config".into(), "show".into(), "--json".into()]),
+            Ok(CliCommand::ConfigShow { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "config".into(),
+                "set".into(),
+                "max_cost_usd_per_task".into(),
+                "0.75".into()
+            ]),
+            Ok(CliCommand::ConfigSet {
+                key: "max_cost_usd_per_task".into(),
+                value: "0.75".into(),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["config".into(), "roots".into(), "add".into(), "A:\\skydv".into()]),
+            Ok(CliCommand::ConfigRoots {
+                action: "add".into(),
+                path: Some("A:\\skydv".into()),
+            })
+        );
+
+        let mut cfg = AppSettings::default();
+        apply_config_setting(&mut cfg, "max_steps_per_task", "40").unwrap();
+        apply_config_setting(&mut cfg, "max_cost_usd_per_task", "1.25").unwrap();
+        apply_config_setting(&mut cfg, "theme", "light").unwrap();
+        apply_config_setting(&mut cfg, "dry_run_mode", "true").unwrap();
+        assert_eq!(cfg.agent.max_steps_per_task, 40);
+        assert_eq!(cfg.agent.max_cost_usd_per_task, Some(1.25));
+        assert_eq!(cfg.appearance.theme, "light");
+        assert!(cfg.agent.dry_run_mode);
+
+        apply_config_setting(&mut cfg, "max_cost_usd_per_task", "unlimited").unwrap();
+        assert_eq!(cfg.agent.max_cost_usd_per_task, None);
+        assert!(apply_config_setting(&mut cfg, "theme", "neon_rainbow").is_err());
+        assert!(apply_config_setting(&mut cfg, "unknown_key", "1").is_err());
     }
 }
