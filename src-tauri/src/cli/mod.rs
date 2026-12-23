@@ -248,6 +248,12 @@ pub enum CliCommand {
     BackupsDiff {
         id_or_prefix: String,
     },
+    BackupsPrune {
+        keep: usize,
+    },
+    BackupsClear {
+        confirmed: bool,
+    },
     Batch {
         file_path: String,
         endpoint_id: Option<String>,
@@ -2444,8 +2450,42 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         .ok_or_else(|| "Usage: skydive backups diff <id-or-prefix>".to_string())?;
                     Ok(CliCommand::BackupsDiff { id_or_prefix: id })
                 }
+                "prune" | "trim" => {
+                    let mut keep: Option<usize> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--keep" | "-k") {
+                            let val = args
+                                .get(i + 1)
+                                .ok_or_else(|| "--keep requires a positive count".to_string())?;
+                            keep = Some(
+                                val.parse::<usize>()
+                                    .map_err(|_| format!("Invalid --keep '{}'", val))?
+                                    .clamp(1, 5000),
+                            );
+                            i += 2;
+                        } else {
+                            keep = Some(
+                                args[i]
+                                    .parse::<usize>()
+                                    .map_err(|_| {
+                                        format!("Unknown 'backups prune' option '{}'", args[i])
+                                    })?
+                                    .clamp(1, 5000),
+                            );
+                            i += 1;
+                        }
+                    }
+                    let keep =
+                        keep.ok_or_else(|| "Usage: skydive backups prune --keep <n>".to_string())?;
+                    Ok(CliCommand::BackupsPrune { keep })
+                }
+                "clear" => {
+                    let confirmed = args[2..].iter().any(|a| a == "--yes" || a == "-y");
+                    Ok(CliCommand::BackupsClear { confirmed })
+                }
                 other => Err(format!(
-                    "Unknown 'backups' subcommand '{}'. Use list, restore <id|prefix>, or delete <id|prefix>.",
+                    "Unknown 'backups' subcommand '{}'. Use list, restore <id|prefix>, diff <id|prefix>, delete <id|prefix>, prune --keep <n>, or clear --yes.",
                     other
                 )),
             }
@@ -5669,6 +5709,41 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("{}", diff);
             Ok(0)
         }
+        CliCommand::BackupsPrune { keep } => {
+            let pruned = db.prune_file_backups(keep)?;
+            let mut freed_bytes: u64 = 0;
+            for rec in &pruned {
+                freed_bytes += rec.byte_size;
+                let _ = std::fs::remove_file(&rec.backup_path);
+            }
+            println!(
+                "Pruned {} old backup snapshot(s) (~{} KB freed; kept up to {} most recent).",
+                pruned.len(),
+                (freed_bytes + 1023) / 1024,
+                keep
+            );
+            Ok(0)
+        }
+        CliCommand::BackupsClear { confirmed } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "Refusing to clear all workspace file backups without '--yes'. Run: skydive backups clear --yes"
+                        .into(),
+                ));
+            }
+            let cleared = db.clear_file_backups()?;
+            let mut freed_bytes: u64 = 0;
+            for rec in &cleared {
+                freed_bytes += rec.byte_size;
+                let _ = std::fs::remove_file(&rec.backup_path);
+            }
+            println!(
+                "Cleared {} workspace file backup snapshot(s) (~{} KB freed).",
+                cleared.len(),
+                (freed_bytes + 1023) / 1024
+            );
+            Ok(0)
+        }
         CliCommand::Snap {
             out_path,
             blur_sensitive,
@@ -7315,5 +7390,26 @@ mod tests {
             })
         );
         assert!(parse_cli_args(&["fs".into(), "diff".into(), "only_one.txt".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_v064_backups_prune_and_clear_commands() {
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "prune".into(), "--keep".into(), "10".into()]),
+            Ok(CliCommand::BackupsPrune { keep: 10 })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "prune".into(), "25".into()]),
+            Ok(CliCommand::BackupsPrune { keep: 25 })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "clear".into()]),
+            Ok(CliCommand::BackupsClear { confirmed: false })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "clear".into(), "--yes".into()]),
+            Ok(CliCommand::BackupsClear { confirmed: true })
+        );
+        assert!(parse_cli_args(&["backups".into(), "prune".into()]).is_err());
     }
 }

@@ -895,6 +895,53 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Removes the oldest file backup records beyond `keep` and returns the pruned records
+    /// so callers can unlink the corresponding `.bak` snapshot files on disk.
+    pub fn prune_file_backups(&self, keep: usize) -> AppResult<Vec<FileBackupRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let keep_clamped = keep.clamp(0, 5000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, operation, original_path, backup_path, byte_size, restored, created_at
+             FROM file_backups
+             WHERE id NOT IN (
+                 SELECT id FROM file_backups ORDER BY created_at DESC LIMIT ?1
+             )
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![keep_clamped], |row| {
+            let created: String = row.get(7)?;
+            Ok(FileBackupRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                operation: row.get(2)?,
+                original_path: row.get(3)?,
+                backup_path: row.get(4)?,
+                byte_size: row.get::<_, i64>(5)?.max(0) as u64,
+                restored: row.get::<_, i64>(6)? != 0,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut pruned = Vec::new();
+        for r in rows {
+            pruned.push(r?);
+        }
+        drop(stmt);
+        for rec in &pruned {
+            conn.execute("DELETE FROM file_backups WHERE id = ?1", params![rec.id])?;
+        }
+        Ok(pruned)
+    }
+
+    /// Removes all file backup records from SQLite and returns them so callers can clean up disk snapshots.
+    pub fn clear_file_backups(&self) -> AppResult<Vec<FileBackupRecord>> {
+        self.prune_file_backups(0)
+    }
+
     // ---- Structured Task Checkpoints ----
 
     pub fn append_task_checkpoint(&self, cp: &TaskCheckpointRecord) -> AppResult<()> {
@@ -1165,6 +1212,35 @@ mod tests {
         db.mark_file_backup_restored("bak-1").unwrap();
         assert!(db.get_file_backup("bak-1").unwrap().unwrap().restored);
         assert!(db.delete_file_backup("bak-1").unwrap());
+        assert!(db.list_file_backups(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prunes_and_clears_file_backups_retention() {
+        let db = Database::open_in_memory().unwrap();
+        let base = Utc::now();
+        for i in 0..5 {
+            db.record_file_backup(&FileBackupRecord {
+                id: format!("bak-{}", i),
+                session_id: None,
+                operation: "write_text_file".into(),
+                original_path: format!("A:\\work\\file-{}.txt", i),
+                backup_path: format!("A:\\backups\\bak-{}.bak", i),
+                byte_size: 64,
+                restored: false,
+                created_at: base + chrono::Duration::seconds(i * 10),
+            })
+            .unwrap();
+        }
+        let pruned = db.prune_file_backups(2).unwrap();
+        assert_eq!(pruned.len(), 3);
+        let remaining = db.list_file_backups(10).unwrap();
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].id, "bak-4");
+        assert_eq!(remaining[1].id, "bak-3");
+
+        let cleared = db.clear_file_backups().unwrap();
+        assert_eq!(cleared.len(), 2);
         assert!(db.list_file_backups(10).unwrap().is_empty());
     }
 }
