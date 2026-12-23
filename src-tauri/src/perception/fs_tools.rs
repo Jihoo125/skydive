@@ -8,6 +8,7 @@ const MAX_DIR_ENTRIES: usize = 150;
 const MAX_READ_BYTES: usize = 8192;
 const MAX_SEARCH_FILE_BYTES: usize = 256 * 1024;
 const MAX_WRITE_BYTES: usize = 256 * 1024;
+const MAX_COPY_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Path segments and filenames that are ALWAYS denied from agent filesystem reads for security.
 const BLOCKED_PATH_SEGMENTS: &[&str] = &[
@@ -1036,6 +1037,238 @@ pub fn safe_move_or_rename_path(
     ))
 }
 
+/// Returns read-only metadata for a file or directory (type, size, modified UTC timestamp,
+/// read-only flag, and line count for small plain-text files). Enforces allowed roots & sensitive blocks.
+pub fn safe_file_info(raw_path: &str, allowed_roots: &[String]) -> AppResult<String> {
+    let canonical = validate_safe_read_path(raw_path, allowed_roots)?;
+    let meta = std::fs::metadata(&canonical)?;
+    let kind = if meta.is_dir() {
+        "directory"
+    } else if meta.is_file() {
+        "file"
+    } else {
+        "other"
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+        .unwrap_or_else(|| "unknown".into());
+    let readonly = meta.permissions().readonly();
+
+    let mut lines = vec![
+        format!("Path      : {}", canonical.display()),
+        format!("Type      : {}", kind),
+        format!("Size      : {} bytes", meta.len()),
+        format!("Modified  : {}", modified),
+        format!("Read-Only : {}", readonly),
+    ];
+
+    if meta.is_file() && meta.len() <= MAX_SEARCH_FILE_BYTES as u64 {
+        if let Ok((bytes, exceeded, _)) = read_file_bounded(&canonical, MAX_SEARCH_FILE_BYTES) {
+            if !exceeded && !bytes.contains(&0u8) {
+                let text = String::from_utf8_lossy(&bytes);
+                lines.push(format!("Lines     : {}", text.lines().count()));
+            }
+        }
+    } else if meta.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&canonical) {
+            let count = rd.flatten().take(MAX_DIR_ENTRIES + 1).count();
+            let count_str = if count > MAX_DIR_ENTRIES {
+                format!("{}+", MAX_DIR_ENTRIES)
+            } else {
+                count.to_string()
+            };
+            lines.push(format!("Entries   : {}", count_str));
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
+/// Safely copies a regular file strictly inside configured `allowed_roots` (up to 25 MiB).
+/// Rejects symlinks, `..` traversal, directories, sensitive paths, and accidental overwrites.
+pub fn safe_copy_file(
+    raw_from: &str,
+    raw_to: &str,
+    overwrite: bool,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let from_s = raw_from.trim();
+    let to_s = raw_to.trim();
+    if from_s.is_empty() || to_s.is_empty() {
+        return Err(AppError::InvalidInput(
+            "copy_file requires non-empty source and destination paths".into(),
+        ));
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace file copying requires at least one configured Allowed Folder Root.".into(),
+        ));
+    };
+    if canon_roots.is_empty() {
+        return Err(AppError::PermissionDenied(
+            "None of your configured Allowed Folder Roots exist on disk.".into(),
+        ));
+    }
+
+    let src = PathBuf::from(from_s);
+    let dst = PathBuf::from(to_s);
+    for p in [&src, &dst] {
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(AppError::PermissionDenied(
+                "Parent directory traversal ('..') is not allowed in copy_file paths.".into(),
+            ));
+        }
+        if let Some(reason) = is_sensitive_fs_path(p) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+    }
+
+    let src_sym = std::fs::symlink_metadata(&src).map_err(|e| {
+        AppError::InvalidInput(format!("Source file '{}' not found: {}", from_s, e))
+    })?;
+    if src_sym.file_type().is_symlink() {
+        return Err(AppError::PermissionDenied(
+            "Copying a symlink source is blocked.".into(),
+        ));
+    }
+    if !src_sym.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "Source '{}' is not a regular file (copy_file supports regular files only).",
+            from_s
+        )));
+    }
+    if src_sym.len() > MAX_COPY_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "Source file '{}' exceeds the {} MiB copy limit.",
+            from_s,
+            MAX_COPY_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let canon_src = std::fs::canonicalize(&src).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve source '{}': {}", from_s, e))
+    })?;
+    if let Some(reason) = is_sensitive_fs_path(&canon_src) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if !is_within_canonical_roots(&canon_src, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Source '{}' is outside your configured Allowed Folder Roots.",
+            canon_src.display()
+        )));
+    }
+
+    let dst_name = dst.file_name().ok_or_else(|| {
+        AppError::InvalidInput(format!("Destination '{}' has no filename", to_s))
+    })?;
+    let dst_parent = dst.parent().ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "Destination '{}' must include a parent directory inside Allowed Folder Roots",
+            to_s
+        ))
+    })?;
+
+    let mut missing_segments: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = dst_parent.to_path_buf();
+    while !probe.exists() {
+        let Some(seg) = probe.file_name() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Destination parent '{}' does not reside inside any Allowed Folder Root.",
+                dst_parent.display()
+            )));
+        };
+        missing_segments.push(seg.to_os_string());
+        let Some(next_p) = probe.parent() else {
+            return Err(AppError::PermissionDenied(format!(
+                "Destination parent '{}' does not reside inside any Allowed Folder Root.",
+                dst_parent.display()
+            )));
+        };
+        probe = next_p.to_path_buf();
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Copying into a symlinked directory is blocked.".into(),
+            ));
+        }
+    }
+    let mut canon_dst_parent = std::fs::canonicalize(&probe).map_err(|e| {
+        AppError::InvalidInput(format!("Cannot resolve destination parent '{}': {}", probe.display(), e))
+    })?;
+    if !is_within_canonical_roots(&canon_dst_parent, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Destination directory '{}' is outside your configured Allowed Folder Roots.",
+            canon_dst_parent.display()
+        )));
+    }
+
+    for seg in missing_segments.into_iter().rev() {
+        canon_dst_parent = canon_dst_parent.join(&seg);
+        if let Some(reason) = is_sensitive_fs_path(&canon_dst_parent) {
+            return Err(AppError::PermissionDenied(reason));
+        }
+        std::fs::create_dir_all(&canon_dst_parent)?;
+        canon_dst_parent = std::fs::canonicalize(&canon_dst_parent)?;
+        if !is_within_canonical_roots(&canon_dst_parent, &canon_roots) {
+            return Err(AppError::PermissionDenied(
+                "Resolved destination subdirectory escaped Allowed Folder Roots.".into(),
+            ));
+        }
+    }
+
+    let final_dst = canon_dst_parent.join(dst_name);
+    if let Some(reason) = is_sensitive_fs_path(&final_dst) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if final_dst == canon_src {
+        return Err(AppError::InvalidInput(
+            "Source and destination refer to the exact same file".into(),
+        ));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&final_dst) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Overwriting a symlink destination is blocked.".into(),
+            ));
+        }
+        if meta.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "Destination '{}' is an existing directory, not a file.",
+                final_dst.display()
+            )));
+        }
+        if !overwrite {
+            return Err(AppError::InvalidInput(format!(
+                "Destination '{}' already exists and overwrite=false.",
+                final_dst.display()
+            )));
+        }
+    }
+
+    let copied = std::fs::copy(&canon_src, &final_dst).map_err(|e| {
+        AppError::Perception(format!(
+            "Failed copying '{}' to '{}': {}",
+            canon_src.display(),
+            final_dst.display(),
+            e
+        ))
+    })?;
+
+    Ok(format!(
+        "Copied {} bytes: {} -> {}",
+        copied,
+        canon_src.display(),
+        final_dst.display()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1456,5 +1689,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&dst_pdf).unwrap(), "# Notes");
+    }
+
+    #[test]
+    fn safe_file_info_and_copy_file_enforce_roots_overwrite_and_sensitivity() {
+        let allowed_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        let src = allowed_dir.path().join("hello.txt");
+        std::fs::write(&src, "alpha\nbeta\ngamma\n").unwrap();
+
+        let info = safe_file_info(&src.to_string_lossy(), std::slice::from_ref(&allowed_str)).unwrap();
+        assert!(info.contains("Type      : file"));
+        assert!(info.contains("Lines     : 3"));
+
+        let dst = allowed_dir.path().join("copies").join("hello_copy.txt");
+        let msg = safe_copy_file(
+            &src.to_string_lossy(),
+            &dst.to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .unwrap();
+        assert!(msg.contains("Copied"));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "alpha\nbeta\ngamma\n");
+        assert!(src.exists());
+
+        // Rejects overwrite=false, escape outside roots, and copying into .env
+        assert!(safe_copy_file(
+            &src.to_string_lossy(),
+            &dst.to_string_lossy(),
+            false,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+        assert!(safe_copy_file(
+            &src.to_string_lossy(),
+            &outside_dir.path().join("leak.txt").to_string_lossy(),
+            true,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+        assert!(safe_copy_file(
+            &src.to_string_lossy(),
+            &allowed_dir.path().join(".env").to_string_lossy(),
+            true,
+            std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
     }
 }

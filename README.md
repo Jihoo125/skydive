@@ -97,6 +97,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Sandboxed Workspace File Organizer (`find_files` & `move_or_rename_path`)**: Symlink-safe glob/extension file discovery (`find_files`, read-only under `allow_filesystem_read`) paired with High-risk approval-gated `move_or_rename_path` strictly confined to configured **Allowed Folder Roots** (blocking symlinks, `..` traversal, `.env`/`.ssh`/key files, root moves, and accidental overwrites) — enabling clean natural-language folder organization.
     - **Recurring Terminal Watch Loop (`skydive watch`)**: Run periodic desktop checks with `skydive watch --interval <sec> "<instruction>" [--max-runs <n>] [--max-cost <usd>] [--dry-run]`, with graceful `Ctrl+C` shutdown and full shell completions sync.
     - **GUI History Analytics Bar & Inline `/profile` / `/cost` Commands**: Live **Pilot Rank**, completion rate, and step telemetry banner right inside the Activity Panel History tab, plus instant `/profile <strict|balanced|power>` and `/cost` inline slash commands.
+  - **Sandboxed `file_info` & `copy_file` Workspace Primitives (v0.5.1)**: Added `safe_file_info` (read-only metadata + text line count) and `safe_copy_file` (root-contained, symlink-safe, sensitive-path-blocked, 25 MiB capped file copy) to `fs_tools`.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
