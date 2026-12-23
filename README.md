@@ -120,6 +120,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Health Check & Environment Inspector (v0.6.5)**: Added `skydive doctor --check` (returns exit code `2` with actionable remediation hints when endpoints or capture backends are missing) and `skydive env [--json]` to inspect resolved data, database, log, and backup disk footprint with zero secrets.
   - **CLI Redacted Audit Bundle Export (v0.6.6)**: Added `skydive audit export [--out <file>] [--limit <n>]` producing a portable JSON bundle of sanitized settings, endpoints, sessions, step checkpoints, and backup metadata with strict API key, sensitive header, and bearer-token redaction.
   - **CLI Memory JSON Export & Import (v0.6.7)**: Added `skydive memory export [--out <file>]` and `skydive memory import <file.json>` fully compatible with Open Skydive's GUI Memory Manager JSON format.
+  - **CLI Per-Command Topic Help & Synced Shell Completions (v0.6.8)**: Added focused `skydive help <topic>` reference pages across all 19 command groups and synchronized Bash, Zsh, Fish, and PowerShell completions for `env`, `audit`, `doctor --check`, `fs hash|diff`, `backups diff|prune|clear`, and `memory export|import`.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

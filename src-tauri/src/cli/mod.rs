@@ -46,7 +46,9 @@ pub struct CliPathStatus {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
-    Help,
+    Help {
+        topic: Option<String>,
+    },
     Version {
         as_json: bool,
     },
@@ -526,6 +528,8 @@ COMMANDS:
   backups restore <id|prefix>      1-command rollback of a backed-up workspace file
   backups diff <id|prefix>         Preview secret-redacted line diff between backup and live file
   backups delete <id|prefix>       Delete a local backup snapshot from disk and SQLite
+  backups prune --keep <n>         Keep the newest <n> backups and delete older snapshots
+  backups clear --yes              Delete all local workspace file backups (requires --yes)
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
@@ -533,7 +537,14 @@ COMMANDS:
   memory delete <id|prefix>        Delete a saved memory fact by ID or short prefix
   memory pin|unpin <id|prefix>     Pin or unpin a memory fact for top prompt priority
   memory enable|disable <id|pref>  Enable or disable a memory fact without deleting it
-  doctor [--json|--markdown]       Print OS, monitors, backend readiness, and PATH status
+  memory export [--out <file>]     Export local agent memories as portable JSON
+  memory import <file.json>        Import local agent memories from JSON
+  doctor [--json|--markdown] [--check]
+                                   Print OS, monitors, backend readiness, and health status
+  env [--json]                     Show resolved app data, SQLite DB, log, and backup disk footprint
+  audit export [--out <file>] [--limit <n>]
+                                   Export a strictly redacted JSON audit bundle (zero secrets)
+  help [topic]                     Show full usage or focused help for a specific command topic
   logs [--level <lvl>] [--limit <n>] [--json] | logs clear
                                    Tail or clear local secret-redacted diagnostic logs
   stats [--json]                   Show lifetime Pilot Rank, completion rate, and SQLite telemetry
@@ -573,6 +584,187 @@ EXAMPLES:
   skydive completions powershell | Out-String | Invoke-Expression
   skydive update-check
   skydive path install"#
+}
+
+/// Returns focused help text for a single CLI command topic (`skydive help <topic>`).
+pub fn cli_topic_help(topic: &str) -> Option<&'static str> {
+    match topic.trim().to_ascii_lowercase().as_str() {
+        "run" => Some(
+            "skydive run \"<instruction>\" [OPTIONS]\n\n\
+             Run an interactive desktop agent task (pass '-' to read instruction from stdin).\n\n\
+             OPTIONS:\n\
+               --endpoint, -e <id>             Use a specific configured AI endpoint\n\
+               --dry-run                       Simulate planning & safety checks without OS input\n\
+               --max-steps <n>                 Override max steps for this run\n\
+               --max-tokens <n>                Stop cleanly if total token usage hits budget\n\
+               --max-cost <usd>                Stop cleanly if estimated USD spend hits cap\n\
+               --json                          Emit machine-readable JSON run summary\n\
+               --dangerously-skip-permissions  Unlock execution permissions for THIS run only\n\n\
+             EXAMPLE:\n\
+               skydive run --max-cost 0.25 \"Summarize the active window\"",
+        ),
+        "chat" | "repl" => Some(
+            "skydive chat [OPTIONS]\n\n\
+             Start an interactive multi-turn terminal agent REPL carrying context across turns.\n\
+             In-session commands: /help, /dry, /clear, /exit.\n\n\
+             OPTIONS:\n\
+               --endpoint, -e <id>   Use a specific AI endpoint\n\
+               --dry-run             Simulate planning without OS input\n\
+               --max-steps <n>       Override max steps per turn\n\
+               --max-tokens <n>      Per-turn token cap\n\
+               --max-cost <usd>      Per-turn estimated USD cap",
+        ),
+        "watch" => Some(
+            "skydive watch --interval <sec> \"<instruction>\" [OPTIONS]\n\n\
+             Execute a recurring desktop observation/task loop on a fixed interval (Ctrl+C to stop).\n\n\
+             OPTIONS:\n\
+               --interval, -i <sec>  Seconds between runs (default: 60)\n\
+               --max-runs <n>        Optional cap on total iterations\n\
+               --max-cost <usd>      Per-iteration estimated USD spend guard\n\
+               --dry-run             Simulate without OS input",
+        ),
+        "batch" => Some(
+            "skydive batch <tasks.txt|-> [OPTIONS]\n\n\
+             Run newline-delimited instructions sequentially (blank lines & # comments ignored).\n\n\
+             OPTIONS:\n\
+               --stop-on-error       Stop immediately if any task fails\n\
+               --endpoint <id>       Override AI endpoint for every task\n\
+               --dry-run             Simulate without OS input\n\
+               --max-cost <usd>      Per-task USD spend cap",
+        ),
+        "fs" | "workspace" => Some(
+            "skydive fs <SUBCOMMAND> [OPTIONS]\n\n\
+             Sandboxed workspace inspection tools respecting Allowed Folder Roots & secret redaction.\n\n\
+             SUBCOMMANDS:\n\
+               list <dir>                             List entries (skips symlinks & sensitive files)\n\
+               read <file> [--max-bytes <n>]          Bounded plain-text read with secret redaction\n\
+               find <dir> [--pattern <g>] [--ext <e>] Symlink-safe recursive file discovery\n\
+               search <dir> \"<query>\" [--max <n>]     Recursive secret-redacted text search\n\
+               info <path>                            Metadata, size, modified time & line count\n\
+               hash <file>                            Streaming FIPS 180-4 SHA-256 checksum\n\
+               diff <file_a> <file_b>                 Secret-redacted line-by-line diff",
+        ),
+        "backups" | "backup" | "rollback" => Some(
+            "skydive backups <SUBCOMMAND>\n\n\
+             Inspect, diff, restore, and prune automatic pre-mutation workspace file backups.\n\n\
+             SUBCOMMANDS:\n\
+               list [--limit <n>] [--json]  List recorded backup snapshots\n\
+               diff <id|prefix>             Preview redacted line diff against live file\n\
+               restore <id|prefix>          Atomically roll back file from snapshot\n\
+               delete <id|prefix>           Remove a single backup snapshot\n\
+               prune --keep <n>             Keep newest <n> snapshots and delete older ones\n\
+               clear --yes                  Delete all workspace backup snapshots",
+        ),
+        "endpoints" => Some(
+            "skydive endpoints <SUBCOMMAND>\n\n\
+             Manage AI providers & models with OS-keystore-backed API keys.\n\n\
+             SUBCOMMANDS:\n\
+               list                                          List configured endpoints\n\
+               add --name <n> --url <u> --model <m> [...]    Add endpoint (--api-key-env recommended)\n\
+               default <id>                                  Set default endpoint\n\
+               delete <id>                                   Delete endpoint & wipe OS credential\n\
+               test [id]                                     Test live connectivity\n\
+               scan [--import] [--json]                      Probe local Ollama/LM Studio/vLLM\n\
+               models [id] [--json]                          Fetch remote /models catalog\n\
+               duplicate <id>                                Clone endpoint (and OS key)\n\
+               header <id> <k> <v> | --remove <k>            Manage custom HTTP headers\n\
+               pricing <id> --input <$/1M> --output <$/1M>   Configure spend estimation rates\n\
+               export [--out <file>] | import <file.json>    Redacted portable config transfer",
+        ),
+        "workflows" => Some(
+            "skydive workflows <SUBCOMMAND>\n\n\
+             Create, inspect, seed, and execute reusable desktop workflows.\n\n\
+             SUBCOMMANDS:\n\
+               list                                          List saved workflows\n\
+               show <name|id> [--json]                       Show full prompt & {{variables}}\n\
+               add --name <n> --prompt <p> [--category <c>]  Save a workflow\n\
+               delete <name|id>                              Delete a workflow\n\
+               seed                                          Idempotently add 6 starter workflows\n\
+               export [--out <file>] | import <file.json>    Portable JSON export/import\n\
+               run <name|id> [--var k=v] [--dry-run]         Execute workflow with template vars",
+        ),
+        "history" => Some(
+            "skydive history [SUBCOMMAND|OPTIONS]\n\n\
+             Inspect, search, export, and maintain local SQLite task sessions.\n\n\
+             SUBCOMMANDS:\n\
+               [--limit <n>] [--json]                        List recent sessions\n\
+               show <id|latest> [--json|--markdown]          Show full chronological event log\n\
+               checkpoints <id|latest> [--json]              Inspect per-step tokens & USD spend\n\
+               search \"<query>\" [--status <st>] [--json]     Search sessions by keyword/status\n\
+               export [--format csv|json|markdown] [--out f] Export session table\n\
+               delete <id|latest> | prune --keep <n> | clear --yes",
+        ),
+        "memory" => Some(
+            "skydive memory <SUBCOMMAND>\n\n\
+             Manage 100% local SQLite persistent agent memory facts.\n\n\
+             SUBCOMMANDS:\n\
+               list                                  List all memory facts\n\
+               add \"<fact>\" [--category <name>]      Save a new fact\n\
+               search \"<query>\"                      Search facts by keyword/category\n\
+               pin|unpin <id|prefix>                 Toggle top prompt priority\n\
+               enable|disable <id|prefix>            Toggle prompt injection without deleting\n\
+               delete <id|prefix>                    Delete a memory fact\n\
+               export [--out <file>]                 Export memories to portable JSON\n\
+               import <file.json>                    Import memories from JSON",
+        ),
+        "config" => Some(
+            "skydive config <SUBCOMMAND>\n\n\
+             Inspect and modify core settings and sandboxed Allowed Folder Roots.\n\n\
+             SUBCOMMANDS:\n\
+               show [--json]                      Show current agent/capture/appearance config\n\
+               set <key> <value>                  Update a setting (e.g. max_cost_usd_per_task 0.5)\n\
+               roots list|add|remove|clear [dir]  Manage workspace Allowed Folder Roots",
+        ),
+        "permissions" => Some(
+            "skydive permissions <SUBCOMMAND>\n\n\
+             Inspect or configure observation & execution safety permissions.\n\n\
+             SUBCOMMANDS:\n\
+               show [--json]                      Display all permission toggles\n\
+               set <key> <true|false>             Toggle a permission (e.g. allow_app_launch true)\n\
+               profile <strict|balanced|power>    Apply a curated Safety Profile preset",
+        ),
+        "vault" => Some(
+            "skydive vault <SUBCOMMAND>\n\n\
+             Manage encrypted desktop/app credentials stored in the OS Credential Store.\n\n\
+             SUBCOMMANDS:\n\
+               list [--json]                                         List vault metadata (never secrets)\n\
+               add --label <l> [--username <u>] [--secret-env VAR]   Save encrypted vault entry\n\
+               delete <id|prefix|label>                              Delete entry & wipe secret",
+        ),
+        "audit" => Some(
+            "skydive audit export [--out <file>] [--limit <n>]\n\n\
+             Export a strictly redacted JSON audit bundle containing sanitized settings,\n\
+             endpoints (zero API keys), task sessions + step checkpoints, and backup metadata.",
+        ),
+        "doctor" => Some(
+            "skydive doctor [--json|--markdown] [--check]\n\n\
+             Inspect OS platform, displays, OCR packs, endpoints, CLI PATH, and desktop backends.\n\
+             Pass --check (or --ci) to exit with code 2 when endpoints or screen capture are missing.",
+        ),
+        "env" | "environment" => Some(
+            "skydive env [--json]\n\n\
+             Print resolved app data directory, SQLite database path & size, log file path & size,\n\
+             backups folder footprint, OS/arch, and CLI executable path (zero secrets).",
+        ),
+        "logs" | "log" => Some(
+            "skydive logs [--level <lvl>] [--limit <n>] [--json] | skydive logs clear\n\n\
+             Tail or clear Open Skydive's secret-redacted local diagnostic log.",
+        ),
+        "windows" | "win" => Some(
+            "skydive windows <list|focus|action>\n\n\
+             SUBCOMMANDS:\n\
+               list [--json]                                List visible desktop windows\n\
+               focus [--title <q>] [--process <p>] [--hwnd] Focus a window\n\
+               action <maximize|minimize|restore|snap_left|snap_right|close> [filters]",
+        ),
+        "clipboard" | "clip" => Some(
+            "skydive clipboard <get|set>\n\n\
+             SUBCOMMANDS:\n\
+               get [--redact]   Read OS clipboard text (--redact masks API keys & tokens)\n\
+               set <text|->     Write text (or stdin via '-') to the OS clipboard",
+        ),
+        _ => None,
+    }
 }
 
 fn parse_protocol_flag(raw: &str) -> Result<ApiProtocol, String> {
@@ -713,12 +905,14 @@ pub fn substitute_workflow_vars(
 /// Parses command-line arguments (excluding argv[0]) into a structured `CliCommand`.
 pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     if args.is_empty() {
-        return Ok(CliCommand::Help);
+        return Ok(CliCommand::Help { topic: None });
     }
 
     let first = args[0].as_str();
     match first {
-        "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "-h" | "--help" | "help" => Ok(CliCommand::Help {
+            topic: args.get(1).cloned(),
+        }),
         "-V" | "--version" | "version" => {
             let as_json = args[1..].iter().any(|a| a == "--json");
             Ok(CliCommand::Version { as_json })
@@ -2848,8 +3042,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -2874,7 +3068,7 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "show set roots list add remove clear --json" -- "$cur") )
             ;;
         fs)
-            COMPREPLY=( $(compgen -W "list read find search info --pattern --ext --max --max-bytes" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list read find search info hash diff --pattern --ext --max --max-bytes" -- "$cur") )
             ;;
         logs)
             COMPREPLY=( $(compgen -W "clear --level --limit --json" -- "$cur") )
@@ -2886,19 +3080,31 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "list add delete --label --username --hints --secret-env --json" -- "$cur") )
             ;;
         memory)
-            COMPREPLY=( $(compgen -W "list add search delete pin unpin enable disable --category" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add search delete pin unpin enable disable export import --category --out" -- "$cur") )
             ;;
         history)
             COMPREPLY=( $(compgen -W "show delete prune clear search export checkpoints latest --limit --keep --yes --format --status --out --json --markdown" -- "$cur") )
             ;;
         backups)
-            COMPREPLY=( $(compgen -W "list restore delete --limit --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list restore diff delete prune clear --limit --keep --yes --json" -- "$cur") )
+            ;;
+        audit)
+            COMPREPLY=( $(compgen -W "export --out --limit" -- "$cur") )
+            ;;
+        doctor)
+            COMPREPLY=( $(compgen -W "--json --markdown --check" -- "$cur") )
+            ;;
+        env)
+            COMPREPLY=( $(compgen -W "--json" -- "$cur") )
             ;;
         windows)
             COMPREPLY=( $(compgen -W "list focus action maximize minimize restore snap_left snap_right close --title --process --hwnd --json" -- "$cur") )
             ;;
         clipboard)
             COMPREPLY=( $(compgen -W "get set --redact" -- "$cur") )
+            ;;
+        help)
+            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard" -- "$cur") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
@@ -2937,17 +3143,19 @@ for cmd in {cmds}
 end
 complete -c skydive -n "__fish_seen_subcommand_from run chat watch batch workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
 complete -c skydive -n "__fish_seen_subcommand_from run chat watch batch workflows" -l dry-run -d "Simulate without OS input"
-complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints monitors windows vault config logs version update-check" -l json -d "Emit machine-readable JSON"
+complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor env stats observe endpoints monitors windows vault config logs version update-check" -l json -d "Emit machine-readable JSON"
+complete -c skydive -n "__fish_seen_subcommand_from doctor" -l check -d "Exit non-zero if required setup is missing"
 complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan export import pricing models duplicate header"
 complete -c skydive -n "__fish_seen_subcommand_from workflows" -a "list add delete export import show seed run"
 complete -c skydive -n "__fish_seen_subcommand_from config" -a "show set roots"
-complete -c skydive -n "__fish_seen_subcommand_from fs" -a "list read find search info"
+complete -c skydive -n "__fish_seen_subcommand_from fs" -a "list read find search info hash diff"
 complete -c skydive -n "__fish_seen_subcommand_from logs" -a "clear"
 complete -c skydive -n "__fish_seen_subcommand_from settings" -a "export import"
 complete -c skydive -n "__fish_seen_subcommand_from vault" -a "list add delete"
-complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search delete pin unpin enable disable"
+complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search delete pin unpin enable disable export import"
 complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export checkpoints"
-complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore delete"
+complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore diff delete prune clear"
+complete -c skydive -n "__fish_seen_subcommand_from audit" -a "export"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -4384,7 +4592,17 @@ async fn execute_interactive_task(
 
 async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
     match cmd {
-        CliCommand::Help => {
+        CliCommand::Help { topic } => {
+            if let Some(t) = topic {
+                if let Some(doc) = cli_topic_help(&t) {
+                    println!("{}", doc);
+                    return Ok(0);
+                }
+                return Err(AppError::InvalidInput(format!(
+                    "Unknown help topic '{}'. Try: run, chat, watch, batch, fs, backups, endpoints, workflows, history, memory, config, permissions, vault, audit, doctor, env, logs, windows, or clipboard.",
+                    t
+                )));
+            }
             println!("{}", cli_usage());
             return Ok(0);
         }
@@ -6648,7 +6866,7 @@ mod tests {
 
     #[test]
     fn parses_cli_subcommands_and_flags() {
-        assert_eq!(parse_cli_args(&[]), Ok(CliCommand::Help));
+        assert_eq!(parse_cli_args(&[]), Ok(CliCommand::Help { topic: None }));
         assert_eq!(
             parse_cli_args(&["--version".into()]),
             Ok(CliCommand::Version { as_json: false })
@@ -7997,5 +8215,61 @@ mod tests {
         assert_eq!(parsed_arr.len(), 1);
         assert_eq!(parsed_arr[0].content, "Prefer Rust");
         assert!(!parsed_arr[0].id.is_empty());
+    }
+
+    #[test]
+    fn parses_v068_topic_help_and_synced_completions() {
+        assert_eq!(
+            parse_cli_args(&["help".into(), "backups".into()]),
+            Ok(CliCommand::Help {
+                topic: Some("backups".into())
+            })
+        );
+        for topic in [
+            "run",
+            "chat",
+            "watch",
+            "batch",
+            "fs",
+            "backups",
+            "endpoints",
+            "workflows",
+            "history",
+            "memory",
+            "config",
+            "permissions",
+            "vault",
+            "audit",
+            "doctor",
+            "env",
+            "logs",
+            "windows",
+            "clipboard",
+        ] {
+            let doc = cli_topic_help(topic).expect("expected topic help");
+            assert!(
+                doc.contains("skydive"),
+                "topic '{}' help should reference skydive",
+                topic
+            );
+        }
+        assert!(cli_topic_help("nonexistent_topic_xyz").is_none());
+
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(shell).unwrap();
+            let check_tok = if shell == "fish" { "-l check" } else { "--check" };
+            for token in ["env", "audit", check_tok] {
+                assert!(
+                    script.contains(token),
+                    "shell '{}' completions missing '{}'",
+                    shell,
+                    token
+                );
+            }
+        }
+        let bash = generate_shell_completions("bash").unwrap();
+        assert!(bash.contains("hash diff"));
+        assert!(bash.contains("diff delete prune clear"));
+        assert!(bash.contains("export import"));
     }
 }
