@@ -245,6 +245,9 @@ pub enum CliCommand {
     BackupsDelete {
         id_or_prefix: String,
     },
+    BackupsDiff {
+        id_or_prefix: String,
+    },
     Batch {
         file_path: String,
         endpoint_id: Option<String>,
@@ -361,6 +364,13 @@ pub enum CliCommand {
     FsInfo {
         path: String,
     },
+    FsHash {
+        path: String,
+    },
+    FsDiff {
+        path_a: String,
+        path_b: String,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -422,6 +432,8 @@ COMMANDS:
   fs search <dir> "<query>" [--max <n>]
                                    Recursively search plain-text workspace files (secret-redacted)
   fs info <path>                   Inspect file/folder metadata, byte size, modified time & lines
+  fs hash <file>                   Compute streaming FIPS 180-4 SHA-256 checksum of a file
+  fs diff <file_a> <file_b>        Compare line-by-line differences between two text files
   permissions show [--json]        Show current desktop observation & execution permissions
   permissions set <key> <bool>     Permanently toggle a permission (e.g. allow_app_launch true)
   permissions profile <strict|balanced|power>
@@ -492,6 +504,7 @@ COMMANDS:
   backups list [--limit <n>] [--json]
                                    List recoverable workspace file backups taken before edits/deletes
   backups restore <id|prefix>      1-command rollback of a backed-up workspace file
+  backups diff <id|prefix>         Preview secret-redacted line diff between backup and live file
   backups delete <id|prefix>       Delete a local backup snapshot from disk and SQLite
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
@@ -2424,6 +2437,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         .ok_or_else(|| "Usage: skydive backups delete <id-or-prefix>".to_string())?;
                     Ok(CliCommand::BackupsDelete { id_or_prefix: id })
                 }
+                "diff" | "compare" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive backups diff <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::BackupsDiff { id_or_prefix: id })
+                }
                 other => Err(format!(
                     "Unknown 'backups' subcommand '{}'. Use list, restore <id|prefix>, or delete <id|prefix>.",
                     other
@@ -2443,6 +2463,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         .cloned()
                         .ok_or_else(|| "Usage: skydive fs info <path>".to_string())?;
                     Ok(CliCommand::FsInfo { path })
+                }
+                "hash" | "sha256" | "checksum" => {
+                    let path = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive fs hash <file>".to_string())?;
+                    Ok(CliCommand::FsHash { path })
+                }
+                "diff" | "compare" => {
+                    let path_a = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive fs diff <file_a> <file_b>".to_string())?;
+                    let path_b = args
+                        .get(3)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive fs diff <file_a> <file_b>".to_string())?;
+                    Ok(CliCommand::FsDiff { path_a, path_b })
                 }
                 "read" | "cat" => {
                     let mut path = String::new();
@@ -5621,6 +5659,16 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("Deleted backup snapshot {} ({}).", &rec.id[..rec.id.len().min(8)], rec.original_path);
             Ok(0)
         }
+        CliCommand::BackupsDiff { id_or_prefix } => {
+            let rec = resolve_backup_by_prefix(&db, &id_or_prefix)?;
+            let settings = db.load_settings()?;
+            let diff = crate::perception::fs_tools::safe_diff_backup_against_current(
+                &rec,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", diff);
+            Ok(0)
+        }
         CliCommand::Snap {
             out_path,
             blur_sensitive,
@@ -6044,6 +6092,25 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             let settings = db.load_settings()?;
             let out = crate::perception::fs_tools::safe_file_info(
                 &path,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsHash { path } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_file_checksum(
+                &path,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            println!("{}", out);
+            Ok(0)
+        }
+        CliCommand::FsDiff { path_a, path_b } => {
+            let settings = db.load_settings()?;
+            let out = crate::perception::fs_tools::safe_file_diff(
+                &path_a,
+                &path_b,
                 &settings.observation.allowed_fs_roots,
             )?;
             println!("{}", out);
@@ -7224,5 +7291,29 @@ mod tests {
                 as_json: true,
             })
         );
+    }
+
+    #[test]
+    fn parses_v063_fs_diff_hash_and_backups_diff_commands() {
+        assert_eq!(
+            parse_cli_args(&["fs".into(), "hash".into(), "README.md".into()]),
+            Ok(CliCommand::FsHash {
+                path: "README.md".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["fs".into(), "diff".into(), "a.txt".into(), "b.txt".into()]),
+            Ok(CliCommand::FsDiff {
+                path_a: "a.txt".into(),
+                path_b: "b.txt".into(),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "diff".into(), "bak12345".into()]),
+            Ok(CliCommand::BackupsDiff {
+                id_or_prefix: "bak12345".into()
+            })
+        );
+        assert!(parse_cli_args(&["fs".into(), "diff".into(), "only_one.txt".into()]).is_err());
     }
 }
