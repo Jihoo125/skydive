@@ -288,6 +288,12 @@ pub enum CliCommand {
         pinned: Option<bool>,
         enabled: Option<bool>,
     },
+    MemoryExport {
+        out_path: Option<String>,
+    },
+    MemoryImport {
+        file_path: String,
+    },
     Observe {
         include_ocr: bool,
         as_json: bool,
@@ -1868,8 +1874,33 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         enabled: Some(false),
                     })
                 }
+                "export" => {
+                    let mut out_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        if matches!(args[i].as_str(), "--out" | "-o") {
+                            out_path = Some(
+                                args.get(i + 1)
+                                    .ok_or_else(|| "--out requires a file path".to_string())?
+                                    .clone(),
+                            );
+                            i += 2;
+                        } else {
+                            out_path = Some(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                    Ok(CliCommand::MemoryExport { out_path })
+                }
+                "import" => {
+                    let fp = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive memory import <file.json>".to_string())?;
+                    Ok(CliCommand::MemoryImport { file_path: fp })
+                }
                 other => Err(format!(
-                    "Unknown 'memory' subcommand '{}'. Use list, add, search, delete, pin, unpin, enable, or disable.",
+                    "Unknown 'memory' subcommand '{}'. Use list, add, search, delete, pin, unpin, enable, disable, export, or import.",
                     other
                 )),
             }
@@ -2945,6 +2976,88 @@ Register-ArgumentCompleter -Native -CommandName skydive,skydive.exe -ScriptBlock
             other
         )),
     }
+}
+
+/// Serializes saved local agent memories into the portable JSON format shared with GUI MemoryManager.
+pub fn export_memories_json(memories: &[MemoryItemRecord]) -> AppResult<String> {
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "memories": memories,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+/// Parses an exported memories JSON payload (either `{ "memories": [...] }` or a raw JSON array).
+pub fn parse_memories_import_json(raw: &str) -> AppResult<Vec<MemoryItemRecord>> {
+    let val: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid memories JSON: {}", e)))?;
+    let arr = val
+        .get("memories")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .ok_or_else(|| {
+            AppError::InvalidInput(
+                "Expected JSON array or object with 'memories' array.".into(),
+            )
+        })?;
+
+    let now = Utc::now();
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(content) = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let category = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Preferences")
+            .to_string();
+        let enabled = item
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let pinned = item
+            .get("pinned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let created_at = item
+            .get("created_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(now);
+        let updated_at = item
+            .get("updated_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(now);
+        out.push(MemoryItemRecord {
+            id,
+            category,
+            content: content.to_string(),
+            enabled,
+            pinned,
+            created_at,
+            updated_at,
+        });
+    }
+    Ok(out)
 }
 
 /// Serializes `AppSettings` as a portable, strictly redacted JSON backup (zero secrets).
@@ -6301,6 +6414,39 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("Saved local memory [{}]: {}", category, content);
             Ok(0)
         }
+        CliCommand::MemoryExport { out_path } => {
+            let mems = db.list_memories()?;
+            let rendered = export_memories_json(&mems)?;
+            if let Some(p) = out_path {
+                let pb = PathBuf::from(&p);
+                if let Some(parent) = pb.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&pb, &rendered)?;
+                println!(
+                    "Exported {} local agent memory item(s) to '{}'.",
+                    mems.len(),
+                    p
+                );
+            } else {
+                println!("{}", rendered);
+            }
+            Ok(0)
+        }
+        CliCommand::MemoryImport { file_path } => {
+            let raw = std::fs::read_to_string(&file_path)?;
+            let parsed = parse_memories_import_json(&raw)?;
+            let mut imported = 0usize;
+            for item in parsed {
+                db.upsert_memory(&item)?;
+                imported += 1;
+            }
+            println!(
+                "Imported {} local agent memory item(s) from '{}'.",
+                imported, file_path
+            );
+            Ok(0)
+        }
         CliCommand::Observe {
             include_ocr,
             as_json,
@@ -7803,5 +7949,53 @@ mod tests {
         assert!(!serialized.contains("sk-proj-INSTRSECRET1234567890"));
         assert!(!serialized.contains("super-secret-header-value"));
         assert!(!serialized.contains("eyJhbGciOiJIUzI1NiJ9.secret.sig"));
+    }
+
+    #[test]
+    fn parses_v067_memory_export_import_commands() {
+        assert_eq!(
+            parse_cli_args(&[
+                "memory".into(),
+                "export".into(),
+                "--out".into(),
+                "mems.json".into()
+            ]),
+            Ok(CliCommand::MemoryExport {
+                out_path: Some("mems.json".into())
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "export".into()]),
+            Ok(CliCommand::MemoryExport { out_path: None })
+        );
+        assert_eq!(
+            parse_cli_args(&["memory".into(), "import".into(), "mems.json".into()]),
+            Ok(CliCommand::MemoryImport {
+                file_path: "mems.json".into()
+            })
+        );
+        assert!(parse_cli_args(&["memory".into(), "import".into()]).is_err());
+
+        let now = Utc::now();
+        let m1 = MemoryItemRecord {
+            id: "mem-rt-1".into(),
+            category: "Paths".into(),
+            content: "Workspace is A:\\skydv".into(),
+            enabled: true,
+            pinned: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let exported = export_memories_json(&[m1]).unwrap();
+        let imported = parse_memories_import_json(&exported).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].id, "mem-rt-1");
+        assert!(imported[0].pinned);
+
+        let raw_arr = r#"[{"content":"Prefer Rust","category":"Preferences"},{"content":"   "}]"#;
+        let parsed_arr = parse_memories_import_json(raw_arr).unwrap();
+        assert_eq!(parsed_arr.len(), 1);
+        assert_eq!(parsed_arr[0].content, "Prefer Rust");
+        assert!(!parsed_arr[0].id.is_empty());
     }
 }
