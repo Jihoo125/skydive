@@ -106,6 +106,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Config Manager & Allowed Folder Roots Control (v0.5.7)**: Added `skydive config show [--json]`, `config set <key> <value>` (steps, token/USD caps, theme, dry-run, custom instructions), and `config roots list|add|remove|clear` for terminal-first workspace sandboxing.
   - **CLI Workflow Inspector & Curated Starter Seeder (v0.5.8)**: Added `skydive workflows show <name|id> [--json]` (extracting declared `{{variables}}`) and idempotent `skydive workflows seed` to populate 6 ready-to-run desktop productivity workflows.
   - **Synced Shell Completions & JSON Version Output (v0.5.9)**: Added `skydive version --json` and synchronized Bash, Zsh, Fish, and PowerShell completions across all v0.5.x CLI commands (`fs`, `logs`, `config`, `watch`, `endpoints`, `history`, `workflows`).
+  - **1-Click Model Pricing Presets in Endpoint Manager (v0.5.10)**: Added quick-fill pricing preset buttons (`Local / Free`, `GPT-4o`, `GPT-4o-mini`, `Claude Sonnet`, `Gemini Flash`) right inside **Settings → AI Endpoints** for instant live USD spend tracking.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.

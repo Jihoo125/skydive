@@ -2411,4 +2411,25 @@ describe("Open Skydive Frontend", () => {
     expect(bar.textContent).toContain("100% success");
     expect(bar.textContent).toContain("9 steps");
   });
+
+  it("fills per-1M token pricing via 1-click presets in EndpointManager", async () => {
+    const { EndpointManager } = await import("@/components/EndpointManager");
+    render(
+      <EndpointManager
+        endpoints={[sampleEndpoint]}
+        onRefresh={vi.fn().mockResolvedValue(undefined)}
+        onNotify={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Claude Sonnet \(\$3\/\$15\)/i }));
+    const inInput = screen.getByLabelText("Input cost per 1M tokens USD") as HTMLInputElement;
+    const outInput = screen.getByLabelText("Output cost per 1M tokens USD") as HTMLInputElement;
+    expect(inInput.value).toBe("3");
+    expect(outInput.value).toBe("15");
+
+    fireEvent.click(screen.getByRole("button", { name: /Local \/ Free \(\$0\/\$0\)/i }));
+    expect(inInput.value).toBe("0");
+    expect(outInput.value).toBe("0");
+  });
 });

@@ -938,6 +938,44 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
             </div>
           </div>
 
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+              marginTop: -4,
+            }}
+            aria-label="Model pricing presets"
+          >
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Pricing presets:</span>
+            {(
+              [
+                ["Local / Free ($0/$0)", 0, 0],
+                ["GPT-4o ($2.50/$10)", 2.5, 10],
+                ["GPT-4o-mini ($0.15/$0.60)", 0.15, 0.6],
+                ["Claude Sonnet ($3/$15)", 3, 15],
+                ["Gemini Flash ($0.15/$0.60)", 0.15, 0.6],
+              ] as const
+            ).map(([label, inUsd, outUsd]) => (
+              <button
+                key={label}
+                type="button"
+                className="btn btn-sm btn-ghost"
+                style={{ fontSize: 11, padding: "2px 7px" }}
+                onClick={() =>
+                  setDraft({
+                    ...draft,
+                    input_cost_per_1m_usd: inUsd,
+                    output_cost_per_1m_usd: outUsd,
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
           {/* Model Capabilities */}
           <div>
             <div style={{ fontWeight: 600, fontSize: 12, color: "var(--text-secondary)", marginBottom: 6 }}>
