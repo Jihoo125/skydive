@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Bookmark, Brain, Download, Plus, Save, Search, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Bookmark, Brain, Download, Plus, Save, Search, Trash2, Upload } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
 import type { MemoryItemRecord } from "@/types";
 
@@ -28,6 +28,7 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
   const [editing, setEditing] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("All");
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const availableCategories = useMemo(() => {
     const set = new Set<string>(CATEGORIES);
@@ -68,6 +69,59 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     onNotify(`Exported ${memories.length} memory item(s) to JSON.`, "success");
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const raw =
+        typeof file.text === "function"
+          ? await file.text()
+          : await new Response(file).text();
+      const parsed = JSON.parse(raw) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { memories?: unknown }).memories)
+          ? (parsed as { memories: unknown[] }).memories
+          : null;
+      if (!list) {
+        onNotify("Invalid memories JSON: expected an array or { memories: [...] }.", "error");
+        return;
+      }
+      const now = new Date().toISOString();
+      let imported = 0;
+      for (const entry of list) {
+        if (!entry || typeof entry !== "object") continue;
+        const rec = entry as Record<string, unknown>;
+        const content = typeof rec.content === "string" ? rec.content.trim() : "";
+        if (!content) continue;
+        const item: MemoryItemRecord = {
+          id: typeof rec.id === "string" ? rec.id.trim() : "",
+          category:
+            typeof rec.category === "string" && rec.category.trim()
+              ? rec.category.trim()
+              : "Preferences",
+          content,
+          enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
+          pinned: typeof rec.pinned === "boolean" ? rec.pinned : false,
+          created_at: typeof rec.created_at === "string" && rec.created_at ? rec.created_at : now,
+          updated_at: typeof rec.updated_at === "string" && rec.updated_at ? rec.updated_at : now,
+        };
+        await api.upsertMemory(item);
+        imported += 1;
+      }
+      await loadMemories();
+      if (imported === 0) {
+        onNotify("No valid memory items found in JSON file.", "info");
+      } else {
+        onNotify(`Imported ${imported} local memory item(s) from JSON.`, "success");
+      }
+    } catch (err) {
+      onNotify(`Memory import failed: ${formatError(err)}`, "error");
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const loadMemories = useCallback(async () => {
@@ -129,6 +183,23 @@ export const MemoryManager: React.FC<MemoryManagerProps> = ({ onNotify }) => {
             </p>
           </div>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => importInputRef.current?.click()}
+              aria-label="Import memories JSON"
+              title="Import local agent memories from a portable JSON file"
+            >
+              <Upload size={13} /> Import JSON
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              aria-label="Import memories JSON file"
+              style={{ display: "none" }}
+              onChange={(e) => void handleImportJson(e)}
+            />
             <button
               type="button"
               className="btn btn-sm"

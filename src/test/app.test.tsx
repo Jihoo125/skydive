@@ -2694,4 +2694,73 @@ describe("Open Skydive Frontend", () => {
     expect(cpList.textContent).toContain("$0.0060");
     expect(cpList.textContent).toContain("Archived draft.txt with backup");
   });
+
+  it("supports v0.6.9 1-click JSON import in MemoryManager", async () => {
+    const now = new Date().toISOString();
+    const stored: Array<{
+      id: string;
+      category: string;
+      content: string;
+      enabled: boolean;
+      pinned: boolean;
+      created_at: string;
+      updated_at: string;
+    }> = [];
+    mockedInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_memories") return [...stored];
+      if (cmd === "upsert_memory") {
+        const payload = (args as { memory: (typeof stored)[number] }).memory;
+        stored.push({ ...payload, id: payload.id || `mem-${stored.length + 1}` });
+        return stored[stored.length - 1];
+      }
+      return undefined;
+    });
+
+    const { MemoryManager } = await import("@/components/MemoryManager");
+    const onNotify = vi.fn();
+    render(<MemoryManager onNotify={onNotify} />);
+
+    expect(screen.getByRole("button", { name: /Import memories JSON/i })).toBeInTheDocument();
+    const input = screen.getByLabelText("Import memories JSON file") as HTMLInputElement;
+    const jsonText = JSON.stringify({
+      schema_version: 1,
+      memories: [
+        {
+          id: "mem-imp-1",
+          category: "Paths",
+          content: "Repos live in A:\\skydv",
+          enabled: true,
+          pinned: true,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          content: "Use concise diffs",
+          category: "Preferences",
+        },
+      ],
+    });
+    const file = new File([jsonText], "memories.json", { type: "application/json" });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "upsert_memory",
+        expect.objectContaining({
+          memory: expect.objectContaining({ content: "Repos live in A:\\skydv", pinned: true }),
+        })
+      );
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "upsert_memory",
+        expect.objectContaining({
+          memory: expect.objectContaining({ content: "Use concise diffs" }),
+        })
+      );
+      expect(onNotify).toHaveBeenCalledWith(
+        "Imported 2 local memory item(s) from JSON.",
+        "success"
+      );
+    });
+    expect(await screen.findByText("Repos live in A:\\skydv")).toBeInTheDocument();
+  });
 });
