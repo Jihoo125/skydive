@@ -47,7 +47,9 @@ pub struct CliPathStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Help,
-    Version,
+    Version {
+        as_json: bool,
+    },
     Doctor {
         as_json: bool,
         as_markdown: bool,
@@ -664,7 +666,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     let first = args[0].as_str();
     match first {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
-        "-V" | "--version" | "version" => Ok(CliCommand::Version),
+        "-V" | "--version" | "version" => {
+            let as_json = args[1..].iter().any(|a| a == "--json");
+            Ok(CliCommand::Version { as_json })
+        }
         "doctor" => {
             let mut as_json = false;
             let mut as_markdown = false;
@@ -2586,8 +2591,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --markdown --title --process --hwnd --help --version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -2600,13 +2605,22 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
     fi
     case "${{COMP_WORDS[1]}}" in
         endpoints)
-            COMPREPLY=( $(compgen -W "list add default delete test scan export import --import --json --out" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add default delete test scan export import pricing models duplicate header --import --json --out --input --output --clear --remove" -- "$cur") )
             ;;
         workflows)
-            COMPREPLY=( $(compgen -W "list add delete export import run --var --dry-run --json --dangerously-skip-permissions --out" -- "$cur") )
+            COMPREPLY=( $(compgen -W "list add delete export import show seed run --var --dry-run --json --dangerously-skip-permissions --out" -- "$cur") )
             ;;
         permissions)
             COMPREPLY=( $(compgen -W "show set profile strict balanced power allow_app_launch allow_shell_commands allow_filesystem_read allow_filesystem_write --json" -- "$cur") )
+            ;;
+        config)
+            COMPREPLY=( $(compgen -W "show set roots list add remove clear --json" -- "$cur") )
+            ;;
+        fs)
+            COMPREPLY=( $(compgen -W "list read find search info --pattern --ext --max --max-bytes" -- "$cur") )
+            ;;
+        logs)
+            COMPREPLY=( $(compgen -W "clear --level --limit --json" -- "$cur") )
             ;;
         settings)
             COMPREPLY=( $(compgen -W "export import --out" -- "$cur") )
@@ -2618,7 +2632,7 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "list add search delete pin unpin enable disable --category" -- "$cur") )
             ;;
         history)
-            COMPREPLY=( $(compgen -W "show delete prune clear latest --limit --keep --yes --json --markdown" -- "$cur") )
+            COMPREPLY=( $(compgen -W "show delete prune clear search export latest --limit --keep --yes --format --status --out --json --markdown" -- "$cur") )
             ;;
         windows)
             COMPREPLY=( $(compgen -W "list focus action maximize minimize restore snap_left snap_right close --title --process --hwnd --json" -- "$cur") )
@@ -2661,15 +2675,18 @@ complete -c skydive -f
 for cmd in {cmds}
     complete -c skydive -n "__fish_use_subcommand" -a "$cmd"
 end
-complete -c skydive -n "__fish_seen_subcommand_from run chat batch workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
-complete -c skydive -n "__fish_seen_subcommand_from run chat batch workflows" -l dry-run -d "Simulate without OS input"
-complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints monitors windows vault update-check" -l json -d "Emit machine-readable JSON"
-complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan export import"
-complete -c skydive -n "__fish_seen_subcommand_from workflows" -a "list add delete export import run"
+complete -c skydive -n "__fish_seen_subcommand_from run chat watch batch workflows" -l dangerously-skip-permissions -d "Unlock all execution permissions for this run only"
+complete -c skydive -n "__fish_seen_subcommand_from run chat watch batch workflows" -l dry-run -d "Simulate without OS input"
+complete -c skydive -n "__fish_seen_subcommand_from run workflows history doctor stats observe endpoints monitors windows vault config logs version update-check" -l json -d "Emit machine-readable JSON"
+complete -c skydive -n "__fish_seen_subcommand_from endpoints" -a "list add default delete test scan export import pricing models duplicate header"
+complete -c skydive -n "__fish_seen_subcommand_from workflows" -a "list add delete export import show seed run"
+complete -c skydive -n "__fish_seen_subcommand_from config" -a "show set roots"
+complete -c skydive -n "__fish_seen_subcommand_from fs" -a "list read find search info"
+complete -c skydive -n "__fish_seen_subcommand_from logs" -a "clear"
 complete -c skydive -n "__fish_seen_subcommand_from settings" -a "export import"
 complete -c skydive -n "__fish_seen_subcommand_from vault" -a "list add delete"
 complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search delete pin unpin enable disable"
-complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear"
+complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -3912,8 +3929,20 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("{}", cli_usage());
             return Ok(0);
         }
-        CliCommand::Version => {
-            println!("open-skydive-cli {}", env!("CARGO_PKG_VERSION"));
+        CliCommand::Version { as_json } => {
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "name": "open-skydive-cli",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "os": std::env::consts::OS,
+                        "arch": std::env::consts::ARCH,
+                    }))?
+                );
+            } else {
+                println!("open-skydive-cli {}", env!("CARGO_PKG_VERSION"));
+            }
             return Ok(0);
         }
         CliCommand::Fortune { plain } => {
@@ -5876,7 +5905,10 @@ mod tests {
     #[test]
     fn parses_cli_subcommands_and_flags() {
         assert_eq!(parse_cli_args(&[]), Ok(CliCommand::Help));
-        assert_eq!(parse_cli_args(&["--version".into()]), Ok(CliCommand::Version));
+        assert_eq!(
+            parse_cli_args(&["--version".into()]),
+            Ok(CliCommand::Version { as_json: false })
+        );
         assert_eq!(
             parse_cli_args(&["doctor".into()]),
             Ok(CliCommand::Doctor {
@@ -6944,6 +6976,25 @@ mod tests {
                 "missing seeded workflow '{}'",
                 starter.name
             );
+        }
+    }
+
+    #[test]
+    fn parses_v059_version_json_and_all_shell_completions_sync() {
+        assert_eq!(
+            parse_cli_args(&["version".into(), "--json".into()]),
+            Ok(CliCommand::Version { as_json: true })
+        );
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let script = generate_shell_completions(shell).unwrap();
+            for cmd in ["watch", "fs", "logs", "config"] {
+                assert!(
+                    script.contains(cmd),
+                    "shell '{}' completion missing '{}'",
+                    shell,
+                    cmd
+                );
+            }
         }
     }
 }
