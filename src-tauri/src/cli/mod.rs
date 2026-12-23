@@ -155,6 +155,11 @@ pub enum CliCommand {
     WorkflowsImport {
         file_path: String,
     },
+    WorkflowsShow {
+        name_or_id: String,
+        as_json: bool,
+    },
+    WorkflowsSeed,
     WorkflowsRun {
         name_or_id: String,
         vars: HashMap<String, String>,
@@ -444,6 +449,9 @@ COMMANDS:
   workflows delete <name|id>       Delete a saved workflow by name or ID prefix
   workflows export [--out <file>]  Export all workflows as portable JSON
   workflows import <file.json>     Import workflows from a JSON file
+  workflows show <name|id> [--json]
+                                   Inspect a saved workflow's full prompt & {{variables}}
+  workflows seed                   Add curated starter workflows idempotently to SQLite
   workflows run <name|id>          Run a saved workflow with optional {{var}} substitution
       --var key=value              Provide template variable (repeatable)
       --endpoint <id>              Override endpoint for this run
@@ -523,6 +531,103 @@ fn parse_protocol_flag(raw: &str) -> Result<ApiProtocol, String> {
             other
         )),
     }
+}
+
+/// Extracts unique `{{variable}}` names declared inside a workflow prompt template.
+pub fn extract_workflow_template_vars(template: &str) -> Vec<String> {
+    let re = regex::Regex::new(r"\{\{\s*([a-zA-Z0-9_.\-]+)\s*\}\}").expect("valid var regex");
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for caps in re.captures_iter(template) {
+        if let Some(m) = caps.get(1) {
+            let k = m.as_str().to_string();
+            if seen.insert(k.clone()) {
+                out.push(k);
+            }
+        }
+    }
+    out
+}
+
+/// Returns curated starter workflows suitable for immediate desktop productivity.
+pub fn builtin_starter_workflows() -> Vec<WorkflowRecord> {
+    let now = Utc::now();
+    let specs = [
+        (
+            "Summarize Active Window",
+            "Productivity",
+            "Read and summarize key information visible in the active window without clicking.",
+            "Observe the active window and give me a concise bullet-point summary of the key information, status, and any action items shown on screen.",
+            true,
+        ),
+        (
+            "Organize Folder by File Type",
+            "Workspace",
+            "Discover files in an allowed folder and group them cleanly into subfolders by extension.",
+            "Inspect {{folder}} using find_files, propose a clean subfolder grouping by file type (Documents, Images, Archives, Code), create directories, and move files using move_or_rename_path.",
+            true,
+        ),
+        (
+            "Research Topic in Browser",
+            "Web",
+            "Open the default browser and search for a topic.",
+            "Open the web browser, search for {{topic}}, open the most authoritative documentation page, and summarize the top 5 takeaways.",
+            false,
+        ),
+        (
+            "Inspect Workspace TODOs",
+            "Development",
+            "Scan a local project folder for TODO and FIXME annotations.",
+            "Use search_in_files on {{folder}} to find all TODO and FIXME markers, then present them grouped by file path.",
+            false,
+        ),
+        (
+            "Tile Two Windows Side by Side",
+            "Windowing",
+            "Snap two open windows neatly into left and right screen halves.",
+            "Snap the window matching {{left_app}} to the left half using window_action snap_left and snap {{right_app}} to the right half using snap_right.",
+            false,
+        ),
+        (
+            "Extract Screen Table to Markdown",
+            "Productivity",
+            "Transcribe visible tabular data into a clean Markdown table.",
+            "Read the table or structured list currently visible in the active window and output it as a clean GitHub-Flavored Markdown table.",
+            false,
+        ),
+    ];
+    specs
+        .into_iter()
+        .map(|(name, category, description, instruction, pinned)| WorkflowRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.into(),
+            description: description.into(),
+            instruction: instruction.into(),
+            category: category.into(),
+            endpoint_id: None,
+            pinned,
+            run_count: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .collect()
+}
+
+/// Inserts starter workflows into SQLite without duplicating existing workflow names.
+pub fn seed_starter_workflows(db: &Database) -> AppResult<usize> {
+    let existing_names: HashSet<String> = db
+        .list_workflows()?
+        .into_iter()
+        .map(|w| w.name.to_ascii_lowercase())
+        .collect();
+    let mut added = 0usize;
+    for wf in builtin_starter_workflows() {
+        if !existing_names.contains(&wf.name.to_ascii_lowercase()) {
+            db.upsert_workflow(&wf)?;
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 /// Replaces `{{var_name}}` placeholders in a workflow template.
@@ -1172,6 +1277,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         .ok_or_else(|| "Usage: skydive workflows import <file.json>".to_string())?;
                     Ok(CliCommand::WorkflowsImport { file_path: fp })
                 }
+                "show" | "inspect" | "get" => {
+                    let mut as_json = false;
+                    let mut parts = Vec::new();
+                    for a in &args[2..] {
+                        if a == "--json" {
+                            as_json = true;
+                        } else {
+                            parts.push(a.clone());
+                        }
+                    }
+                    let target = parts.join(" ").trim().to_string();
+                    if target.is_empty() {
+                        return Err("Usage: skydive workflows show <name-or-id> [--json]".into());
+                    }
+                    Ok(CliCommand::WorkflowsShow {
+                        name_or_id: target,
+                        as_json,
+                    })
+                }
+                "seed" | "init" | "starters" => Ok(CliCommand::WorkflowsSeed),
                 "run" => {
                     let mut name_parts = Vec::new();
                     let mut vars = HashMap::new();
@@ -4812,6 +4937,54 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             println!("Imported {} workflow(s) from '{}'.", imported, file_path);
             Ok(0)
         }
+        CliCommand::WorkflowsShow {
+            name_or_id,
+            as_json,
+        } => {
+            let wfs = db.list_workflows()?;
+            let q = name_or_id.trim().to_ascii_lowercase();
+            let wf = wfs
+                .into_iter()
+                .find(|w| {
+                    w.id.to_ascii_lowercase() == q
+                        || w.id.to_ascii_lowercase().starts_with(&q)
+                        || w.name.to_ascii_lowercase() == q
+                })
+                .ok_or_else(|| {
+                    AppError::InvalidInput(format!("No workflow found matching '{}'", name_or_id))
+                })?;
+            let vars = extract_workflow_template_vars(&wf.instruction);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "workflow": wf,
+                        "template_variables": vars,
+                    }))?
+                );
+            } else {
+                println!("Name        : {}", wf.name);
+                println!("ID          : {}", wf.id);
+                println!("Category    : {} (pinned={}, runs={})", wf.category, wf.pinned, wf.run_count);
+                if !wf.description.is_empty() {
+                    println!("Description : {}", wf.description);
+                }
+                println!(
+                    "Variables   : {}",
+                    if vars.is_empty() { "none".into() } else { vars.join(", ") }
+                );
+                println!("Instruction :\n  {}", wf.instruction);
+            }
+            Ok(0)
+        }
+        CliCommand::WorkflowsSeed => {
+            let added = seed_starter_workflows(&db)?;
+            println!(
+                "Added {} curated starter workflow(s) to SQLite (existing names skipped).",
+                added
+            );
+            Ok(0)
+        }
         CliCommand::WorkflowsRun {
             name_or_id,
             vars,
@@ -6733,5 +6906,44 @@ mod tests {
         assert_eq!(cfg.agent.max_cost_usd_per_task, None);
         assert!(apply_config_setting(&mut cfg, "theme", "neon_rainbow").is_err());
         assert!(apply_config_setting(&mut cfg, "unknown_key", "1").is_err());
+    }
+
+    #[test]
+    fn parses_v058_workflows_show_and_idempotent_seeder() {
+        assert_eq!(
+            parse_cli_args(&[
+                "workflows".into(),
+                "show".into(),
+                "Summarize".into(),
+                "Active".into(),
+                "--json".into()
+            ]),
+            Ok(CliCommand::WorkflowsShow {
+                name_or_id: "Summarize Active".into(),
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["workflows".into(), "seed".into()]),
+            Ok(CliCommand::WorkflowsSeed)
+        );
+        assert_eq!(
+            extract_workflow_template_vars("Snap {{left_app}} and {{ right_app }} then {{left_app}}"),
+            vec!["left_app".to_string(), "right_app".to_string()]
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let first = seed_starter_workflows(&db).unwrap();
+        assert!(first > 0, "expected starter workflows to be added");
+        let second = seed_starter_workflows(&db).unwrap();
+        assert_eq!(second, 0, "seeder must be idempotent");
+        let all = db.list_workflows().unwrap();
+        for starter in builtin_starter_workflows() {
+            assert!(
+                all.iter().any(|w| w.name.eq_ignore_ascii_case(&starter.name)),
+                "missing seeded workflow '{}'",
+                starter.name
+            );
+        }
     }
 }

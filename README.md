@@ -104,6 +104,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **CLI Remote Model Discovery, Endpoint Cloning & Custom Headers (v0.5.5)**: Added `skydive endpoints models [id] [--json]`, `endpoints duplicate <id>` (securely cloning OS credentials without exposing secrets), and `endpoints header <id> <name> <value> | --remove <name>`.
   - **CLI History Search & Portable CSV / Markdown / JSON Export (v0.5.6)**: Added `skydive history search "<query>" [--status <st>]` and `skydive history export [--format csv|json|markdown] [--out <file>]` with RFC-4180 CSV escaping and formula-injection neutralization.
   - **CLI Config Manager & Allowed Folder Roots Control (v0.5.7)**: Added `skydive config show [--json]`, `config set <key> <value>` (steps, token/USD caps, theme, dry-run, custom instructions), and `config roots list|add|remove|clear` for terminal-first workspace sandboxing.
+  - **CLI Workflow Inspector & Curated Starter Seeder (v0.5.8)**: Added `skydive workflows show <name|id> [--json]` (extracting declared `{{variables}}`) and idempotent `skydive workflows seed` to populate 6 ready-to-run desktop productivity workflows.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
