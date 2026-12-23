@@ -27,6 +27,8 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "search_in_files", "path": "C:\\Users\\Me\\Projects", "query": "handleSubmit", "max_results": 30, "description": "Search plain-text files recursively (read-only, secret-redacted)" },
     { "type": "find_files", "path": "C:\\Users\\Me\\Downloads", "pattern": "*.pdf", "extension": "pdf", "max_results": 50, "description": "Find files recursively by glob pattern or extension (read-only)" },
     { "type": "file_info", "path": "C:\\Users\\Me\\Documents\\report.md", "description": "Inspect file/folder metadata, byte size, modified time, and line count (read-only)" },
+    { "type": "file_checksum", "path": "C:\\Users\\Me\\Documents\\report.md", "description": "Compute SHA-256 checksum of a file (read-only)" },
+    { "type": "file_diff", "path_a": "C:\\Users\\Me\\Documents\\v1.txt", "path_b": "C:\\Users\\Me\\Documents\\v2.txt", "description": "Compare line-by-line differences between two plain-text files (read-only, secret-redacted)" },
     { "type": "write_text_file", "path": "C:\\Users\\Me\\Projects\\hello.py", "content": "print('hello')\n", "overwrite": false, "description": "Create or update a UTF-8 text file inside configured Allowed Folder Roots (approval-gated)" },
     { "type": "append_text_file", "path": "C:\\Users\\Me\\Projects\\notes.md", "content": "- Added entry\n", "description": "Append UTF-8 text to a file inside Allowed Folder Roots (approval-gated)" },
     { "type": "create_directory", "path": "C:\\Users\\Me\\Projects\\src\\utils", "description": "Create folder inside Allowed Folder Roots (approval-gated)" },

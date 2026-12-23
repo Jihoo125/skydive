@@ -232,6 +232,8 @@ pub fn assess_action_full(
             | ResolvedAction::SearchInFiles { .. }
             | ResolvedAction::FindFiles { .. }
             | ResolvedAction::FileInfo { .. }
+            | ResolvedAction::FileChecksum { .. }
+            | ResolvedAction::FileDiff { .. }
     ) {
         if !obs_perms.allow_filesystem_read {
             return SafetyAssessment {
@@ -485,7 +487,9 @@ pub fn assess_action_full(
         | ResolvedAction::ReadTextFile { .. }
         | ResolvedAction::SearchInFiles { .. }
         | ResolvedAction::FindFiles { .. }
-        | ResolvedAction::FileInfo { .. } => {}
+        | ResolvedAction::FileInfo { .. }
+        | ResolvedAction::FileChecksum { .. }
+        | ResolvedAction::FileDiff { .. } => {}
     }
 
     if !permitted {

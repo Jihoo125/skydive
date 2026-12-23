@@ -14,9 +14,9 @@ use crate::models::{
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
 use crate::perception::fs_tools::{
     create_file_backup_snapshot, default_backups_dir, safe_append_text_file,
-    safe_archive_delete_file, safe_copy_file, safe_create_directory, safe_file_info,
-    safe_find_files, safe_list_directory, safe_move_or_rename_path, safe_read_text_file,
-    safe_search_in_files, safe_write_text_file,
+    safe_archive_delete_file, safe_copy_file, safe_create_directory, safe_file_checksum,
+    safe_file_diff, safe_file_info, safe_find_files, safe_list_directory,
+    safe_move_or_rename_path, safe_read_text_file, safe_search_in_files, safe_write_text_file,
 };
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
@@ -2003,6 +2003,49 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_read_only_denied".into(),
                                         detail: format!("File metadata check failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::FileChecksum { path, .. } => {
+                                let target = path.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_file_checksum(&target, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(digest)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: digest,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("File checksum failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::FileDiff { path_a, path_b, .. } => {
+                                let a = path_a.clone();
+                                let b = path_b.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    safe_file_diff(&a, &b, &roots)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(diff)) => ActionExecutionReport {
+                                        method: "fs_read_only".into(),
+                                        detail: diff,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_read_only_denied".into(),
+                                        detail: format!("File diff failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),

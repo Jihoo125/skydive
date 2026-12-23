@@ -110,6 +110,15 @@ pub enum ResolvedAction {
         path: String,
         label: String,
     },
+    FileChecksum {
+        path: String,
+        label: String,
+    },
+    FileDiff {
+        path_a: String,
+        path_b: String,
+        label: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -202,6 +211,8 @@ impl ResolvedAction {
             | ResolvedAction::SearchInFiles { label, .. }
             | ResolvedAction::FindFiles { label, .. }
             | ResolvedAction::FileInfo { label, .. }
+            | ResolvedAction::FileChecksum { label, .. }
+            | ResolvedAction::FileDiff { label, .. }
             | ResolvedAction::WriteTextFile { label, .. }
             | ResolvedAction::AppendTextFile { label, .. }
             | ResolvedAction::CreateDirectory { label, .. }
@@ -501,6 +512,29 @@ pub fn resolve_proposed_action(
             }
             Ok(ResolvedAction::FileInfo {
                 path: path.trim().to_string(),
+                label,
+            })
+        }
+        ProposedAction::FileChecksum { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "file_checksum requires a non-empty path".into(),
+                ));
+            }
+            Ok(ResolvedAction::FileChecksum {
+                path: path.trim().to_string(),
+                label,
+            })
+        }
+        ProposedAction::FileDiff { path_a, path_b, .. } => {
+            if path_a.trim().is_empty() || path_b.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "file_diff requires non-empty path_a and path_b".into(),
+                ));
+            }
+            Ok(ResolvedAction::FileDiff {
+                path_a: path_a.trim().to_string(),
+                path_b: path_b.trim().to_string(),
                 label,
             })
         }
@@ -1011,6 +1045,33 @@ impl InteractionBackend for Win32InteractionBackend {
                 let target = path.clone();
                 let msg = tokio::task::spawn_blocking(move || {
                     crate::perception::fs_tools::safe_file_info(&target, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::FileChecksum { path, .. } => {
+                let target = path.clone();
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_file_checksum(&target, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_read_only".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::FileDiff { path_a, path_b, .. } => {
+                let a = path_a.clone();
+                let b = path_b.clone();
+                let msg = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_file_diff(&a, &b, &[])
                 })
                 .await
                 .map_err(|e| AppError::Perception(e.to_string()))??;

@@ -119,6 +119,17 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    FileChecksum {
+        path: String,
+        #[serde(default)]
+        description: String,
+    },
+    FileDiff {
+        path_a: String,
+        path_b: String,
+        #[serde(default)]
+        description: String,
+    },
     WriteTextFile {
         path: String,
         content: String,
@@ -437,6 +448,24 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Inspect metadata for '{}'", path)
+                }
+            }
+            ProposedAction::FileChecksum { path, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Compute SHA-256 for '{}'", path)
+                }
+            }
+            ProposedAction::FileDiff {
+                path_a,
+                path_b,
+                description,
+            } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Diff '{}' vs '{}'", path_a, path_b)
                 }
             }
             ProposedAction::CopyFile {

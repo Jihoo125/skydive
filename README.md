@@ -114,6 +114,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **Reversible Workspace File Removal (`archive_delete_file`)**: High-risk approval-gated workspace file deletion strictly confined to Allowed Folder Roots that **always** commits a recoverable backup snapshot before removing the file, rejecting symlinks, directories, `..` traversal, and sensitive files (`.env`/`.ssh`/keys).
     - **Structured Per-Step Task Checkpoints (`task_checkpoints`)**: Automatically persists step-by-step checkpoints (step #, active window, reasoning summary, action count, cumulative tokens, and estimated USD spend) in SQLite — inspectable right inside **Activity Panel → History** or via `skydive history checkpoints <id|latest> [--json]`.
   - **Sandboxed File Diff & Streaming SHA-256 Checksum Primitives (v0.6.1)**: Added pure-Rust FIPS 180-4 streaming `safe_file_checksum`, secret-redacted `safe_file_diff`, and `safe_diff_backup_against_current` in `fs_tools`.
+  - **Read-Only `file_diff` & `file_checksum` Agent Actions (v0.6.2)**: Wired both integrity and line-diff inspection tools end-to-end across prompts, parser, interaction, safety (`allow_filesystem_read`), and the agent loop.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
