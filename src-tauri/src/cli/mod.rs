@@ -94,6 +94,19 @@ pub enum CliCommand {
         output_per_1m: Option<f64>,
         clear: bool,
     },
+    EndpointsModels {
+        endpoint_id: Option<String>,
+        as_json: bool,
+    },
+    EndpointsDuplicate {
+        endpoint_id: String,
+    },
+    EndpointsHeader {
+        endpoint_id: String,
+        name: String,
+        value: Option<String>,
+        remove: bool,
+    },
     SettingsExport {
         out_path: Option<String>,
     },
@@ -389,6 +402,10 @@ COMMANDS:
   endpoints import <file.json>     Import endpoints from a redacted JSON bundle
   endpoints pricing <id> --input <$/1M> --output <$/1M> | --clear
                                    Configure per-1M token pricing for live USD spend estimation
+  endpoints models [id] [--json]   Fetch available remote /models IDs from an endpoint
+  endpoints duplicate <id>         Clone an endpoint configuration (and securely clone its OS key)
+  endpoints header <id> <k> <v> | --remove <k>
+                                   Add, update, or remove a custom HTTP header on an endpoint
   settings export [--out <file>]   Export redacted app settings backup JSON (zero secrets)
   settings import <file.json>      Restore app settings from a JSON backup file
   vault list [--json]              List encrypted credential vault entries (secrets never printed)
@@ -679,6 +696,63 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         input_per_1m,
                         output_per_1m,
                         clear,
+                    })
+                }
+                "models" | "fetch-models" => {
+                    let mut endpoint_id = None;
+                    let mut as_json = false;
+                    for a in &args[2..] {
+                        if a == "--json" {
+                            as_json = true;
+                        } else if !a.starts_with('-') && endpoint_id.is_none() {
+                            endpoint_id = Some(a.clone());
+                        } else {
+                            return Err(format!("Unknown 'endpoints models' option '{}'", a));
+                        }
+                    }
+                    Ok(CliCommand::EndpointsModels {
+                        endpoint_id,
+                        as_json,
+                    })
+                }
+                "duplicate" | "dup" | "clone" => {
+                    let id = args.get(2).cloned().ok_or_else(|| {
+                        "Usage: skydive endpoints duplicate <endpoint_id>".to_string()
+                    })?;
+                    Ok(CliCommand::EndpointsDuplicate { endpoint_id: id })
+                }
+                "header" | "headers" => {
+                    let endpoint_id = args.get(2).cloned().ok_or_else(|| {
+                        "Usage: skydive endpoints header <id> <name> <value> | --remove <name>"
+                            .to_string()
+                    })?;
+                    if matches!(args.get(3).map(String::as_str), Some("--remove" | "--rm" | "remove"))
+                    {
+                        let name = args.get(4).cloned().ok_or_else(|| {
+                            "Usage: skydive endpoints header <id> --remove <header_name>".to_string()
+                        })?;
+                        return Ok(CliCommand::EndpointsHeader {
+                            endpoint_id,
+                            name,
+                            value: None,
+                            remove: true,
+                        });
+                    }
+                    let name = args.get(3).cloned().ok_or_else(|| {
+                        "Usage: skydive endpoints header <id> <name> <value>".to_string()
+                    })?;
+                    let value = args[4..].join(" ");
+                    if value.is_empty() {
+                        return Err(
+                            "Usage: skydive endpoints header <id> <name> <value> | --remove <name>"
+                                .into(),
+                        );
+                    }
+                    Ok(CliCommand::EndpointsHeader {
+                        endpoint_id,
+                        name,
+                        value: Some(value),
+                        remove: false,
                     })
                 }
                 "default" | "use" => {
@@ -4012,6 +4086,81 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             );
             Ok(0)
         }
+        CliCommand::EndpointsModels {
+            endpoint_id,
+            as_json,
+        } => {
+            let ep = match endpoint_id.as_deref() {
+                Some(id) => endpoints.get_endpoint(id)?,
+                None => endpoints
+                    .get_default_endpoint()?
+                    .ok_or_else(|| AppError::Config("No AI endpoint configured yet.".into()))?,
+            };
+            let models = endpoints
+                .fetch_remote_models(&ep.id, &CancellationToken::new())
+                .await?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "endpoint_id": ep.id,
+                        "display_name": ep.display_name,
+                        "models": models,
+                    }))?
+                );
+            } else if models.is_empty() {
+                println!("No models returned by '{}'.", ep.display_name);
+            } else {
+                println!("Remote models for '{}' ({}):", ep.display_name, models.len());
+                for m in models {
+                    println!("  - {}", m);
+                }
+            }
+            Ok(0)
+        }
+        CliCommand::EndpointsDuplicate { endpoint_id } => {
+            let copy = endpoints.duplicate_endpoint(&endpoint_id)?;
+            println!(
+                "Duplicated endpoint as '{}' (id={}, key={}).",
+                copy.display_name,
+                copy.id,
+                if copy.has_api_key { "cloned securely" } else { "none" }
+            );
+            Ok(0)
+        }
+        CliCommand::EndpointsHeader {
+            endpoint_id,
+            name,
+            value,
+            remove,
+        } => {
+            let mut ep = endpoints.get_endpoint(&endpoint_id)?;
+            let clean_name = name.trim().to_string();
+            if remove {
+                let existed = ep.custom_headers.remove(&clean_name).is_some();
+                endpoints.upsert_endpoint(EndpointUpsertRequest {
+                    config: ep,
+                    api_key: None,
+                })?;
+                if existed {
+                    println!("Removed custom header '{}' from endpoint '{}'.", clean_name, endpoint_id);
+                } else {
+                    println!("Header '{}' was not set on endpoint '{}'.", clean_name, endpoint_id);
+                }
+            } else {
+                let val = value.unwrap_or_default();
+                ep.custom_headers.insert(clean_name.clone(), val);
+                endpoints.upsert_endpoint(EndpointUpsertRequest {
+                    config: ep,
+                    api_key: None,
+                })?;
+                println!(
+                    "Saved custom header '{}' on endpoint '{}' (value hidden for safety).",
+                    clean_name, endpoint_id
+                );
+            }
+            Ok(0)
+        }
         CliCommand::SettingsExport { out_path } => {
             let settings = db.load_settings()?;
             let payload = export_redacted_settings_json(&settings)?;
@@ -5914,5 +6063,52 @@ mod tests {
         assert_eq!(errs.len(), 2);
         assert!(!errs[0].contains("sk-proj-supersecret1234567890"));
         assert_eq!(filter_diagnostic_log_lines(sample, Some("error"), 1).len(), 1);
+    }
+
+    #[test]
+    fn parses_v055_endpoint_models_duplicate_and_header_commands() {
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "models".into(), "ep-7".into(), "--json".into()]),
+            Ok(CliCommand::EndpointsModels {
+                endpoint_id: Some("ep-7".into()),
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "duplicate".into(), "ep-7".into()]),
+            Ok(CliCommand::EndpointsDuplicate {
+                endpoint_id: "ep-7".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "endpoints".into(),
+                "header".into(),
+                "ep-7".into(),
+                "X-Org-Id".into(),
+                "org_123".into()
+            ]),
+            Ok(CliCommand::EndpointsHeader {
+                endpoint_id: "ep-7".into(),
+                name: "X-Org-Id".into(),
+                value: Some("org_123".into()),
+                remove: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "endpoints".into(),
+                "header".into(),
+                "ep-7".into(),
+                "--remove".into(),
+                "X-Org-Id".into()
+            ]),
+            Ok(CliCommand::EndpointsHeader {
+                endpoint_id: "ep-7".into(),
+                name: "X-Org-Id".into(),
+                value: None,
+                remove: true,
+            })
+        );
     }
 }
