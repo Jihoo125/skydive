@@ -13,28 +13,28 @@ describe("Discord Release Notifier", () => {
     expect(source).not.toMatch(/discord\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]{20,}/);
 
     const payload = buildDiscordPayload({
-      tag: "v0.5.0",
+      tag: "v0.5.12",
       repo: "Jihoo125/skydive",
     });
 
     expect(payload.content).toContain("@everyone");
-    expect(payload.content).toContain("v0.5.0");
+    expect(payload.content).toContain("v0.5.12");
     expect(payload.allowed_mentions.parse).toContain("everyone");
     expect(payload.embeds).toHaveLength(1);
 
     const embed = payload.embeds[0];
-    expect(embed.title).toContain("v0.5.0");
-    expect(embed.url).toBe("https://github.com/Jihoo125/skydive/releases/tag/v0.5.0");
-    expect(embed.description).toContain("v0.5.0");
+    expect(embed.title).toContain("v0.5.12");
+    expect(embed.url).toBe("https://github.com/Jihoo125/skydive/releases/tag/v0.5.12");
+    expect(embed.description).toContain("v0.5.12");
 
     const fieldsText = embed.fields.map((f) => `${f.name}\n${f.value}`).join("\n");
-    expect(fieldsText).toContain("Open-Skydive_0.5.0_x64-setup.exe");
-    expect(fieldsText).toContain("Open-Skydive_0.5.0_x64_en-US.msi");
-    expect(fieldsText).toContain("skydive-0.5.0-windows-x64.exe");
-    expect(fieldsText).toContain("open-skydive_0.5.0_amd64.deb");
-    expect(fieldsText).toContain("open-skydive-0.5.0-1.x86_64.rpm");
-    expect(fieldsText).toContain("Open-Skydive_0.5.0_amd64.AppImage");
-    expect(fieldsText).toContain("skydive-0.5.0-linux-x64");
+    expect(fieldsText).toContain("Open-Skydive_0.5.12_x64-setup.exe");
+    expect(fieldsText).toContain("Open-Skydive_0.5.12_x64_en-US.msi");
+    expect(fieldsText).toContain("skydive-0.5.12-windows-x64.exe");
+    expect(fieldsText).toContain("open-skydive_0.5.12_amd64.deb");
+    expect(fieldsText).toContain("open-skydive-0.5.12-1.x86_64.rpm");
+    expect(fieldsText).toContain("Open-Skydive_0.5.12_amd64.AppImage");
+    expect(fieldsText).toContain("skydive-0.5.12-linux-x64");
     expect(fieldsText).toContain("SHA256SUMS.txt");
   });
 });
