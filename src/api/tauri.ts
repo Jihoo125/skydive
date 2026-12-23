@@ -12,12 +12,14 @@ import type {
   EndpointExportBundle,
   EndpointTestResult,
   EndpointUpsertRequest,
+  FileBackupRecord,
   MemoryItemRecord,
   MonitorInfo,
   OverlayUpdatePayload,
   SpeechSynthesisResult,
   StreamDeltaPayload,
   SystemDiagnostics,
+  TaskCheckpointRecord,
   TaskEventRecord,
   TaskSessionRecord,
   TranscriptionResult,
@@ -150,9 +152,17 @@ export const api = {
     invoke<TaskSessionRecord[]>("list_task_sessions", { limit }),
   listSessionEvents: (sessionId: string) =>
     invoke<TaskEventRecord[]>("list_session_events", { sessionId }),
+  listTaskCheckpoints: (sessionId: string) =>
+    invoke<TaskCheckpointRecord[]>("list_task_checkpoints", { sessionId }),
   deleteTaskSession: (sessionId: string) =>
     invoke<boolean>("delete_task_session", { sessionId }),
   clearTaskHistory: () => invoke<void>("clear_task_history"),
+  listFileBackups: (limit = 50) =>
+    invoke<FileBackupRecord[]>("list_file_backups", { limit }),
+  restoreFileBackup: (backupId: string) =>
+    invoke<string>("restore_file_backup", { backupId }),
+  deleteFileBackup: (backupId: string) =>
+    invoke<boolean>("delete_file_backup", { backupId }),
   listDiagnosticLogs: (limit = 200, level?: string) =>
     invoke<DiagnosticLogEntry[]>("list_diagnostic_logs", { limit, level }),
   clearDiagnosticLogs: () => invoke<void>("clear_diagnostic_logs"),

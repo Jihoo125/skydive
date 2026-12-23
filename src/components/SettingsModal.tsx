@@ -14,6 +14,7 @@ import {
   Mic,
   Palette,
   RefreshCw,
+  RotateCcw,
   Shield,
   Sliders,
   Terminal,
@@ -31,6 +32,7 @@ import type {
   AppSettings,
   DiagnosticLogEntry,
   EndpointConfig,
+  FileBackupRecord,
   MonitorInfo,
   SystemDiagnostics,
   UpdateCheckResult,
@@ -87,6 +89,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updatingCliPath, setUpdatingCliPath] = useState(false);
+  const [fileBackups, setFileBackups] = useState<FileBackupRecord[]>([]);
   const settingsImportRef = useRef<HTMLInputElement | null>(null);
 
   const handleToggleCliPath = async (install: boolean) => {
@@ -145,7 +148,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     void listMicrophones().then(setMics);
     void api.getSystemDiagnostics().then(setDiag).catch(() => {});
     void api.listDiagnosticLogs(250, logLevel).then(setLogs).catch(() => {});
+    void api
+      .listFileBackups(50)
+      .then((list) => {
+        if (Array.isArray(list)) setFileBackups(list);
+      })
+      .catch(() => {});
   }, [open, logLevel]);
+
+  const handleRestoreBackup = async (backupId: string) => {
+    try {
+      const msg = await api.restoreFileBackup(backupId);
+      const list = await api.listFileBackups(50).catch(() => []);
+      if (Array.isArray(list)) setFileBackups(list);
+      onNotify(msg || "Restored workspace file backup.", "success");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
+
+  const handleDeleteBackup = async (backupId: string) => {
+    try {
+      await api.deleteFileBackup(backupId);
+      setFileBackups((prev) => prev.filter((b) => b.id !== backupId));
+      onNotify("Deleted backup snapshot.", "info");
+    } catch (err) {
+      onNotify(formatError(err), "error");
+    }
+  };
 
   if (!open) return null;
 
@@ -1616,6 +1646,75 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button type="button" className="btn btn-danger btn-sm" onClick={handleClearHistory}>
                     <Trash2 size={13} /> Clear All Task History
                   </button>
+                </div>
+
+                <div
+                  className="section-card"
+                  style={{ marginTop: 10, padding: 12 }}
+                  aria-label="Workspace File Backups and Rollback"
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div>
+                      <div style={{ fontWeight: 650, fontSize: 13 }}>
+                        Workspace File Backups &amp; 1-Click Rollback ({fileBackups.length})
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        Automatic local snapshots captured before agent overwrites, appends, or archive-deletes.
+                      </div>
+                    </div>
+                  </div>
+                  {fileBackups.length === 0 ? (
+                    <div style={{ fontSize: 12, color: "var(--text-muted)", paddingTop: 6 }}>
+                      No workspace file backups recorded yet.
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                      {fileBackups.map((bak) => (
+                        <div
+                          key={bak.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "6px 8px",
+                            borderRadius: 6,
+                            background: "var(--bg-input)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, wordBreak: "break-all" }}>
+                              {bak.original_path}
+                            </div>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 11, color: "var(--text-muted)" }}>
+                              <span className="badge badge-neutral">{bak.operation}</span>
+                              <span>{bak.byte_size.toLocaleString()} B</span>
+                              {bak.restored && <span className="badge badge-success">Restored</span>}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              aria-label={`Restore backup ${bak.id}`}
+                              onClick={() => void handleRestoreBackup(bak.id)}
+                            >
+                              <RotateCcw size={12} /> Restore
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              aria-label={`Delete backup ${bak.id}`}
+                              onClick={() => void handleDeleteBackup(bak.id)}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

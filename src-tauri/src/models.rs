@@ -660,3 +660,31 @@ pub struct QueuedTaskItem {
     pub continue_context: bool,
     pub enqueued_at: DateTime<Utc>,
 }
+
+/// Local snapshot of a workspace file captured automatically before an agent overwrite,
+/// append, move-overwrite, or archive-delete so users can 1-click rollback changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileBackupRecord {
+    pub id: String,
+    pub session_id: Option<String>,
+    pub operation: String,
+    pub original_path: String,
+    pub backup_path: String,
+    pub byte_size: u64,
+    pub restored: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Structured per-step checkpoint persisted in SQLite for post-mortem inspection & auditing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskCheckpointRecord {
+    pub id: String,
+    pub session_id: String,
+    pub step_number: u32,
+    pub active_window: Option<String>,
+    pub reasoning_summary: String,
+    pub actions_count: u32,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub created_at: DateTime<Utc>,
+}

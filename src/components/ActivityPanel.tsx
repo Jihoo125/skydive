@@ -26,6 +26,7 @@ import {
 import type {
   AgentStateSnapshot,
   ApprovalDecision,
+  TaskCheckpointRecord,
   TaskEventRecord,
   TaskSessionRecord,
 } from "@/types";
@@ -50,6 +51,7 @@ interface ActivityPanelProps {
   onSelectHistorySession: (sessionId: string) => void;
   selectedHistoryId: string | null;
   historyEvents: TaskEventRecord[];
+  historyCheckpoints?: TaskCheckpointRecord[];
 }
 
 function formatTime(iso: string): string {
@@ -104,6 +106,7 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
   onSelectHistorySession,
   selectedHistoryId,
   historyEvents,
+  historyCheckpoints = [],
 }) => {
   const [tab, setTab] = useState<"live" | "history">("live");
   const [liveFilter, setLiveFilter] = useState<"all" | "actions" | "reasoning" | "alerts">("all");
@@ -876,6 +879,37 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
                   </div>
                   {s.summary && (
                     <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{s.summary}</div>
+                  )}
+                  {selectedHistoryId === s.id && historyCheckpoints.length > 0 && (
+                    <div
+                      data-testid="history-checkpoints-list"
+                      style={{
+                        marginTop: 6,
+                        padding: "6px 8px",
+                        borderRadius: 6,
+                        background: "var(--bg-input)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ fontWeight: 650, color: "var(--accent-hover)" }}>
+                        Step Checkpoints ({historyCheckpoints.length})
+                      </div>
+                      {historyCheckpoints.map((cp) => (
+                        <div key={cp.id} style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                          <span className="badge badge-neutral">Step {cp.step_number}</span>
+                          {cp.total_tokens > 0 && (
+                            <span className="badge badge-purple">{cp.total_tokens.toLocaleString()} tok</span>
+                          )}
+                          {cp.estimated_cost_usd > 0 && (
+                            <span className="badge badge-success">${cp.estimated_cost_usd.toFixed(4)}</span>
+                          )}
+                          <span style={{ color: "var(--text-secondary)" }}>{cp.reasoning_summary}</span>
+                        </div>
+                      ))}
+                    </div>
                   )}
                   {selectedHistoryId === s.id && historyEvents.length > 0 && (
                     <div className="event-list" style={{ marginTop: 6 }}>

@@ -445,6 +445,29 @@ export interface TaskEventRecord {
   timestamp: string;
 }
 
+export interface FileBackupRecord {
+  id: string;
+  session_id: string | null;
+  operation: string;
+  original_path: string;
+  backup_path: string;
+  byte_size: number;
+  restored: boolean;
+  created_at: string;
+}
+
+export interface TaskCheckpointRecord {
+  id: string;
+  session_id: string;
+  step_number: number;
+  active_window: string | null;
+  reasoning_summary: string;
+  actions_count: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  created_at: string;
+}
+
 export interface OverlayElementBox {
   id: string;
   label: string;

@@ -40,6 +40,7 @@ import type {
   DesktopObservation,
   EndpointConfig,
   OverlayUpdatePayload,
+  TaskCheckpointRecord,
   TaskEventRecord,
   TaskSessionRecord,
   WorkflowRecord,
@@ -173,6 +174,7 @@ export const App: React.FC = () => {
   const [sessions, setSessions] = useState<TaskSessionRecord[]>([]);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [historyEvents, setHistoryEvents] = useState<TaskEventRecord[]>([]);
+  const [historyCheckpoints, setHistoryCheckpoints] = useState<TaskCheckpointRecord[]>([]);
   const [capturing, setCapturing] = useState(false);
   const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [workflowsOpen, setWorkflowsOpen] = useState(false);
@@ -986,12 +988,17 @@ export const App: React.FC = () => {
     if (selectedHistoryId === sessionId) {
       setSelectedHistoryId(null);
       setHistoryEvents([]);
+      setHistoryCheckpoints([]);
       return;
     }
     setSelectedHistoryId(sessionId);
     try {
-      const evs = await api.listSessionEvents(sessionId);
+      const [evs, cps] = await Promise.all([
+        api.listSessionEvents(sessionId),
+        api.listTaskCheckpoints(sessionId).catch(() => []),
+      ]);
       setHistoryEvents(evs);
+      setHistoryCheckpoints(Array.isArray(cps) ? cps : []);
     } catch (err) {
       notify(formatError(err), "error");
     }
@@ -1679,6 +1686,7 @@ export const App: React.FC = () => {
               onSelectHistorySession={(sid) => void handleSelectHistory(sid)}
               selectedHistoryId={selectedHistoryId}
               historyEvents={historyEvents}
+              historyCheckpoints={historyCheckpoints}
             />
 
             <DesktopVisualizer

@@ -9,13 +9,14 @@ use crate::interaction::{
 use crate::logging::DiagnosticLogger;
 use crate::models::{
     estimate_token_cost_usd, AppSettings, CaptureSettings, ObservationPermissions, QueuedTaskItem,
-    SessionMetrics, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
+    SessionMetrics, TaskCheckpointRecord, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
 use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
 use crate::perception::fs_tools::{
-    safe_append_text_file, safe_copy_file, safe_create_directory, safe_file_info, safe_find_files,
-    safe_list_directory, safe_move_or_rename_path, safe_read_text_file, safe_search_in_files,
-    safe_write_text_file,
+    create_file_backup_snapshot, default_backups_dir, safe_append_text_file,
+    safe_archive_delete_file, safe_copy_file, safe_create_directory, safe_file_info,
+    safe_find_files, safe_list_directory, safe_move_or_rename_path, safe_read_text_file,
+    safe_search_in_files, safe_write_text_file,
 };
 use crate::perception::privacy_blur::is_sensitive_question;
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
@@ -322,6 +323,7 @@ pub struct TaskOrchestrator {
     active_run: Arc<Mutex<Option<ActiveRunControl>>>,
     task_queue: Arc<Mutex<VecDeque<QueuedTaskItem>>>,
     sink: Arc<Mutex<Option<Arc<dyn AgentEventSink>>>>,
+    backup_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
     logger: DiagnosticLogger,
     ripple_counter: Arc<AtomicU64>,
 }
@@ -359,9 +361,23 @@ impl TaskOrchestrator {
             active_run: Arc::new(Mutex::new(None)),
             task_queue: Arc::new(Mutex::new(VecDeque::new())),
             sink: Arc::new(Mutex::new(None)),
+            backup_dir: Arc::new(Mutex::new(None)),
             logger,
             ripple_counter: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    /// Overrides the directory used for automatic pre-mutation workspace file backup snapshots.
+    pub fn set_backup_dir(&self, dir: std::path::PathBuf) {
+        *self.backup_dir.lock().unwrap() = Some(dir);
+    }
+
+    fn resolved_backup_dir(&self) -> std::path::PathBuf {
+        self.backup_dir
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(default_backups_dir)
     }
 
     fn queued_tasks_snapshot(&self) -> Vec<QueuedTaskItem> {
@@ -1327,6 +1343,20 @@ impl TaskOrchestrator {
 
                 // Check completion or blocked status
                 if plan.goal_status == GoalStatus::Completed && plan.actions.is_empty() {
+                    if save_history {
+                        let m = self.current_state().metrics;
+                        let _ = self.db.append_task_checkpoint(&TaskCheckpointRecord {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            session_id: session_id.clone(),
+                            step_number: step,
+                            active_window: obs.active_window.as_ref().map(|w| w.title.clone()),
+                            reasoning_summary: safe_reasoning.clone(),
+                            actions_count: 0,
+                            total_tokens: m.total_tokens,
+                            estimated_cost_usd: m.estimated_cost_usd,
+                            created_at: Utc::now(),
+                        });
+                    }
                     let msg = plan
                         .user_message
                         .unwrap_or_else(|| plan.reasoning_summary.clone());
@@ -1804,7 +1834,21 @@ impl TaskOrchestrator {
                                 let body = content.clone();
                                 let ov = *overwrite;
                                 let roots = settings.observation.allowed_fs_roots.clone();
+                                let bdir = self.resolved_backup_dir();
+                                let sid_bak = session_id.clone();
+                                let db_bak = self.db.clone();
                                 match tokio::task::spawn_blocking(move || {
+                                    let p = std::path::Path::new(&target);
+                                    if ov && p.is_file() {
+                                        if let Ok(rec) = create_file_backup_snapshot(
+                                            p,
+                                            &bdir,
+                                            "write_text_file",
+                                            Some(&sid_bak),
+                                        ) {
+                                            let _ = db_bak.record_file_backup(&rec);
+                                        }
+                                    }
                                     safe_write_text_file(&target, &body, ov, &roots)
                                 })
                                 .await
@@ -1826,7 +1870,21 @@ impl TaskOrchestrator {
                                 let target = path.clone();
                                 let body = content.clone();
                                 let roots = settings.observation.allowed_fs_roots.clone();
+                                let bdir = self.resolved_backup_dir();
+                                let sid_bak = session_id.clone();
+                                let db_bak = self.db.clone();
                                 match tokio::task::spawn_blocking(move || {
+                                    let p = std::path::Path::new(&target);
+                                    if p.is_file() {
+                                        if let Ok(rec) = create_file_backup_snapshot(
+                                            p,
+                                            &bdir,
+                                            "append_text_file",
+                                            Some(&sid_bak),
+                                        ) {
+                                            let _ = db_bak.record_file_backup(&rec);
+                                        }
+                                    }
                                     safe_append_text_file(&target, &body, &roots)
                                 })
                                 .await
@@ -1960,7 +2018,21 @@ impl TaskOrchestrator {
                                 let t = to_path.clone();
                                 let ov = *overwrite;
                                 let roots = settings.observation.allowed_fs_roots.clone();
+                                let bdir = self.resolved_backup_dir();
+                                let sid_bak = session_id.clone();
+                                let db_bak = self.db.clone();
                                 match tokio::task::spawn_blocking(move || {
+                                    let p = std::path::Path::new(&t);
+                                    if ov && p.is_file() {
+                                        if let Ok(rec) = create_file_backup_snapshot(
+                                            p,
+                                            &bdir,
+                                            "copy_file",
+                                            Some(&sid_bak),
+                                        ) {
+                                            let _ = db_bak.record_file_backup(&rec);
+                                        }
+                                    }
                                     safe_copy_file(&f, &t, ov, &roots)
                                 })
                                 .await
@@ -1973,6 +2045,37 @@ impl TaskOrchestrator {
                                     Ok(Err(e)) => ActionExecutionReport {
                                         method: "fs_write_denied".into(),
                                         detail: format!("File copy failed: {}", e),
+                                        target_point: None,
+                                    },
+                                    Err(e) => return Err(AppError::Perception(e.to_string())),
+                                }
+                            }
+                            ResolvedAction::ArchiveDeleteFile { path, .. } => {
+                                let target = path.clone();
+                                let roots = settings.observation.allowed_fs_roots.clone();
+                                let bdir = self.resolved_backup_dir();
+                                let sid_bak = session_id.clone();
+                                let db_bak = self.db.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    let res = safe_archive_delete_file(
+                                        &target,
+                                        &roots,
+                                        &bdir,
+                                        Some(&sid_bak),
+                                    )?;
+                                    let _ = db_bak.record_file_backup(&res.1);
+                                    Ok::<String, AppError>(res.0)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(msg)) => ActionExecutionReport {
+                                        method: "fs_write".into(),
+                                        detail: msg,
+                                        target_point: None,
+                                    },
+                                    Ok(Err(e)) => ActionExecutionReport {
+                                        method: "fs_write_denied".into(),
+                                        detail: format!("Archive-delete failed: {}", e),
                                         target_point: None,
                                     },
                                     Err(e) => return Err(AppError::Perception(e.to_string())),
@@ -2075,6 +2178,21 @@ impl TaskOrchestrator {
                         safe_action_label,
                         safe_detail
                     ));
+                }
+
+                if save_history {
+                    let m = self.current_state().metrics;
+                    let _ = self.db.append_task_checkpoint(&TaskCheckpointRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        session_id: session_id.clone(),
+                        step_number: step,
+                        active_window: obs.active_window.as_ref().map(|w| w.title.clone()),
+                        reasoning_summary: safe_reasoning.clone(),
+                        actions_count: plan.actions.len() as u32,
+                        total_tokens: m.total_tokens,
+                        estimated_cost_usd: m.estimated_cost_usd,
+                        created_at: Utc::now(),
+                    });
                 }
 
                 if plan.goal_status == GoalStatus::Completed {

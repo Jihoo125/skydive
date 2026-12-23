@@ -2937,6 +2937,150 @@ async fn test_v050_find_files_move_rename_and_cost_budget_guard() {
     );
 }
 
+#[tokio::test]
+async fn test_v060_reversible_archive_delete_prewrite_backup_rollback_and_checkpoints() {
+    let workspace = tempfile::tempdir().unwrap();
+    let backup_dir = tempfile::tempdir().unwrap();
+    let root_str = workspace.path().to_string_lossy().to_string();
+
+    let report_file = workspace.path().join("report.txt");
+    let temp_file = workspace.path().join("temp.txt");
+    std::fs::write(&report_file, "ORIGINAL REPORT V1").unwrap();
+    std::fs::write(&temp_file, "RECOVERABLE TEMP CONTENT").unwrap();
+
+    let report_for_srv = report_file.to_string_lossy().to_string();
+    let temp_for_srv = temp_file.to_string_lossy().to_string();
+
+    let (base_url, _) = spawn_mock_server(move |_req, s| {
+        let plan = if s == 0 {
+            serde_json::json!({
+                "reasoning_summary": "Updating report.txt with v2 content",
+                "plan_steps": ["Overwrite report.txt", "Archive-delete temp.txt"],
+                "goal_status": "in_progress",
+                "actions": [{
+                    "type": "write_text_file",
+                    "path": report_for_srv,
+                    "content": "UPDATED REPORT V2",
+                    "overwrite": true,
+                    "description": "Overwrite report.txt"
+                }]
+            })
+        } else if s == 1 {
+            serde_json::json!({
+                "reasoning_summary": "Reversibly removing temp.txt via archive_delete_file",
+                "plan_steps": ["Archive-delete temp.txt"],
+                "goal_status": "in_progress",
+                "actions": [{
+                    "type": "archive_delete_file",
+                    "path": temp_for_srv,
+                    "description": "Archive-delete temp.txt"
+                }]
+            })
+        } else {
+            serde_json::json!({
+                "reasoning_summary": "Workspace cleanup completed with backups",
+                "plan_steps": [],
+                "goal_status": "completed",
+                "user_message": "Updated report and safely archived temp.txt.",
+                "actions": []
+            })
+        };
+        MockHttpReply::json(
+            200,
+            serde_json::json!({
+                "model": "v060-mock",
+                "usage": { "prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500 },
+                "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+            }),
+        )
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut settings = AppSettings::default();
+    settings.observation.allowed_fs_roots = vec![root_str.clone()];
+    settings.execution.allow_filesystem_write = true;
+    settings.agent.action_settle_delay_ms = 20;
+    db.save_settings(&settings).unwrap();
+
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "v060 Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "v060-mock".into();
+    ep.capabilities.supports_streaming = false;
+    ep.input_cost_per_1m_usd = Some(2.0);
+    ep.output_cost_per_1m_usd = Some(8.0);
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    let mock_perc = Arc::new(MockPerception {
+        obs: mock_observation(vec![], "Workspace"),
+    });
+    let mock_inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        mock_perc,
+        mock_inter,
+        DiagnosticLogger::new(None),
+    );
+    orch.set_backup_dir(backup_dir.path().to_path_buf());
+
+    let sid = orch
+        .start_task("Update report and clean temp.txt".into(), Some(ep.id))
+        .unwrap();
+
+    // Approve both High-risk workspace mutations (write_text_file + archive_delete_file)
+    let mut approved_ids = std::collections::HashSet::new();
+    let mut completed = false;
+    for _ in 0..160 {
+        let st = orch.current_state();
+        if let Some(req) = st.pending_approval {
+            if approved_ids.insert(req.id.clone()) {
+                orch.submit_approval(&req.id, ApprovalDecision::Approve)
+                    .unwrap();
+            }
+        }
+        if st.status == AgentStatus::Completed {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(completed, "v0.6.0 task should complete cleanly");
+    assert_eq!(approved_ids.len(), 2, "both mutations must be explicitly approved");
+    assert_eq!(std::fs::read_to_string(&report_file).unwrap(), "UPDATED REPORT V2");
+    assert!(!temp_file.exists(), "temp.txt should be archived and removed");
+
+    // Verify structured step checkpoints persisted in SQLite
+    let cps = db.list_task_checkpoints(&sid).unwrap();
+    assert_eq!(cps.len(), 3, "expected 3 structured step checkpoints");
+    assert_eq!(cps[0].step_number, 1);
+    assert_eq!(cps[2].step_number, 3);
+    assert!(cps[2].total_tokens >= 4500);
+
+    // Verify BOTH pre-write and archive-delete backups exist and 1-click restore works!
+    let backups = db.list_file_backups(10).unwrap();
+    assert_eq!(backups.len(), 2);
+    for rec in &backups {
+        open_skydive_lib::perception::fs_tools::safe_restore_file_backup(
+            rec,
+            std::slice::from_ref(&root_str),
+        )
+        .unwrap();
+        db.mark_file_backup_restored(&rec.id).unwrap();
+    }
+
+    assert_eq!(std::fs::read_to_string(&report_file).unwrap(), "ORIGINAL REPORT V1");
+    assert_eq!(std::fs::read_to_string(&temp_file).unwrap(), "RECOVERABLE TEMP CONTENT");
+}
+
 
 
 

@@ -154,6 +154,11 @@ pub enum ProposedAction {
         #[serde(default)]
         description: String,
     },
+    ArchiveDeleteFile {
+        path: String,
+        #[serde(default)]
+        description: String,
+    },
     KeyPress {
         key: String,
         #[serde(default)]
@@ -444,6 +449,13 @@ impl ProposedAction {
                     description.clone()
                 } else {
                     format!("Copy '{}' -> '{}'", from_path, to_path)
+                }
+            }
+            ProposedAction::ArchiveDeleteFile { path, description } => {
+                if !description.is_empty() {
+                    description.clone()
+                } else {
+                    format!("Archive & remove '{}'", path)
                 }
             }
             ProposedAction::KeyPress { key, description } => {

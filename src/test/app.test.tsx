@@ -2498,4 +2498,200 @@ describe("Open Skydive Frontend", () => {
     );
     expect(screen.getByTestId("activity-cost-badge").textContent).toContain("Est. Spend: $0.1234");
   });
+
+  it("supports v0.6.0 1-click Workspace Backup Rollback in Settings and Step Checkpoints in History", async () => {
+    const now = new Date().toISOString();
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_file_backups") {
+        return [
+          {
+            id: "bak-060",
+            session_id: "s-060",
+            operation: "archive_delete_file",
+            original_path: "A:\\work\\draft.txt",
+            backup_path: "A:\\backups\\bak-060.bak",
+            byte_size: 512,
+            restored: false,
+            created_at: now,
+          },
+        ];
+      }
+      if (cmd === "restore_file_backup") {
+        return "Restored 512 bytes -> A:\\work\\draft.txt";
+      }
+      if (cmd === "get_monitors" || cmd === "list_diagnostic_logs") return [];
+      return undefined;
+    });
+
+    const { SettingsModal } = await import("@/components/SettingsModal");
+    const onNotify = vi.fn();
+    render(
+      <SettingsModal
+        open={true}
+        initialTab="privacy"
+        settings={{
+          observation: {
+            allow_screen_capture: true,
+            allow_uia_inspection: true,
+            allow_ocr: true,
+            redact_password_fields: true,
+            blur_sensitive_regions_in_capture: true,
+            blur_sensitive_in_overlay: true,
+            mask_sensitive_replies: true,
+            blocked_window_patterns: [],
+          },
+          execution: {
+            allow_mouse_control: true,
+            allow_keyboard_input: true,
+            allow_app_switching: true,
+            allow_app_launch: false,
+            allow_shell_commands: false,
+            require_confirmation_for_consequential: true,
+            require_confirmation_for_all_actions: false,
+            require_confirmation_for_sensitive_windows: true,
+            require_confirmation_for_form_submit: true,
+            require_confirmation_for_file_deletion: true,
+          },
+          capture: {
+            target_monitor_id: null,
+            capture_all_monitors: false,
+            max_image_dimension: 1280,
+            jpeg_quality: 78,
+            image_format: "jpeg",
+            min_capture_interval_ms: 400,
+            max_uia_elements: 220,
+            uia_max_depth: 10,
+            ocr_language: null,
+          },
+          shortcuts: {
+            global_stop_shortcut: "Ctrl+Shift+X",
+            push_to_talk_shortcut: "Ctrl+Shift+Space",
+            toggle_window_shortcut: "Ctrl+Shift+K",
+          },
+          voice: {
+            enabled: false,
+            stt_provider: "browser_speech",
+            stt_base_url: "",
+            stt_api_path: "/audio/transcriptions",
+            stt_model: "",
+            stt_language: "en-US",
+            tts_enabled: false,
+            tts_provider: "windows_speech",
+            tts_base_url: "",
+            tts_api_path: "/audio/speech",
+            tts_model: "",
+            tts_voice: "",
+            tts_rate: 1,
+            microphone_device_id: null,
+            input_mode: "push_to_talk",
+            vad_threshold: 0.04,
+            vad_silence_ms: 1200,
+            has_voice_api_key: false,
+          },
+          appearance: {
+            theme: "dark",
+            compact_mode: false,
+            show_desktop_overlay: true,
+            highlight_ui_elements: true,
+            show_cursor_annotations: true,
+            reduce_motion: false,
+          },
+          privacy: {
+            save_task_history: true,
+            store_screenshots_in_history: false,
+            privacy_blur_mode: false,
+            log_level: "info",
+            max_history_sessions: 100,
+          },
+          agent: {
+            max_steps_per_task: 25,
+            action_settle_delay_ms: 650,
+            smooth_cursor_movement: true,
+            prefer_uia_over_coordinates: true,
+            stream_responses: true,
+            auto_hide_window_during_capture: false,
+          },
+        }}
+        endpoints={[sampleEndpoint]}
+        onClose={vi.fn()}
+        onSaveSettings={vi.fn().mockResolvedValue(undefined)}
+        onRefreshEndpoints={vi.fn().mockResolvedValue(undefined)}
+        onNotify={onNotify}
+        onTestSpeak={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByText("A:\\work\\draft.txt")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Restore backup bak-060/i }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith("restore_file_backup", { backupId: "bak-060" });
+      expect(onNotify).toHaveBeenCalledWith(
+        expect.stringContaining("Restored 512 bytes"),
+        "success"
+      );
+    });
+
+    // Verify Step Checkpoints render inside expanded ActivityPanel History item
+    const baseState: AgentStateSnapshot = {
+      session_id: null,
+      status: "idle",
+      instruction: null,
+      endpoint_id: null,
+      model_id: null,
+      step_number: 0,
+      max_steps: 25,
+      reasoning_summary: "",
+      plan_steps: [],
+      current_action: null,
+      final_message: null,
+      pending_approval: null,
+      pending_question: null,
+      error_message: null,
+      paused: false,
+    };
+    render(
+      <ActivityPanel
+        agentState={baseState}
+        events={[]}
+        streamBuffer=""
+        sessions={[
+          {
+            id: "s-060",
+            instruction: "Clean workspace safely",
+            endpoint_id: null,
+            model_id: "gpt-4o",
+            status: "completed",
+            summary: "Archived draft.txt",
+            step_count: 2,
+            created_at: now,
+            updated_at: now,
+          },
+        ]}
+        onApprove={vi.fn()}
+        onReplyToQuestion={vi.fn()}
+        onSelectHistorySession={vi.fn()}
+        selectedHistoryId="s-060"
+        historyEvents={[]}
+        historyCheckpoints={[
+          {
+            id: "cp-1",
+            session_id: "s-060",
+            step_number: 1,
+            active_window: "Workspace",
+            reasoning_summary: "Archived draft.txt with backup",
+            actions_count: 1,
+            total_tokens: 1500,
+            estimated_cost_usd: 0.006,
+            created_at: now,
+          },
+        ]}
+      />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /History \(1\)/i }));
+    const cpList = screen.getByTestId("history-checkpoints-list");
+    expect(cpList.textContent).toContain("Step 1");
+    expect(cpList.textContent).toContain("1,500 tok");
+    expect(cpList.textContent).toContain("$0.0060");
+    expect(cpList.textContent).toContain("Archived draft.txt with backup");
+  });
 });

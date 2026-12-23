@@ -137,6 +137,10 @@ pub enum ResolvedAction {
         overwrite: bool,
         label: String,
     },
+    ArchiveDeleteFile {
+        path: String,
+        label: String,
+    },
     KeyPress {
         key: String,
         label: String,
@@ -203,6 +207,7 @@ impl ResolvedAction {
             | ResolvedAction::CreateDirectory { label, .. }
             | ResolvedAction::MoveOrRenamePath { label, .. }
             | ResolvedAction::CopyFile { label, .. }
+            | ResolvedAction::ArchiveDeleteFile { label, .. }
             | ResolvedAction::KeyPress { label, .. }
             | ResolvedAction::Hotkey { label, .. }
             | ResolvedAction::FocusWindow { label, .. }
@@ -514,6 +519,17 @@ pub fn resolve_proposed_action(
                 from_path: from_path.trim().to_string(),
                 to_path: to_path.trim().to_string(),
                 overwrite: *overwrite,
+                label,
+            })
+        }
+        ProposedAction::ArchiveDeleteFile { path, .. } => {
+            if path.trim().is_empty() {
+                return Err(AppError::InvalidInput(
+                    "archive_delete_file requires a non-empty file path".into(),
+                ));
+            }
+            Ok(ResolvedAction::ArchiveDeleteFile {
+                path: path.trim().to_string(),
                 label,
             })
         }
@@ -1015,6 +1031,20 @@ impl InteractionBackend for Win32InteractionBackend {
                 let ov = *overwrite;
                 let msg = tokio::task::spawn_blocking(move || {
                     crate::perception::fs_tools::safe_copy_file(&f, &t, ov, &[])
+                })
+                .await
+                .map_err(|e| AppError::Perception(e.to_string()))??;
+                Ok(ActionExecutionReport {
+                    method: "fs_write".into(),
+                    detail: msg,
+                    target_point: None,
+                })
+            }
+            ResolvedAction::ArchiveDeleteFile { path, .. } => {
+                let target = path.clone();
+                let bdir = crate::perception::fs_tools::default_backups_dir();
+                let (msg, _) = tokio::task::spawn_blocking(move || {
+                    crate::perception::fs_tools::safe_archive_delete_file(&target, &[], &bdir, None)
                 })
                 .await
                 .map_err(|e| AppError::Perception(e.to_string()))??;

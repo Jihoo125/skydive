@@ -1,5 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::logging::redact_secrets;
+use crate::models::FileBackupRecord;
+use chrono::Utc;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1269,6 +1271,251 @@ pub fn safe_copy_file(
     ))
 }
 
+/// Returns the default local directory for automatic pre-mutation workspace file backups.
+pub fn default_backups_dir() -> PathBuf {
+    crate::cli::default_app_data_dir().join("backups")
+}
+
+/// Creates a local recoverable snapshot of an existing regular file (<= 25 MiB, non-symlink)
+/// inside `backup_dir` before an agent mutation or archive-delete.
+pub fn create_file_backup_snapshot(
+    original_path: &Path,
+    backup_dir: &Path,
+    operation: &str,
+    session_id: Option<&str>,
+) -> AppResult<FileBackupRecord> {
+    let sym_meta = std::fs::symlink_metadata(original_path).map_err(|e| {
+        AppError::InvalidInput(format!(
+            "Cannot snapshot '{}': {}",
+            original_path.display(),
+            e
+        ))
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(AppError::PermissionDenied(
+            "Snapshotting a symlink target is blocked.".into(),
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "Backup snapshot requires a regular file ('{}').",
+            original_path.display()
+        )));
+    }
+    if sym_meta.len() > MAX_COPY_BYTES {
+        return Err(AppError::InvalidInput(format!(
+            "File '{}' exceeds the {} MiB backup snapshot cap.",
+            original_path.display(),
+            MAX_COPY_BYTES / (1024 * 1024)
+        )));
+    }
+    let canon_orig = std::fs::canonicalize(original_path)?;
+    if let Some(reason) = is_sensitive_fs_path(&canon_orig) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    std::fs::create_dir_all(backup_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let safe_name: String = canon_orig
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into())
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+        .take(48)
+        .collect();
+    let backup_path = backup_dir.join(format!("{}-{}.bak", id, safe_name));
+    let copied = std::fs::copy(&canon_orig, &backup_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(FileBackupRecord {
+        id,
+        session_id: session_id.map(String::from),
+        operation: operation.to_string(),
+        original_path: canon_orig.display().to_string(),
+        backup_path: backup_path.display().to_string(),
+        byte_size: copied,
+        restored: false,
+        created_at: Utc::now(),
+    })
+}
+
+/// Restores a previously captured `FileBackupRecord` atomically back to its original path.
+/// Enforces sensitive-path blocks, symlink checks, and allowed-root containment when configured.
+pub fn safe_restore_file_backup(
+    record: &FileBackupRecord,
+    allowed_roots: &[String],
+) -> AppResult<String> {
+    let bak = PathBuf::from(&record.backup_path);
+    let bak_meta = std::fs::symlink_metadata(&bak).map_err(|e| {
+        AppError::InvalidInput(format!(
+            "Backup snapshot file '{}' is missing: {}",
+            bak.display(),
+            e
+        ))
+    })?;
+    if bak_meta.file_type().is_symlink() || !bak_meta.is_file() {
+        return Err(AppError::PermissionDenied(
+            "Invalid backup snapshot source.".into(),
+        ));
+    }
+
+    let orig = PathBuf::from(&record.original_path);
+    if orig
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::PermissionDenied(
+            "Parent directory traversal ('..') is blocked in restore target.".into(),
+        ));
+    }
+    if let Some(reason) = is_sensitive_fs_path(&orig) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    let parent = orig.parent().ok_or_else(|| {
+        AppError::InvalidInput("Backup record has no parent directory".into())
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if let Some(canon_roots) = resolve_canonical_roots(allowed_roots) {
+        if !canon_roots.is_empty() && !is_within_canonical_roots(&canon_parent, &canon_roots) {
+            return Err(AppError::PermissionDenied(format!(
+                "Restore target directory '{}' is outside your configured Allowed Folder Roots.",
+                canon_parent.display()
+            )));
+        }
+    }
+
+    let fname = orig
+        .file_name()
+        .ok_or_else(|| AppError::InvalidInput("Backup record has no filename".into()))?;
+    let final_target = canon_parent.join(fname);
+    if let Ok(m) = std::fs::symlink_metadata(&final_target) {
+        if m.file_type().is_symlink() {
+            return Err(AppError::PermissionDenied(
+                "Restoring over a symlink target is blocked.".into(),
+            ));
+        }
+        if m.is_dir() {
+            return Err(AppError::InvalidInput(format!(
+                "Cannot restore file over existing directory '{}'.",
+                final_target.display()
+            )));
+        }
+    }
+
+    let tmp = canon_parent.join(format!(
+        ".{}.skydive-restore-{}",
+        fname.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let bytes = std::fs::copy(&bak, &tmp)?;
+    std::fs::rename(&tmp, &final_target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        AppError::Perception(format!(
+            "Failed committing restored file '{}': {}",
+            final_target.display(),
+            e
+        ))
+    })?;
+
+    Ok(format!(
+        "Restored {} bytes -> {}",
+        bytes,
+        final_target.display()
+    ))
+}
+
+/// Safely removes a workspace file ONLY AFTER storing a recoverable backup snapshot in `backup_dir`.
+/// Strictly enforces configured Allowed Folder Roots, rejects symlinks, directories, `..`, and sensitive files.
+pub fn safe_archive_delete_file(
+    raw_path: &str,
+    allowed_roots: &[String],
+    backup_dir: &Path,
+    session_id: Option<&str>,
+) -> AppResult<(String, FileBackupRecord)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "archive_delete_file requires a non-empty file path".into(),
+        ));
+    }
+
+    let Some(canon_roots) = resolve_canonical_roots(allowed_roots) else {
+        return Err(AppError::PermissionDenied(
+            "Workspace file deletion requires at least one configured Allowed Folder Root.".into(),
+        ));
+    };
+    if canon_roots.is_empty() {
+        return Err(AppError::PermissionDenied(
+            "None of your configured Allowed Folder Roots exist on disk.".into(),
+        ));
+    }
+
+    let target = PathBuf::from(trimmed);
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(AppError::PermissionDenied(
+            "Parent directory traversal ('..') is not allowed in archive_delete_file.".into(),
+        ));
+    }
+    if let Some(reason) = is_sensitive_fs_path(&target) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+
+    let sym = std::fs::symlink_metadata(&target).map_err(|e| {
+        AppError::InvalidInput(format!("Target file '{}' not found: {}", trimmed, e))
+    })?;
+    if sym.file_type().is_symlink() {
+        return Err(AppError::PermissionDenied(
+            "Deleting a symlink target is blocked.".into(),
+        ));
+    }
+    if !sym.is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' is not a regular file (directories cannot be deleted with archive_delete_file).",
+            trimmed
+        )));
+    }
+
+    let canon = std::fs::canonicalize(&target)?;
+    if let Some(reason) = is_sensitive_fs_path(&canon) {
+        return Err(AppError::PermissionDenied(reason));
+    }
+    if !is_within_canonical_roots(&canon, &canon_roots) {
+        return Err(AppError::PermissionDenied(format!(
+            "Target '{}' is outside your configured Allowed Folder Roots.",
+            canon.display()
+        )));
+    }
+
+    // Snapshot FIRST — never unlink without a committed recoverable backup
+    let record = create_file_backup_snapshot(&canon, backup_dir, "archive_delete_file", session_id)?;
+    std::fs::remove_file(&canon)?;
+
+    Ok((
+        format!(
+            "Archived & removed {} (recoverable backup id={})",
+            canon.display(),
+            &record.id[..8]
+        ),
+        record,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1736,6 +1983,53 @@ mod tests {
             &allowed_dir.path().join(".env").to_string_lossy(),
             true,
             std::slice::from_ref(&allowed_str),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn safe_archive_delete_and_restore_backup_roundtrip() {
+        let allowed_dir = tempdir().unwrap();
+        let backup_dir = tempdir().unwrap();
+        let outside_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+
+        let target = allowed_dir.path().join("obsolete.txt");
+        std::fs::write(&target, "important previous content").unwrap();
+
+        let (msg, rec) = safe_archive_delete_file(
+            &target.to_string_lossy(),
+            std::slice::from_ref(&allowed_str),
+            backup_dir.path(),
+            Some("sess-99"),
+        )
+        .unwrap();
+        assert!(msg.contains("Archived & removed"));
+        assert!(!target.exists());
+        assert!(Path::new(&rec.backup_path).is_file());
+
+        // 1-click rollback restores original file contents identically
+        let restored = safe_restore_file_backup(&rec, std::slice::from_ref(&allowed_str)).unwrap();
+        assert!(restored.contains("Restored"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "important previous content");
+
+        // Refuses deleting files outside allowed roots or sensitive .env
+        let outside = outside_dir.path().join("keep.txt");
+        std::fs::write(&outside, "stay").unwrap();
+        assert!(safe_archive_delete_file(
+            &outside.to_string_lossy(),
+            std::slice::from_ref(&allowed_str),
+            backup_dir.path(),
+            None,
+        )
+        .is_err());
+        let env_f = allowed_dir.path().join(".env");
+        std::fs::write(&env_f, "KEY=1").unwrap();
+        assert!(safe_archive_delete_file(
+            &env_f.to_string_lossy(),
+            std::slice::from_ref(&allowed_str),
+            backup_dir.path(),
+            None,
         )
         .is_err());
     }

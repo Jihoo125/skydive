@@ -2,8 +2,8 @@ pub mod credentials;
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AppSettings, EndpointConfig, MemoryItemRecord, TaskEventRecord, TaskSessionRecord,
-    VaultEntryMetadata, WorkflowRecord,
+    AppSettings, EndpointConfig, FileBackupRecord, MemoryItemRecord, TaskCheckpointRecord,
+    TaskEventRecord, TaskSessionRecord, VaultEntryMetadata, WorkflowRecord,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -131,6 +131,32 @@ impl Database {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS file_backups (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                operation TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                backup_path TEXT NOT NULL,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                restored INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS task_checkpoints (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                step_number INTEGER NOT NULL,
+                active_window TEXT,
+                reasoning_summary TEXT NOT NULL,
+                actions_count INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES task_sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_task_checkpoints_session ON task_checkpoints(session_id, step_number);
             ",
         )?;
 
@@ -762,6 +788,169 @@ impl Database {
         let n = conn.execute("DELETE FROM agent_memories WHERE id = ?1", params![id])?;
         Ok(n > 0)
     }
+
+    // ---- File Backup Snapshots (Rollback Journal) ----
+
+    pub fn record_file_backup(&self, backup: &FileBackupRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO file_backups (id, session_id, operation, original_path, backup_path, byte_size, restored, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                backup.id,
+                backup.session_id,
+                backup.operation,
+                backup.original_path,
+                backup.backup_path,
+                backup.byte_size as i64,
+                if backup.restored { 1 } else { 0 },
+                backup.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_file_backups(&self, limit: usize) -> AppResult<Vec<FileBackupRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, operation, original_path, backup_path, byte_size, restored, created_at
+             FROM file_backups ORDER BY created_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |row| {
+            let created: String = row.get(7)?;
+            Ok(FileBackupRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                operation: row.get(2)?,
+                original_path: row.get(3)?,
+                backup_path: row.get(4)?,
+                byte_size: row.get::<_, i64>(5)?.max(0) as u64,
+                restored: row.get::<_, i64>(6)? != 0,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_file_backup(&self, id: &str) -> AppResult<Option<FileBackupRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let row = conn
+            .query_row(
+                "SELECT id, session_id, operation, original_path, backup_path, byte_size, restored, created_at
+                 FROM file_backups WHERE id = ?1",
+                params![id],
+                |row| {
+                    let created: String = row.get(7)?;
+                    Ok(FileBackupRecord {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        operation: row.get(2)?,
+                        original_path: row.get(3)?,
+                        backup_path: row.get(4)?,
+                        byte_size: row.get::<_, i64>(5)?.max(0) as u64,
+                        restored: row.get::<_, i64>(6)? != 0,
+                        created_at: DateTime::parse_from_rfc3339(&created)
+                            .map(|d| d.with_timezone(&Utc))
+                            .unwrap_or_else(|_| Utc::now()),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn mark_file_backup_restored(&self, id: &str) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "UPDATE file_backups SET restored = 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_file_backup(&self, id: &str) -> AppResult<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let n = conn.execute("DELETE FROM file_backups WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    // ---- Structured Task Checkpoints ----
+
+    pub fn append_task_checkpoint(&self, cp: &TaskCheckpointRecord) -> AppResult<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO task_checkpoints (id, session_id, step_number, active_window, reasoning_summary, actions_count, total_tokens, estimated_cost_usd, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                cp.id,
+                cp.session_id,
+                cp.step_number,
+                cp.active_window,
+                cp.reasoning_summary,
+                cp.actions_count,
+                cp.total_tokens as i64,
+                cp.estimated_cost_usd,
+                cp.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_task_checkpoints(&self, session_id: &str) -> AppResult<Vec<TaskCheckpointRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Database lock poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, step_number, active_window, reasoning_summary, actions_count, total_tokens, estimated_cost_usd, created_at
+             FROM task_checkpoints WHERE session_id = ?1 ORDER BY step_number ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            let created: String = row.get(8)?;
+            Ok(TaskCheckpointRecord {
+                id: row.get(0)?,
+                session_id: row.get(1)?,
+                step_number: row.get(2)?,
+                active_window: row.get(3)?,
+                reasoning_summary: row.get(4)?,
+                actions_count: row.get(5)?,
+                total_tokens: row.get::<_, i64>(6)?.max(0) as u64,
+                estimated_cost_usd: row.get(7)?,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -925,5 +1114,57 @@ mod tests {
 
         assert!(db.delete_memory("mem-1").unwrap());
         assert_eq!(db.list_memories().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn file_backups_and_task_checkpoints_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let session = TaskSessionRecord {
+            id: "sess-cp".into(),
+            instruction: "Organize".into(),
+            endpoint_id: None,
+            model_id: Some("gpt-4o".into()),
+            status: "completed".into(),
+            summary: None,
+            step_count: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_session(&session).unwrap();
+
+        let cp = TaskCheckpointRecord {
+            id: "cp-1".into(),
+            session_id: "sess-cp".into(),
+            step_number: 1,
+            active_window: Some("Explorer".into()),
+            reasoning_summary: "Moved file safely".into(),
+            actions_count: 1,
+            total_tokens: 4500,
+            estimated_cost_usd: 0.0125,
+            created_at: now,
+        };
+        db.append_task_checkpoint(&cp).unwrap();
+        let cps = db.list_task_checkpoints("sess-cp").unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].step_number, 1);
+        assert!((cps[0].estimated_cost_usd - 0.0125).abs() < 1e-6);
+
+        let b = FileBackupRecord {
+            id: "bak-1".into(),
+            session_id: Some("sess-cp".into()),
+            operation: "archive_delete_file".into(),
+            original_path: "A:\\work\\old.txt".into(),
+            backup_path: "A:\\backups\\bak-1.bak".into(),
+            byte_size: 128,
+            restored: false,
+            created_at: now,
+        };
+        db.record_file_backup(&b).unwrap();
+        assert_eq!(db.list_file_backups(10).unwrap().len(), 1);
+        db.mark_file_backup_restored("bak-1").unwrap();
+        assert!(db.get_file_backup("bak-1").unwrap().unwrap().restored);
+        assert!(db.delete_file_backup("bak-1").unwrap());
+        assert!(db.list_file_backups(10).unwrap().is_empty());
     }
 }

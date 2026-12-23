@@ -741,6 +741,54 @@ pub fn clear_task_history(state: State<'_, AppState>) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub fn list_task_checkpoints(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<Vec<crate::models::TaskCheckpointRecord>> {
+    state.db.list_task_checkpoints(&session_id)
+}
+
+#[tauri::command]
+pub fn list_file_backups(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> AppResult<Vec<crate::models::FileBackupRecord>> {
+    state.db.list_file_backups(limit.unwrap_or(50))
+}
+
+#[tauri::command]
+pub fn restore_file_backup(
+    state: State<'_, AppState>,
+    backup_id: String,
+) -> AppResult<String> {
+    let record = state
+        .db
+        .get_file_backup(&backup_id)?
+        .ok_or_else(|| AppError::InvalidInput(format!("Backup '{}' not found", backup_id)))?;
+    let settings = state.db.load_settings()?;
+    let msg = crate::perception::fs_tools::safe_restore_file_backup(
+        &record,
+        &settings.observation.allowed_fs_roots,
+    )?;
+    state.db.mark_file_backup_restored(&record.id)?;
+    state
+        .logger
+        .info("backups", format!("Restored backup {} -> {}", record.id, record.original_path));
+    Ok(msg)
+}
+
+#[tauri::command]
+pub fn delete_file_backup(
+    state: State<'_, AppState>,
+    backup_id: String,
+) -> AppResult<bool> {
+    if let Some(rec) = state.db.get_file_backup(&backup_id)? {
+        let _ = std::fs::remove_file(&rec.backup_path);
+    }
+    state.db.delete_file_backup(&backup_id)
+}
+
+#[tauri::command]
 pub fn list_diagnostic_logs(
     state: State<'_, AppState>,
     limit: Option<usize>,

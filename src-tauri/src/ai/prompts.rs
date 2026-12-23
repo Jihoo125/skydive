@@ -32,6 +32,7 @@ Respond strictly with a single valid JSON object matching this schema:
     { "type": "create_directory", "path": "C:\\Users\\Me\\Projects\\src\\utils", "description": "Create folder inside Allowed Folder Roots (approval-gated)" },
     { "type": "move_or_rename_path", "from_path": "C:\\Users\\Me\\Downloads\\report.pdf", "to_path": "C:\\Users\\Me\\Downloads\\PDFs\\report.pdf", "overwrite": false, "description": "Move or rename a file/folder inside configured Allowed Folder Roots (approval-gated)" },
     { "type": "copy_file", "from_path": "C:\\Users\\Me\\Projects\\template.txt", "to_path": "C:\\Users\\Me\\Projects\\draft.txt", "overwrite": false, "description": "Copy a file inside configured Allowed Folder Roots (approval-gated)" },
+    { "type": "archive_delete_file", "path": "C:\\Users\\Me\\Projects\\old_draft.txt", "description": "Reversibly remove a file inside Allowed Folder Roots after saving a rollback backup snapshot (approval-gated)" },
     { "type": "hotkey", "keys": ["Ctrl", "L"], "description": "Focus address bar" },
     { "type": "key_press", "key": "Enter", "description": "Confirm" },
     { "type": "scroll", "x": 640, "y": 400, "delta_x": 0, "delta_y": -360, "description": "Scroll down" },

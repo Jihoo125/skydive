@@ -231,6 +231,20 @@ pub enum CliCommand {
         out_path: Option<String>,
         limit: usize,
     },
+    HistoryCheckpoints {
+        session_id: String,
+        as_json: bool,
+    },
+    BackupsList {
+        limit: usize,
+        as_json: bool,
+    },
+    BackupsRestore {
+        id_or_prefix: String,
+    },
+    BackupsDelete {
+        id_or_prefix: String,
+    },
     Batch {
         file_path: String,
         endpoint_id: Option<String>,
@@ -473,6 +487,12 @@ COMMANDS:
                                    Search saved task history by instruction, summary, or model
   history export [--format csv|json|markdown] [--out <file>] [--limit <n>]
                                    Export task history table to CSV, JSON, or Markdown
+  history checkpoints <id|latest> [--json]
+                                   Show structured per-step checkpoints (tokens, USD spend, reasoning)
+  backups list [--limit <n>] [--json]
+                                   List recoverable workspace file backups taken before edits/deletes
+  backups restore <id|prefix>      1-command rollback of a backed-up workspace file
+  backups delete <id|prefix>       Delete a local backup snapshot from disk and SQLite
   memory list                      List saved local SQLite agent memory facts
   memory add "<fact>"              Save a new local agent memory fact
       --category <name>            Optional category (default: Preferences)
@@ -1638,6 +1658,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                             limit,
                         });
                     }
+                    "checkpoints" | "cp" => {
+                        let mut session_id = String::new();
+                        let mut as_json = false;
+                        for a in &args[2..] {
+                            if a == "--json" {
+                                as_json = true;
+                            } else if !a.starts_with('-') && session_id.is_empty() {
+                                session_id = a.clone();
+                            } else {
+                                return Err(format!("Unknown 'history checkpoints' option '{}'", a));
+                            }
+                        }
+                        if session_id.is_empty() {
+                            session_id = "latest".into();
+                        }
+                        return Ok(CliCommand::HistoryCheckpoints {
+                            session_id,
+                            as_json,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -2342,6 +2382,54 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let safe = validate_safe_url(&url).map_err(|e| e.to_string())?;
             Ok(CliCommand::OpenUrl { url: safe })
         }
+        "backups" | "backup" | "rollback" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("list");
+            match sub {
+                "list" | "ls" => {
+                    let mut limit = 30usize;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--limit" | "-n" => {
+                                let val = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--limit requires a positive integer".to_string())?;
+                                limit = val
+                                    .parse::<usize>()
+                                    .map_err(|_| format!("Invalid --limit '{}'", val))?
+                                    .clamp(1, 500);
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => return Err(format!("Unknown 'backups list' option '{}'", other)),
+                        }
+                    }
+                    Ok(CliCommand::BackupsList { limit, as_json })
+                }
+                "restore" | "undo" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive backups restore <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::BackupsRestore { id_or_prefix: id })
+                }
+                "delete" | "rm" | "remove" => {
+                    let id = args
+                        .get(2)
+                        .cloned()
+                        .ok_or_else(|| "Usage: skydive backups delete <id-or-prefix>".to_string())?;
+                    Ok(CliCommand::BackupsDelete { id_or_prefix: id })
+                }
+                other => Err(format!(
+                    "Unknown 'backups' subcommand '{}'. Use list, restore <id|prefix>, or delete <id|prefix>.",
+                    other
+                )),
+            }
+        }
         "fs" | "workspace" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
             match sub {
@@ -2591,7 +2679,7 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor stats snap fortune roll coin completions update-check path help version";
     let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
@@ -2632,7 +2720,10 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "list add search delete pin unpin enable disable --category" -- "$cur") )
             ;;
         history)
-            COMPREPLY=( $(compgen -W "show delete prune clear search export latest --limit --keep --yes --format --status --out --json --markdown" -- "$cur") )
+            COMPREPLY=( $(compgen -W "show delete prune clear search export checkpoints latest --limit --keep --yes --format --status --out --json --markdown" -- "$cur") )
+            ;;
+        backups)
+            COMPREPLY=( $(compgen -W "list restore delete --limit --json" -- "$cur") )
             ;;
         windows)
             COMPREPLY=( $(compgen -W "list focus action maximize minimize restore snap_left snap_right close --title --process --hwnd --json" -- "$cur") )
@@ -2686,7 +2777,8 @@ complete -c skydive -n "__fish_seen_subcommand_from logs" -a "clear"
 complete -c skydive -n "__fish_seen_subcommand_from settings" -a "export import"
 complete -c skydive -n "__fish_seen_subcommand_from vault" -a "list add delete"
 complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search delete pin unpin enable disable"
-complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export"
+complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export checkpoints"
+complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore delete"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -2867,6 +2959,33 @@ pub fn resolve_vault_entry_by_target(
         n => Err(AppError::InvalidInput(format!(
             "Prefix '{}' matched {} vault entries; provide a longer ID prefix or exact label.",
             target, n
+        ))),
+    }
+}
+
+/// Resolves a file backup snapshot record by exact ID or unique prefix.
+pub fn resolve_backup_by_prefix(
+    db: &Database,
+    query: &str,
+) -> AppResult<crate::models::FileBackupRecord> {
+    let backups = db.list_file_backups(500)?;
+    let q = query.trim().to_ascii_lowercase();
+    if let Some(exact) = backups.iter().find(|b| b.id.to_ascii_lowercase() == q) {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<_> = backups
+        .into_iter()
+        .filter(|b| b.id.to_ascii_lowercase().starts_with(&q))
+        .collect();
+    match matches.len() {
+        0 => Err(AppError::InvalidInput(format!(
+            "No file backup found matching '{}'. Run 'skydive backups list' to see IDs.",
+            query
+        ))),
+        1 => Ok(matches.into_iter().next().unwrap()),
+        n => Err(AppError::InvalidInput(format!(
+            "Prefix '{}' matched {} backups; provide a longer prefix.",
+            query, n
         ))),
     }
 }
@@ -5423,6 +5542,85 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::HistoryCheckpoints {
+            session_id,
+            as_json,
+        } => {
+            let session = resolve_session_by_id_or_prefix(&db, &session_id)?;
+            let cps = db.list_task_checkpoints(&session.id)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "session_id": session.id,
+                        "checkpoints": cps,
+                    }))?
+                );
+                return Ok(0);
+            }
+            if cps.is_empty() {
+                println!(
+                    "No step checkpoints recorded for session {}.",
+                    &session.id[..session.id.len().min(8)]
+                );
+                return Ok(0);
+            }
+            println!("Checkpoints for session {} ({}):", &session.id[..session.id.len().min(8)], session.instruction);
+            for cp in cps {
+                println!(
+                    "  Step {:<2} | {} tok | ${:.4} | actions={} | {} — {}",
+                    cp.step_number,
+                    cp.total_tokens,
+                    cp.estimated_cost_usd,
+                    cp.actions_count,
+                    cp.active_window.as_deref().unwrap_or("-"),
+                    cp.reasoning_summary
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::BackupsList { limit, as_json } => {
+            let list = db.list_file_backups(limit)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+                return Ok(0);
+            }
+            if list.is_empty() {
+                println!("No workspace file backup snapshots recorded yet.");
+                return Ok(0);
+            }
+            for b in list {
+                let short_id: String = b.id.chars().take(8).collect();
+                println!(
+                    "{} | {} | {:<19} | {}B | {} | {}",
+                    short_id,
+                    b.created_at.format("%Y-%m-%d %H:%M"),
+                    b.operation,
+                    b.byte_size,
+                    if b.restored { "restored" } else { "active  " },
+                    b.original_path
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::BackupsRestore { id_or_prefix } => {
+            let rec = resolve_backup_by_prefix(&db, &id_or_prefix)?;
+            let settings = db.load_settings()?;
+            let msg = crate::perception::fs_tools::safe_restore_file_backup(
+                &rec,
+                &settings.observation.allowed_fs_roots,
+            )?;
+            db.mark_file_backup_restored(&rec.id)?;
+            println!("{}", msg);
+            Ok(0)
+        }
+        CliCommand::BackupsDelete { id_or_prefix } => {
+            let rec = resolve_backup_by_prefix(&db, &id_or_prefix)?;
+            let _ = std::fs::remove_file(&rec.backup_path);
+            db.delete_file_backup(&rec.id)?;
+            println!("Deleted backup snapshot {} ({}).", &rec.id[..rec.id.len().min(8)], rec.original_path);
+            Ok(0)
+        }
         CliCommand::Snap {
             out_path,
             blur_sensitive,
@@ -6987,7 +7185,7 @@ mod tests {
         );
         for shell in ["bash", "zsh", "fish", "powershell"] {
             let script = generate_shell_completions(shell).unwrap();
-            for cmd in ["watch", "fs", "logs", "config"] {
+            for cmd in ["watch", "fs", "logs", "config", "backups"] {
                 assert!(
                     script.contains(cmd),
                     "shell '{}' completion missing '{}'",
@@ -6996,5 +7194,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_v060_backups_and_checkpoints_commands() {
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "list".into(), "--limit".into(), "15".into(), "--json".into()]),
+            Ok(CliCommand::BackupsList {
+                limit: 15,
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "restore".into(), "abc12345".into()]),
+            Ok(CliCommand::BackupsRestore {
+                id_or_prefix: "abc12345".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["backups".into(), "delete".into(), "abc12345".into()]),
+            Ok(CliCommand::BackupsDelete {
+                id_or_prefix: "abc12345".into()
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["history".into(), "checkpoints".into(), "latest".into(), "--json".into()]),
+            Ok(CliCommand::HistoryCheckpoints {
+                session_id: "latest".into(),
+                as_json: true,
+            })
+        );
     }
 }

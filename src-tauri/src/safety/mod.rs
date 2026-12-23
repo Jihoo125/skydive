@@ -460,6 +460,23 @@ pub fn assess_action_full(
                 ));
             }
         }
+        ResolvedAction::ArchiveDeleteFile { path, .. } => {
+            if !perms.allow_filesystem_write {
+                permitted = false;
+                risk_level = RiskLevel::Blocked;
+                reasons.push(format!(
+                    "Workspace file writing permission is disabled (archive_delete_file '{}').",
+                    path
+                ));
+            } else {
+                risk_level = RiskLevel::High;
+                requires_approval = true;
+                reasons.push(format!(
+                    "Removing '{}' (with recoverable backup snapshot) requires explicit confirmation.",
+                    path
+                ));
+            }
+        }
         ResolvedAction::Wait { .. }
         | ResolvedAction::WaitForChange { .. }
         | ResolvedAction::AskUser { .. }
