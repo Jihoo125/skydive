@@ -1,0 +1,94 @@
+name: Discord PR Notifications
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, closed]
+
+permissions:
+  contents: read
+
+jobs:
+  notify-discord:
+    name: Notify Discord about Pull Request
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord PR notification
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_PR_WEBHOOK_URL }}
+          EVENT_PATH: ${{ github.event_path }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+
+          # Fork PRs and Dependabot PRs do not receive repository secrets.
+          # Skip silently instead of failing the workflow.
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "[discord-pr-notify] DISCORD_PR_WEBHOOK_URL secret is not configured; skipping notification."
+            exit 0
+          fi
+
+          case "$DISCORD_WEBHOOK_URL" in
+            https://discord.com/api/webhooks/*|https://discordapp.com/api/webhooks/*) ;;
+            *)
+              echo "[discord-pr-notify] DISCORD_PR_WEBHOOK_URL is not a valid Discord webhook URL; skipping." >&2
+              exit 1
+              ;;
+          esac
+
+          PR_NUMBER="$(jq -r '.pull_request.number' "$EVENT_PATH")"
+
+          jq --arg action "$EVENT_ACTION" '
+            .pull_request as $pr
+            | (if $action == "opened" then "Opened"
+               elif $action == "reopened" then "Reopened"
+               elif $action == "ready_for_review" then "Ready for Review"
+               elif $action == "closed" then (if $pr.merged == true then "Merged" else "Closed" end)
+               else $action end) as $status
+            | (if $status == "Merged" then 9133302
+               elif $status == "Closed" then 15680580
+               elif $status == "Ready for Review" then 2278750
+               elif $status == "Reopened" then 16096779
+               else 3718648 end) as $color
+            | (($pr.body // "")
+               | gsub("\r\n"; "\n")
+               | gsub("[ \t]+"; " ")
+               | if length > 300 then (.[0:300] | rtrimstr("\n")) + "…" else . end) as $body
+            | (if ($pr.draft == true) then " (Draft)" else "" end) as $draft
+            | ((if ($pr.head.repo.fork == true) then ($pr.head.label // $pr.head.ref) else $pr.head.ref end)
+               + " → " + $pr.base.ref) as $branch
+            | {
+                username: "Open Skydive PRs",
+                allowed_mentions: { parse: [] },
+                embeds: [
+                  {
+                    title: ("#" + ($pr.number | tostring) + " " + (($pr.title // "") | gsub("[\r\n]+"; " ") | if length > 220 then .[0:220] + "…" else . end)),
+                    url: $pr.html_url,
+                    color: $color,
+                    description: (if ($body | length) > 0 then $body else "No description provided." end),
+                    fields: [
+                      { name: "📌 Status", value: ($status + $draft), inline: true },
+                      { name: "👤 Author", value: ("[" + $pr.user.login + "](https://github.com/" + $pr.user.login + ")"), inline: true },
+                      { name: "🌿 Branch", value: ($branch | if length > 300 then .[0:300] + "…" else . end), inline: true },
+                      { name: "🔗 Pull Request", value: ("[#" + ($pr.number | tostring) + "](" + $pr.html_url + ")"), inline: false }
+                    ],
+                    footer: { text: "Open Skydive • Independent Open-Source AI Desktop Agent (MIT)" },
+                    timestamp: (now | todate)
+                  }
+                ]
+              }
+          ' "$EVENT_PATH" > payload.json
+
+          if ! HTTP_STATUS="$(curl -sS -o discord-response.txt -w '%{http_code}' \
+            -H "Content-Type: application/json" \
+            --data-binary @payload.json \
+            "$DISCORD_WEBHOOK_URL")"; then
+            echo "[discord-pr-notify] Discord webhook request failed (curl error)." >&2
+            exit 1
+          fi
+
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "[discord-pr-notify] Discord webhook request failed (HTTP ${HTTP_STATUS}): $(head -c 300 discord-response.txt)" >&2
+            exit 1
+          fi
+
+          echo "[discord-pr-notify] Sent notification for PR #${PR_NUMBER} (${EVENT_ACTION}, HTTP ${HTTP_STATUS})."
