@@ -250,6 +250,38 @@ pub fn parse_sha256_hex(raw: &str) -> Option<String> {
     }
 }
 
+/// Extracts Hugging Face's `x-linked-etag` header as the real LFS file SHA-256.
+///
+/// The generic `etag` header is deliberately ignored: Hugging Face's Xet CDN returns
+/// its Xet reconstruction hash (`xetHash`) as `etag`, which is not the SHA-256 of the
+/// downloaded file bytes and must never be used to verify (or reject) a download.
+pub fn extract_linked_etag_sha256(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_sha256_hex)
+}
+
+/// Probes the original `url` with a non-redirecting HEAD request to read the
+/// `x-linked-etag` (LFS SHA-256) from Hugging Face's initial `302` response before it
+/// redirects to the Xet CDN. Returns `None` on any error or when the header is absent,
+/// so verification falls back to the explicit digest (if any) without ever trusting the
+/// redirected CDN `etag`.
+async fn probe_linked_etag_sha256(url: &str, cancel: &CancellationToken) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("OpenSkydive/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        r = client.head(url).send() => r.ok()?,
+    };
+    extract_linked_etag_sha256(resp.headers())
+}
+
 /// Chooses the best matching official `llama.cpp` prebuilt binary asset for `(target, backend)`.
 pub fn select_llama_release_asset(
     assets: &[ReleaseAssetInfo],
@@ -585,7 +617,15 @@ pub async fn download_file_resumable_verified(
     let part_path = tmp_dir.join(&safe_part_name);
 
     let max_attempts = 3usize;
-    let mut server_etag_sha256: Option<String> = None;
+    let explicit_sha256 = expected_sha256.and_then(parse_sha256_hex);
+    // Hugging Face's `/resolve/` origin returns the real file SHA-256 in `x-linked-etag`
+    // on its `302` before redirecting to the Xet CDN. Ask before the download so the
+    // redirected CDN response's generic `etag` (a Xet hash) can never masquerade as it.
+    let mut server_linked_etag_sha256: Option<String> = if explicit_sha256.is_none() {
+        probe_linked_etag_sha256(url, cancel).await
+    } else {
+        None
+    };
 
     for attempt in 1..=max_attempts {
         if cancel.is_cancelled() {
@@ -639,16 +679,11 @@ pub async fn download_file_resumable_verified(
             });
         }
 
-        // Capture Hugging Face LFS SHA-256 header when present
-        if server_etag_sha256.is_none() {
-            for hdr_name in ["x-linked-etag", "etag"] {
-                if let Some(val) = resp.headers().get(hdr_name).and_then(|v| v.to_str().ok()) {
-                    if let Some(hex) = parse_sha256_hex(val) {
-                        server_etag_sha256 = Some(hex);
-                        break;
-                    }
-                }
-            }
+        // Only trust `x-linked-etag` from a response that was NOT redirected (direct mirror,
+        // or a server without redirect support). A redirected CDN's `etag` is a Xet hash,
+        // never the file SHA-256, so it is ignored here.
+        if server_linked_etag_sha256.is_none() && resp.url().as_str() == url {
+            server_linked_etag_sha256 = extract_linked_etag_sha256(resp.headers());
         }
 
         let is_resumed = status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0;
@@ -750,9 +785,9 @@ pub async fn download_file_resumable_verified(
         }
 
         let actual_sha256 = compute_file_sha256(&part_path)?;
-        let expected_opt = expected_sha256
-            .and_then(parse_sha256_hex)
-            .or(server_etag_sha256.clone());
+        let expected_opt = explicit_sha256
+            .clone()
+            .or_else(|| server_linked_etag_sha256.clone());
 
         if let Some(expected) = expected_opt {
             if !actual_sha256.eq_ignore_ascii_case(&expected) {
@@ -1324,6 +1359,145 @@ mod tests {
                 .name,
             "llama-b5120-bin-ubuntu-x64.tar.gz"
         );
+    }
+
+    #[test]
+    fn extract_linked_etag_ignores_generic_etag_xet_hash() {
+        let expected = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4";
+        let xet_hash = "1d203c2196991da08bc5b191ab4727516f476f3167e3276f75a0c5257493aadb";
+
+        // Xet CDN response: only `etag` (= xetHash) is present, which is NOT a file SHA-256.
+        let mut cdn_headers = reqwest::header::HeaderMap::new();
+        cdn_headers.insert("etag", format!("\"{}\"", xet_hash).parse().unwrap());
+        cdn_headers.insert("x-xet-hash", xet_hash.parse().unwrap());
+        assert_eq!(extract_linked_etag_sha256(&cdn_headers), None);
+
+        // HF origin response: `x-linked-etag` wins even when a generic `etag` is also present.
+        let mut origin_headers = reqwest::header::HeaderMap::new();
+        origin_headers.insert("etag", format!("\"{}\"", xet_hash).parse().unwrap());
+        origin_headers.insert(
+            "x-linked-etag",
+            format!("\"{}\"", expected).parse().unwrap(),
+        );
+        assert_eq!(
+            extract_linked_etag_sha256(&origin_headers).as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn xet_redirect_verifies_with_linked_etag_not_cdn_etag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        const PAYLOAD: &[u8] = b"GGUF_XET_REDIRECT_PAYLOAD_0123456789";
+        let real_sha = format!("{:x}", Sha256::digest(PAYLOAD));
+        let xet_hash = "1d203c2196991da08bc5b191ab4727516f476f3167e3276f75a0c5257493aadb";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{}", addr);
+        let base_srv = base.clone();
+        let real_sha_srv = real_sha.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let base = base_srv.clone();
+                let real_sha = real_sha_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+
+                    if path == "/resolve/good.gguf" || path == "/resolve/bad.gguf" {
+                        // HF `/resolve/` origin: 302 with the real LFS SHA-256 in x-linked-etag
+                        let linked = if path.ends_with("good.gguf") {
+                            real_sha
+                        } else {
+                            "0".repeat(64)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {}/xet-cdn/good.gguf\r\nx-linked-etag: \"{}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            base, linked
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if path == "/xet-cdn/good.gguf" {
+                        // Xet CDN: only `etag` = xetHash (not the file SHA-256)
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\netag: \"{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            xet_hash,
+                            PAYLOAD.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(PAYLOAD).await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = LocalLlmPaths::from_app_data_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let client = build_download_client().unwrap();
+
+        // 1. Valid download: the 302's x-linked-etag matches the file → must succeed and
+        //    must NOT be rejected because the CDN etag is a Xet hash.
+        let (bytes, sha) = download_file_resumable_verified(
+            &client,
+            &format!("{}/resolve/good.gguf", base),
+            &paths.tmp_root,
+            &paths.models_root.join("good.gguf"),
+            "model",
+            "good.gguf",
+            1,
+            1,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, PAYLOAD.len() as u64);
+        assert_eq!(sha, real_sha);
+        assert_eq!(
+            std::fs::read(paths.models_root.join("good.gguf")).unwrap(),
+            PAYLOAD
+        );
+
+        // 2. Mismatching x-linked-etag is still rejected and the partial file removed.
+        let bad = download_file_resumable_verified(
+            &client,
+            &format!("{}/resolve/bad.gguf", base),
+            &paths.tmp_root,
+            &paths.models_root.join("bad.gguf"),
+            "model",
+            "bad.gguf",
+            1,
+            1,
+            None,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(bad.is_err());
+        assert!(!paths.models_root.join("bad.gguf").exists());
+        assert!(!paths.tmp_root.join("bad.gguf.part").exists());
     }
 
     #[test]
