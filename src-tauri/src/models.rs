@@ -484,6 +484,48 @@ impl Default for AgentSettings {
     }
 }
 
+/// Optional on-demand local LLM (llama.cpp / llama-server) settings.
+/// Strictly opt-in (`enabled: false` by default) with zero impact on existing users.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalLlmSettings {
+    pub enabled: bool,
+    pub selected_model_id: String,
+    /// Optional manual backend override: `None` = Auto, or `Some("cuda" | "vulkan" | "cpu")`.
+    pub backend_override: Option<String>,
+    /// Hugging Face Hub (or compatible mirror) base URL for GGUF & mmproj downloads.
+    pub hf_mirror_base_url: String,
+    /// Configurable llama.cpp release tag (`"latest"` or pinned release such as `"b5120"`).
+    pub llama_cpp_release_tag: String,
+    /// Context window size passed to `llama-server --ctx-size`.
+    pub context_size: u32,
+    /// Optional GPU layer offload override (`None` = auto based on hardware/VRAM).
+    pub gpu_layers: Option<i32>,
+    /// Optional fixed localhost port (`None` = automatic free port on 127.0.0.1).
+    pub preferred_port: Option<u16>,
+    /// Endpoint ID registered in SQLite by the local inference manager.
+    pub managed_endpoint_id: Option<String>,
+    /// Tracks whether the user dismissed the Quick Start local model suggestion.
+    pub onboarding_dismissed: bool,
+}
+
+impl Default for LocalLlmSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            selected_model_id: "qwen3.5-4b-q4".to_string(),
+            backend_override: None,
+            hf_mirror_base_url: "https://huggingface.co".to_string(),
+            llama_cpp_release_tag: "latest".to_string(),
+            context_size: 8192,
+            gpu_layers: None,
+            preferred_port: None,
+            managed_endpoint_id: None,
+            onboarding_dismissed: false,
+        }
+    }
+}
+
 /// Complete application settings persisted in SQLite.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -496,6 +538,8 @@ pub struct AppSettings {
     pub appearance: AppearanceSettings,
     pub privacy: PrivacySettings,
     pub agent: AgentSettings,
+    #[serde(default)]
+    pub local_llm: LocalLlmSettings,
 }
 
 impl Default for AppSettings {
@@ -509,6 +553,7 @@ impl Default for AppSettings {
             appearance: AppearanceSettings::default(),
             privacy: PrivacySettings::default(),
             agent: AgentSettings::default(),
+            local_llm: LocalLlmSettings::default(),
         }
     }
 }

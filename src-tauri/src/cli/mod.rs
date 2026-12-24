@@ -393,6 +393,33 @@ pub enum CliCommand {
         path_a: String,
         path_b: String,
     },
+    LocalStatus {
+        as_json: bool,
+    },
+    LocalStart {
+        model_id: Option<String>,
+        backend: Option<String>,
+        port: Option<u16>,
+        as_json: bool,
+    },
+    LocalStop {
+        as_json: bool,
+    },
+    LocalInstall {
+        model_id: Option<String>,
+        backend: Option<String>,
+        mirror: Option<String>,
+        release_tag: Option<String>,
+        install_binary: bool,
+        install_model: bool,
+        confirmed: bool,
+    },
+    LocalUninstall {
+        remove_binaries: bool,
+        remove_models: bool,
+        remove_endpoint: bool,
+        confirmed: bool,
+    },
 }
 
 pub fn cli_usage() -> &'static str {
@@ -544,6 +571,14 @@ COMMANDS:
   env [--json]                     Show resolved app data, SQLite DB, log, and backup disk footprint
   audit export [--out <file>] [--limit <n>]
                                    Export a strictly redacted JSON audit bundle (zero secrets)
+  local status [--json]            Show hardware detection, llama.cpp install, models & server status
+  local install [--model <id>] [--backend <auto|cuda|vulkan|cpu>] [--mirror <url>] --yes
+                                   Download optional llama.cpp binary + matching vision model/mmproj
+  local start [--model <id>] [--port <n>] [--json]
+                                   Launch managed localhost-only llama-server and register endpoint
+  local stop [--json]              Stop the managed local llama-server gracefully
+  local uninstall [--binaries] [--models] [--endpoint] [--all] --yes
+                                   Selectively remove managed local LLM binaries, models, or endpoint
   help [topic]                     Show full usage or focused help for a specific command topic
   logs [--level <lvl>] [--limit <n>] [--json] | logs clear
                                    Tail or clear local secret-redacted diagnostic logs
@@ -762,6 +797,19 @@ pub fn cli_topic_help(topic: &str) -> Option<&'static str> {
              SUBCOMMANDS:\n\
                get [--redact]   Read OS clipboard text (--redact masks API keys & tokens)\n\
                set <text|->     Write text (or stdin via '-') to the OS clipboard",
+        ),
+        "local" | "llama" => Some(
+            "skydive local <status|install|start|stop|uninstall>\n\n\
+             Manage optional on-demand local vision LLM inference powered by llama.cpp (localhost-only).\n\n\
+             SUBCOMMANDS:\n\
+               status [--json]                                        Inspect hardware, backend, models & server\n\
+               install [--model <id>] [--backend <auto|cuda|vulkan|cpu>] [--mirror <url>] --yes\n\
+                                                                      Download llama.cpp + GGUF & matching --mmproj\n\
+               start [--model <id>] [--backend <b|auto>] [--port <n>] [--json]\n\
+                                                                      Start managed 127.0.0.1 llama-server & register endpoint\n\
+               stop [--json]                                          Gracefully stop managed llama-server\n\
+               uninstall [--binaries] [--models] [--endpoint] [--all] --yes\n\
+                                                                      Selectively remove managed binaries, models, or endpoint",
         ),
         _ => None,
     }
@@ -2950,6 +2998,206 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "local" | "llama" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("status");
+            match sub {
+                "status" | "info" => {
+                    let mut as_json = false;
+                    for a in &args[2..] {
+                        match a.as_str() {
+                            "--json" => as_json = true,
+                            other => {
+                                return Err(format!("Unknown 'local status' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::LocalStatus { as_json })
+                }
+                "start" | "up" => {
+                    let mut model_id = None;
+                    let mut backend = None;
+                    let mut port = None;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--model" | "-m" => {
+                                model_id = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--model requires a model ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--backend" | "-b" => {
+                                backend = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| {
+                                            "--backend requires auto, cuda, vulkan, or cpu"
+                                                .to_string()
+                                        })?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--port" | "-p" => {
+                                let raw = args
+                                    .get(i + 1)
+                                    .ok_or_else(|| "--port requires a port number".to_string())?;
+                                let parsed: u16 = raw
+                                    .parse()
+                                    .map_err(|_| format!("Invalid --port '{}'", raw))?;
+                                if parsed < 1024 {
+                                    return Err("--port must be >= 1024".into());
+                                }
+                                port = Some(parsed);
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'local start' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::LocalStart {
+                        model_id,
+                        backend,
+                        port,
+                        as_json,
+                    })
+                }
+                "stop" | "down" => {
+                    let mut as_json = false;
+                    for a in &args[2..] {
+                        match a.as_str() {
+                            "--json" => as_json = true,
+                            other => {
+                                return Err(format!("Unknown 'local stop' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::LocalStop { as_json })
+                }
+                "install" | "setup" => {
+                    let mut model_id = None;
+                    let mut backend = None;
+                    let mut mirror = None;
+                    let mut release_tag = None;
+                    let mut binary_only = false;
+                    let mut model_only = false;
+                    let mut confirmed = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--model" | "-m" => {
+                                model_id = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--model requires a model ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--backend" | "-b" => {
+                                backend = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| {
+                                            "--backend requires auto, cuda, vulkan, or cpu"
+                                                .to_string()
+                                        })?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--mirror" => {
+                                mirror = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--mirror requires a base URL".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--release" => {
+                                release_tag = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--release requires a release tag".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--binary-only" => {
+                                binary_only = true;
+                                i += 1;
+                            }
+                            "--model-only" => {
+                                model_only = true;
+                                i += 1;
+                            }
+                            "--yes" | "-y" => {
+                                confirmed = true;
+                                i += 1;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'local install' option '{}'", other))
+                            }
+                        }
+                    }
+                    let (install_binary, install_model) = match (binary_only, model_only) {
+                        (true, false) => (true, false),
+                        (false, true) => (false, true),
+                        _ => (true, true),
+                    };
+                    Ok(CliCommand::LocalInstall {
+                        model_id,
+                        backend,
+                        mirror,
+                        release_tag,
+                        install_binary,
+                        install_model,
+                        confirmed,
+                    })
+                }
+                "uninstall" | "remove" => {
+                    let mut remove_binaries = false;
+                    let mut remove_models = false;
+                    let mut remove_endpoint = false;
+                    let mut all = false;
+                    let mut confirmed = false;
+                    for a in &args[2..] {
+                        match a.as_str() {
+                            "--binaries" | "--binary" => remove_binaries = true,
+                            "--models" | "--model" => remove_models = true,
+                            "--endpoint" => remove_endpoint = true,
+                            "--all" => all = true,
+                            "--yes" | "-y" => confirmed = true,
+                            other => {
+                                return Err(format!(
+                                    "Unknown 'local uninstall' option '{}'",
+                                    other
+                                ))
+                            }
+                        }
+                    }
+                    if all || (!remove_binaries && !remove_models && !remove_endpoint) {
+                        remove_binaries = true;
+                        remove_models = true;
+                        remove_endpoint = true;
+                    }
+                    Ok(CliCommand::LocalUninstall {
+                        remove_binaries,
+                        remove_models,
+                        remove_endpoint,
+                        confirmed,
+                    })
+                }
+                other => Err(format!(
+                    "Unknown 'local' subcommand '{}'. Use status, install, start, stop, or uninstall.",
+                    other
+                )),
+            }
+        }
         other => Err(format!(
             "Unknown command '{}'. Run 'skydive --help' for usage.",
             other
@@ -3042,8 +3290,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit local stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --backend --port --mirror --release --binary-only --model-only --binaries --models --all --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -3104,7 +3352,10 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "get set --redact" -- "$cur") )
             ;;
         help)
-            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard" -- "$cur") )
+            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard local" -- "$cur") )
+            ;;
+        local)
+            COMPREPLY=( $(compgen -W "status install start stop uninstall --model --backend --port --mirror --release --binary-only --model-only --binaries --models --endpoint --all --yes --json" -- "$cur") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
@@ -3156,6 +3407,7 @@ complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search 
 complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export checkpoints"
 complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore diff delete prune clear"
 complete -c skydive -n "__fish_seen_subcommand_from audit" -a "export"
+complete -c skydive -n "__fish_seen_subcommand_from local" -a "status install start stop uninstall"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -6847,6 +7099,209 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::LocalStatus { as_json } => {
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let st = mgr.get_status()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+                return Ok(0);
+            }
+            println!("Open Skydive Local LLM (llama.cpp)");
+            println!("  Enabled          : {}", if st.settings.enabled { "yes" } else { "no (opt-in)" });
+            println!(
+                "  Hardware         : {}/{} | RAM {} MB (avail {} MB) | Dedicated VRAM {}",
+                st.hardware.os,
+                st.hardware.arch,
+                st.hardware.total_ram_mb,
+                st.hardware.available_ram_mb,
+                st.hardware
+                    .best_dedicated_vram_mb
+                    .map(|v| format!("{} MB", v))
+                    .unwrap_or_else(|| "none detected".into())
+            );
+            println!(
+                "  Backend          : {} (auto: {}){}",
+                st.backend.selected.label(),
+                st.backend.auto_recommended.label(),
+                if st.backend.is_override { " [override]" } else { "" }
+            );
+            if let Some(w) = &st.backend.warning {
+                println!("  Backend Warning  : {}", w);
+            }
+            println!(
+                "  llama.cpp Binary : {}",
+                st.installed_binary
+                    .as_ref()
+                    .map(|b| format!("{} ({:?}) -> {}", b.release_tag, b.backend, b.executable_path))
+                    .unwrap_or_else(|| "not installed".into())
+            );
+            println!(
+                "  Selected Model   : {} ({} installed)",
+                st.settings.selected_model_id,
+                st.installed_models.len()
+            );
+            println!(
+                "  Server Status    : {:?}{}{}",
+                st.server.status,
+                st.server
+                    .pid
+                    .map(|p| format!(" (PID {})", p))
+                    .unwrap_or_default(),
+                st.server
+                    .endpoint_url
+                    .as_ref()
+                    .map(|u| format!(" -> {}", u))
+                    .unwrap_or_default()
+            );
+            println!("  Managed Data Dir : {}", st.data_root);
+            Ok(0)
+        }
+        CliCommand::LocalInstall {
+            model_id,
+            backend,
+            mirror,
+            release_tag,
+            install_binary,
+            install_model,
+            confirmed,
+        } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "Downloading llama.cpp and multi-GB vision model files requires explicit confirmation. Re-run with '--yes'."
+                        .into(),
+                ));
+            }
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let cb: crate::local_llm::installer::ProgressCallback = Arc::new(|ev| {
+                if let Some(total) = ev.total_bytes {
+                    println!(
+                        "[{:>5.1}%] {} ({:.1} / {:.1} MB)",
+                        ev.overall_percent,
+                        ev.message,
+                        ev.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0)
+                    );
+                } else if !ev.message.is_empty() {
+                    println!("[{:>5.1}%] {}", ev.overall_percent, ev.message);
+                }
+            });
+            let st = mgr
+                .install(
+                    crate::local_llm::LocalLlmInstallRequest {
+                        confirmed: true,
+                        model_id,
+                        backend_override: backend,
+                        hf_mirror_base_url: mirror,
+                        release_tag,
+                        install_binary,
+                        install_model,
+                        force_reinstall_binary: false,
+                    },
+                    Some(cb),
+                )
+                .await?;
+            println!(
+                "Local LLM installation ready. Run 'skydive local start' to launch llama-server (model={}).",
+                st.settings.selected_model_id
+            );
+            Ok(0)
+        }
+        CliCommand::LocalStart {
+            model_id,
+            backend,
+            port,
+            as_json,
+        } => {
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            if model_id.is_some() || backend.is_some() || port.is_some() {
+                let mut cur = db.load_settings()?.local_llm;
+                if let Some(mid) = model_id {
+                    cur.selected_model_id = mid;
+                }
+                if let Some(b) = backend {
+                    cur.backend_override = if b.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        Some(b.to_ascii_lowercase())
+                    };
+                }
+                if let Some(p) = port {
+                    cur.preferred_port = Some(p);
+                }
+                mgr.save_local_settings(cur).await?;
+            }
+            let st = mgr.start_server(true).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Started managed local llama-server -> {} (PID {:?}, model={})",
+                    st.server.endpoint_url.as_deref().unwrap_or("unknown"),
+                    st.server.pid,
+                    st.settings.selected_model_id
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::LocalStop { as_json } => {
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let st = mgr.stop_server().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!("Managed local llama-server is now stopped.");
+            }
+            Ok(0)
+        }
+        CliCommand::LocalUninstall {
+            remove_binaries,
+            remove_models,
+            remove_endpoint,
+            confirmed,
+        } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "Refusing to remove local LLM files or configuration without '--yes'. Re-run with '--yes'."
+                        .into(),
+                ));
+            }
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let res = mgr
+                .uninstall(crate::local_llm::LocalLlmUninstallRequest {
+                    confirmed: true,
+                    remove_binaries,
+                    remove_models,
+                    remove_endpoint,
+                })
+                .await?;
+            println!("{}", res.summary);
+            Ok(0)
+        }
         _ => Ok(0),
     }
 }
@@ -8271,5 +8726,84 @@ mod tests {
         assert!(bash.contains("hash diff"));
         assert!(bash.contains("diff delete prune clear"));
         assert!(bash.contains("export import"));
+    }
+
+    #[test]
+    fn parses_v070_local_llm_cli_commands_and_preserves_endpoints_scan_import() {
+        assert_eq!(
+            parse_cli_args(&["local".into(), "status".into(), "--json".into()]),
+            Ok(CliCommand::LocalStatus { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "local".into(),
+                "start".into(),
+                "--model".into(),
+                "qwen3.5-4b-q4".into(),
+                "--backend".into(),
+                "vulkan".into(),
+                "--port".into(),
+                "18080".into()
+            ]),
+            Ok(CliCommand::LocalStart {
+                model_id: Some("qwen3.5-4b-q4".into()),
+                backend: Some("vulkan".into()),
+                port: Some(18080),
+                as_json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["local".into(), "stop".into()]),
+            Ok(CliCommand::LocalStop { as_json: false })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "local".into(),
+                "install".into(),
+                "--model".into(),
+                "qwen3.5-9b-q4".into(),
+                "--mirror".into(),
+                "https://hf-mirror.com".into(),
+                "--yes".into()
+            ]),
+            Ok(CliCommand::LocalInstall {
+                model_id: Some("qwen3.5-9b-q4".into()),
+                backend: None,
+                mirror: Some("https://hf-mirror.com".into()),
+                release_tag: None,
+                install_binary: true,
+                install_model: true,
+                confirmed: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "local".into(),
+                "uninstall".into(),
+                "--binaries".into(),
+                "--yes".into()
+            ]),
+            Ok(CliCommand::LocalUninstall {
+                remove_binaries: true,
+                remove_models: false,
+                remove_endpoint: false,
+                confirmed: true,
+            })
+        );
+        // Reject privileged port < 1024
+        assert!(parse_cli_args(&["local".into(), "start".into(), "--port".into(), "80".into()]).is_err());
+
+        // Mandatory backward compatibility: skydive endpoints scan --import MUST keep working!
+        assert_eq!(
+            parse_cli_args(&["endpoints".into(), "scan".into(), "--import".into()]),
+            Ok(CliCommand::EndpointsScan {
+                import_found: true,
+                as_json: false,
+            })
+        );
+        assert!(cli_topic_help("local").is_some());
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            assert!(generate_shell_completions(shell).unwrap().contains("local"));
+        }
     }
 }

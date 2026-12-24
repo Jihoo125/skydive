@@ -166,6 +166,19 @@ export interface AgentSettings {
   fallback_endpoint_id?: string | null;
 }
 
+export interface LocalLlmSettings {
+  enabled: boolean;
+  selected_model_id: string;
+  backend_override: string | null;
+  hf_mirror_base_url: string;
+  llama_cpp_release_tag: string;
+  context_size: number;
+  gpu_layers: number | null;
+  preferred_port: number | null;
+  managed_endpoint_id: string | null;
+  onboarding_dismissed: boolean;
+}
+
 export interface AppSettings {
   observation: ObservationPermissions;
   execution: ExecutionPermissions;
@@ -175,6 +188,7 @@ export interface AppSettings {
   appearance: AppearanceSettings;
   privacy: PrivacySettings;
   agent: AgentSettings;
+  local_llm?: LocalLlmSettings;
 }
 
 export interface MonitorInfo {
@@ -548,4 +562,168 @@ export interface UpdateCheckResult {
   update_available: boolean;
   release_url: string;
   release_notes: string;
+}
+
+export type LocalBackend = "cuda" | "vulkan" | "cpu";
+export type FitStatus = "recommended" | "compatible_with_warning" | "exceeds_memory";
+
+export interface GpuDeviceInfo {
+  vendor: string;
+  name: string;
+  dedicated_vram_mb: number | null;
+  is_integrated_or_unified: boolean;
+  cuda_compatible: boolean;
+  vulkan_compatible: boolean;
+  driver_version: string | null;
+}
+
+export interface HardwareProfile {
+  os: string;
+  arch: string;
+  platform_supported: boolean;
+  total_ram_mb: number;
+  available_ram_mb: number;
+  gpus: GpuDeviceInfo[];
+  best_dedicated_vram_mb: number | null;
+  nvidia_driver_version: string | null;
+  cuda_available: boolean;
+  vulkan_available: boolean;
+  notes: string[];
+}
+
+export interface BackendSelection {
+  selected: LocalBackend;
+  auto_recommended: LocalBackend;
+  is_override: boolean;
+  validated: boolean;
+  warning: string | null;
+  reason: string;
+}
+
+export interface LocalVisionModelSpec {
+  id: string;
+  display_name: string;
+  tier_label: string;
+  architecture: string;
+  supports_vision: boolean;
+  repo_id: string;
+  revision: string;
+  gguf_filename: string;
+  mmproj_filename: string;
+  estimated_gguf_bytes: number;
+  estimated_mmproj_bytes: number;
+  min_recommended_vram_mb: number;
+  min_recommended_ram_mb: number;
+  kv_cache_mb_per_8k_ctx: number;
+  min_llama_cpp_build: number;
+  notes: string;
+}
+
+export interface ModelRecommendation {
+  model: LocalVisionModelSpec;
+  fit: FitStatus;
+  is_top_pick: boolean;
+  estimated_runtime_memory_mb: number;
+  recommended_gpu_layers: number;
+  vision_compatible: boolean;
+  warnings: string[];
+  rationale: string;
+}
+
+export interface InstalledBinaryManifest {
+  release_tag: string;
+  build_number: number | null;
+  backend: LocalBackend;
+  platform: string;
+  executable_path: string;
+  bin_dir: string;
+  archive_name: string;
+  archive_sha256: string | null;
+  installed_at: string;
+}
+
+export interface InstalledModelManifest {
+  model_id: string;
+  display_name: string;
+  architecture: string;
+  supports_vision: boolean;
+  repo_id: string;
+  revision: string;
+  gguf_filename: string;
+  mmproj_filename: string;
+  gguf_path: string;
+  mmproj_path: string;
+  gguf_bytes: number;
+  mmproj_bytes: number;
+  gguf_sha256: string;
+  mmproj_sha256: string;
+  installed_at: string;
+}
+
+export type LocalServerState =
+  | { state: "stopped" }
+  | { state: "starting" }
+  | { state: "running" }
+  | { state: "stopping" }
+  | { state: "crashed"; message: string }
+  | { state: "error"; message: string };
+
+export interface ProcessStatusView {
+  status: LocalServerState;
+  pid: number | null;
+  port: number | null;
+  endpoint_url: string | null;
+  model_id: string | null;
+  logs: string[];
+}
+
+export interface LocalLlmProgressEvent {
+  active: boolean;
+  stage: string;
+  file_name: string;
+  file_index: number;
+  total_files: number;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  overall_percent: number;
+  message: string;
+}
+
+export interface LocalLlmStatusSnapshot {
+  settings: LocalLlmSettings;
+  hardware: HardwareProfile;
+  backend: BackendSelection;
+  recommendations: ModelRecommendation[];
+  installed_binary: InstalledBinaryManifest | null;
+  installed_models: InstalledModelManifest[];
+  server: ProcessStatusView;
+  download_progress: LocalLlmProgressEvent | null;
+  managed_endpoint_exists: boolean;
+  data_root: string;
+}
+
+export interface LocalLlmInstallRequest {
+  confirmed: boolean;
+  model_id?: string | null;
+  backend_override?: string | null;
+  hf_mirror_base_url?: string | null;
+  release_tag?: string | null;
+  install_binary: boolean;
+  install_model: boolean;
+  force_reinstall_binary?: boolean;
+}
+
+export interface LocalLlmUninstallRequest {
+  confirmed: boolean;
+  remove_binaries: boolean;
+  remove_models: boolean;
+  remove_endpoint: boolean;
+}
+
+export interface LocalLlmUninstallResult {
+  stopped_server: boolean;
+  removed_binaries: boolean;
+  removed_models: boolean;
+  removed_endpoint: boolean;
+  summary: string;
 }

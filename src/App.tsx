@@ -196,6 +196,8 @@ export const App: React.FC = () => {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("endpoints");
+  const [endpointsSubTab, setEndpointsSubTab] = useState<"endpoints" | "local">("endpoints");
+  const [quickStartDismissed, setQuickStartDismissed] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [partyMode, setPartyMode] = useState(false);
   const [confettiBurstId, setConfettiBurstId] = useState(0);
@@ -1477,6 +1479,7 @@ export const App: React.FC = () => {
             className="btn"
             onClick={() => {
               setSettingsTab("endpoints");
+              setEndpointsSubTab("endpoints");
               setSettingsOpen(true);
             }}
           >
@@ -1487,21 +1490,47 @@ export const App: React.FC = () => {
       </header>
 
       <main className="workspace-container">
-        {endpoints.length === 0 && (
-          <div className="setup-banner">
-            <div>
-              <strong>Connect your AI endpoint to begin.</strong> Open Skydive works with OpenAI, OpenAI-compatible gateways, local Ollama/LM Studio/vLLM servers, and custom providers.
+        {endpoints.length === 0 && !quickStartDismissed && (
+          <div className="setup-banner" data-testid="quick-start-banner">
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <div>
+                <strong>Connect your AI endpoint to begin.</strong> Open Skydive works with OpenAI, OpenAI-compatible gateways, local Ollama/LM Studio/vLLM servers, and custom providers.
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                Prefer 100% local vision AI? Choose <strong>Use Local Model</strong> to download <code>llama.cpp</code> and a compatible local vision model on demand (optional — nothing downloads until you confirm).
+              </div>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                setSettingsTab("endpoints");
-                setSettingsOpen(true);
-              }}
-            >
-              Configure AI Endpoint
-            </button>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setSettingsTab("endpoints");
+                  setEndpointsSubTab("endpoints");
+                  setSettingsOpen(true);
+                }}
+              >
+                Configure AI Endpoint
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setSettingsTab("endpoints");
+                  setEndpointsSubTab("local");
+                  setSettingsOpen(true);
+                }}
+              >
+                Use Local Model (auto-install llama.cpp)
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setQuickStartDismissed(true)}
+              >
+                Skip
+              </button>
+            </div>
           </div>
         )}
 
@@ -1754,6 +1783,7 @@ export const App: React.FC = () => {
       <SettingsModal
         open={settingsOpen}
         initialTab={settingsTab}
+        initialEndpointsSubTab={endpointsSubTab}
         settings={settings}
         endpoints={endpoints}
         onClose={() => setSettingsOpen(false)}

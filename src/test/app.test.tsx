@@ -2904,4 +2904,335 @@ describe("Open Skydive Frontend", () => {
       );
     });
   });
+
+  it("supports v0.7.0 Quick Start opt-in local LLM banner and Settings Local Model explicit download/uninstall confirmations", async () => {
+    const sampleLocalStatus = {
+      settings: {
+        enabled: false,
+        selected_model_id: "qwen3.5-4b-q4",
+        backend_override: null,
+        hf_mirror_base_url: "https://huggingface.co",
+        llama_cpp_release_tag: "latest",
+        context_size: 8192,
+        gpu_layers: null,
+        preferred_port: null,
+        managed_endpoint_id: null,
+        onboarding_dismissed: false,
+      },
+      hardware: {
+        os: "windows",
+        arch: "x86_64",
+        platform_supported: true,
+        total_ram_mb: 16384,
+        available_ram_mb: 11200,
+        gpus: [
+          {
+            vendor: "NVIDIA",
+            name: "NVIDIA GeForce RTX 4060",
+            dedicated_vram_mb: 8192,
+            is_integrated_or_unified: false,
+            cuda_compatible: true,
+            vulkan_compatible: true,
+            driver_version: "560.94",
+          },
+        ],
+        best_dedicated_vram_mb: 8192,
+        nvidia_driver_version: "560.94",
+        cuda_available: true,
+        vulkan_available: true,
+        notes: [],
+      },
+      backend: {
+        selected: "cuda",
+        auto_recommended: "cuda",
+        is_override: false,
+        validated: true,
+        warning: null,
+        reason: "Compatible NVIDIA GPU & driver (560.94) detected; CUDA selected.",
+      },
+      recommendations: [
+        {
+          model: {
+            id: "qwen3.5-4b-q4",
+            display_name: "Qwen3.5-4B Vision (Q4_K_M)",
+            tier_label: "6–8 GB VRAM (Balanced Starter)",
+            architecture: "qwen3vl",
+            supports_vision: true,
+            repo_id: "unsloth/Qwen3.5-4B-GGUF",
+            revision: "main",
+            gguf_filename: "Qwen3.5-4B-Q4_K_M.gguf",
+            mmproj_filename: "mmproj-F16.gguf",
+            estimated_gguf_bytes: 2850000000,
+            estimated_mmproj_bytes: 520000000,
+            min_recommended_vram_mb: 5500,
+            min_recommended_ram_mb: 8192,
+            kv_cache_mb_per_8k_ctx: 512,
+            min_llama_cpp_build: 4800,
+            notes: "Fast vision model",
+          },
+          fit: "recommended",
+          is_top_pick: true,
+          estimated_runtime_memory_mb: 4750,
+          recommended_gpu_layers: 99,
+          vision_compatible: true,
+          warnings: [],
+          rationale: "Fits in dedicated VRAM with full GPU offload.",
+        },
+        {
+          model: {
+            id: "qwen3.5-27b-q4",
+            display_name: "Qwen3.5-27B Vision (Q4_K_M)",
+            tier_label: "16–24 GB VRAM (High Accuracy)",
+            architecture: "qwen3vl",
+            supports_vision: true,
+            repo_id: "unsloth/Qwen3.5-27B-GGUF",
+            revision: "main",
+            gguf_filename: "Qwen3.5-27B-Q4_K_M.gguf",
+            mmproj_filename: "mmproj-F16.gguf",
+            estimated_gguf_bytes: 16600000000,
+            estimated_mmproj_bytes: 850000000,
+            min_recommended_vram_mb: 16384,
+            min_recommended_ram_mb: 24576,
+            kv_cache_mb_per_8k_ctx: 1536,
+            min_llama_cpp_build: 4800,
+            notes: "High precision tier",
+          },
+          fit: "exceeds_memory",
+          is_top_pick: false,
+          estimated_runtime_memory_mb: 19200,
+          recommended_gpu_layers: 0,
+          vision_compatible: true,
+          warnings: ["May exceed available memory (requires ~19200 MB)."],
+          rationale: "Insufficient VRAM and RAM.",
+        },
+      ],
+      installed_binary: null,
+      installed_models: [],
+      server: {
+        status: { state: "stopped" },
+        pid: null,
+        port: null,
+        endpoint_url: null,
+        model_id: null,
+        logs: [],
+      },
+      download_progress: null,
+      managed_endpoint_exists: false,
+      data_root: "C:\\Users\\demo\\AppData\\Roaming\\org.openskydive.desktop\\local_llm",
+    };
+
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "get_local_llm_status") return sampleLocalStatus;
+      if (cmd === "install_local_llm") {
+        return {
+          ...sampleLocalStatus,
+          installed_binary: {
+            release_tag: "b5120",
+            build_number: 5120,
+            backend: "cuda",
+            platform: "windows-x86_64",
+            executable_path: "C:\\local_llm\\bin\\llama-server.exe",
+            bin_dir: "C:\\local_llm\\bin",
+            archive_name: "llama-b5120-bin-win-cuda-x64.zip",
+            archive_sha256: "abc",
+            installed_at: new Date().toISOString(),
+          },
+          installed_models: [
+            {
+              model_id: "qwen3.5-4b-q4",
+              display_name: "Qwen3.5-4B Vision (Q4_K_M)",
+              architecture: "qwen3vl",
+              supports_vision: true,
+              repo_id: "unsloth/Qwen3.5-4B-GGUF",
+              revision: "main",
+              gguf_filename: "Qwen3.5-4B-Q4_K_M.gguf",
+              mmproj_filename: "mmproj-F16.gguf",
+              gguf_path: "C:\\local_llm\\models\\qwen3.5-4b-q4\\Qwen3.5-4B-Q4_K_M.gguf",
+              mmproj_path: "C:\\local_llm\\models\\qwen3.5-4b-q4\\mmproj-F16.gguf",
+              gguf_bytes: 2850000000,
+              mmproj_bytes: 520000000,
+              gguf_sha256: "aaa",
+              mmproj_sha256: "bbb",
+              installed_at: new Date().toISOString(),
+            },
+          ],
+        };
+      }
+      if (cmd === "start_local_llm_server") {
+        return {
+          ...sampleLocalStatus,
+          settings: { ...sampleLocalStatus.settings, enabled: true },
+          server: {
+            status: { state: "running" },
+            pid: 4242,
+            port: 18420,
+            endpoint_url: "http://127.0.0.1:18420/v1",
+            model_id: "qwen3.5-4b-q4",
+            logs: ["ready"],
+          },
+        };
+      }
+      if (cmd === "uninstall_local_llm") {
+        return {
+          stopped_server: true,
+          removed_binaries: true,
+          removed_models: false,
+          removed_endpoint: true,
+          summary: "Removed llama.cpp binaries, local endpoint configuration.",
+        };
+      }
+      return undefined;
+    });
+
+    const { LocalModelPanel } = await import("@/components/LocalModelPanel");
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+    render(<LocalModelPanel onRefreshEndpoints={onRefresh} onNotify={onNotify} />);
+
+    // Hardware & model tiers render, including Exceeds Memory warning; zero downloads initiated automatically
+    expect(await screen.findByText(/NVIDIA GeForce RTX 4060/i)).toBeInTheDocument();
+    expect(screen.getByText(/Qwen3.5-4B Vision/i)).toBeInTheDocument();
+    expect(screen.getByText(/May exceed available memory/i)).toBeInTheDocument();
+    expect(mockedInvoke).not.toHaveBeenCalledWith("install_local_llm", expect.anything());
+
+    // Clicking Download opens explicit confirmation box first (still no download!)
+    fireEvent.click(screen.getByRole("button", { name: /Download and install local model/i }));
+    expect(screen.getByTestId("local-install-confirm")).toBeInTheDocument();
+    expect(mockedInvoke).not.toHaveBeenCalledWith("install_local_llm", expect.anything());
+
+    // Clicking Confirm & Start Download invokes install_local_llm with confirmed: true
+    fireEvent.click(screen.getByRole("button", { name: /Confirm and start download/i }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith(
+        "install_local_llm",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            confirmed: true,
+            model_id: "qwen3.5-4b-q4",
+            install_binary: true,
+            install_model: true,
+          }),
+        })
+      );
+    });
+
+    // After install completes, Start Local Server launches localhost server and refreshes endpoints
+    fireEvent.click(screen.getByRole("button", { name: /Start local llama server/i }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith("start_local_llm_server");
+      expect(onRefresh).toHaveBeenCalled();
+    });
+    expect(await screen.findByText("http://127.0.0.1:18420/v1")).toBeInTheDocument();
+
+    // Granular uninstall: uncheck models, confirm removal of binaries + endpoint only
+    fireEvent.click(screen.getByLabelText("Uninstall downloaded models"));
+    fireEvent.click(screen.getByRole("button", { name: /Request local LLM uninstall/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm local LLM uninstall/i }));
+    await waitFor(() => {
+      expect(mockedInvoke).toHaveBeenCalledWith("uninstall_local_llm", {
+        request: {
+          confirmed: true,
+          remove_binaries: true,
+          remove_models: false,
+          remove_endpoint: true,
+        },
+      });
+    });
+  });
+
+  it("exposes opt-in Use Local Model (auto-install llama.cpp) in Quick Start without triggering automatic downloads", async () => {
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "list_endpoints") return [];
+      if (cmd === "list_workflows") return [];
+      if (cmd === "list_task_sessions") return [];
+      if (cmd === "get_monitors") return [];
+      if (cmd === "get_agent_state") {
+        return {
+          session_id: null,
+          status: "idle",
+          instruction: null,
+          endpoint_id: null,
+          model_id: null,
+          step_number: 0,
+          max_steps: 25,
+          reasoning_summary: "",
+          plan_steps: [],
+          current_action: null,
+          final_message: null,
+          pending_approval: null,
+          pending_question: null,
+          error_message: null,
+          paused: false,
+        };
+      }
+      if (cmd === "get_local_llm_status") {
+        return {
+          settings: {
+            enabled: false,
+            selected_model_id: "qwen3.5-4b-q4",
+            backend_override: null,
+            hf_mirror_base_url: "https://huggingface.co",
+            llama_cpp_release_tag: "latest",
+            context_size: 8192,
+            gpu_layers: null,
+            preferred_port: null,
+            managed_endpoint_id: null,
+            onboarding_dismissed: false,
+          },
+          hardware: {
+            os: "windows",
+            arch: "x86_64",
+            platform_supported: true,
+            total_ram_mb: 16384,
+            available_ram_mb: 12000,
+            gpus: [],
+            best_dedicated_vram_mb: null,
+            nvidia_driver_version: null,
+            cuda_available: false,
+            vulkan_available: false,
+            notes: [],
+          },
+          backend: {
+            selected: "cpu",
+            auto_recommended: "cpu",
+            is_override: false,
+            validated: true,
+            warning: null,
+            reason: "CPU fallback.",
+          },
+          recommendations: [],
+          installed_binary: null,
+          installed_models: [],
+          server: {
+            status: { state: "stopped" },
+            pid: null,
+            port: null,
+            endpoint_url: null,
+            model_id: null,
+            logs: [],
+          },
+          download_progress: null,
+          managed_endpoint_exists: false,
+          data_root: "C:\\demo\\local_llm",
+        };
+      }
+      return undefined;
+    });
+
+    const { App } = await import("@/App");
+    render(<App />);
+
+    const banner = await screen.findByTestId("quick-start-banner");
+    expect(banner.textContent).toContain("Use Local Model (auto-install llama.cpp)");
+    // Strictly opt-in: neither get_local_llm_status nor install_local_llm is called on startup!
+    expect(mockedInvoke).not.toHaveBeenCalledWith("get_local_llm_status");
+    expect(mockedInvoke).not.toHaveBeenCalledWith("install_local_llm", expect.anything());
+
+    // Clicking the Quick Start local button opens Settings -> AI Endpoints -> Local Model
+    fireEvent.click(
+      screen.getByRole("button", { name: /Use Local Model \(auto-install llama\.cpp\)/i })
+    );
+    expect(await screen.findByTestId("local-model-panel")).toBeInTheDocument();
+    expect(mockedInvoke).not.toHaveBeenCalledWith("install_local_llm", expect.anything());
+  });
 });

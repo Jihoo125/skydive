@@ -74,3 +74,20 @@ Open Skydive never assumes an endpoint supports both OpenAI protocols. Select th
 - Clicking **Export JSON** saves a versioned JSON file containing your endpoint metadata and capabilities.
 - **API keys are never exported.** Any custom HTTP headers whose names match `Authorization`, `*api-key*`, `*secret*`, or `*token*` are also stripped automatically.
 - Clicking **Import JSON** validates and imports endpoints safely; re-enter API keys in Windows Credential Manager afterward.
+
+## Optional On-Demand Local Vision LLM (`llama.cpp`)
+
+Starting in **v0.7.0**, Open Skydive offers an optional, strictly opt-in managed `llama.cpp` (`llama-server`) integration accessible from Quick Start (**Use Local Model (auto-install llama.cpp)**), **Settings → AI Endpoints → Local Model**, or CLI (`skydive local`):
+
+- **Lightweight Default Install:** No `llama.cpp` binaries, GGUF weights, or `--mmproj` projectors are bundled with Open Skydive installers. Nothing downloads until you explicitly confirm.
+- **Hardware-Aware Recommendations:** Automatically inspects OS/arch (`Windows x64` / `Linux x64`), system RAM, and discrete GPU VRAM (never treating integrated/shared memory as dedicated VRAM), prioritizes `CUDA → Vulkan → CPU` with manual override, and warns whenever a model tier (`Qwen3.5-4B`, `Qwen3.5-9B Q4`, `Qwen3.5-27B Q4`, `Qwen4-35B-A3B`) may exceed available memory after KV cache, projector, and OS headroom.
+- **Verified Storage & Localhost-Only Binding:** Stores binaries under `<app_data_dir>/local_llm/bin/` and paired GGUF + `--mmproj` vision projectors under `<app_data_dir>/local_llm/models/` (with configurable Hugging Face mirror base URL, resumable HTTP Range downloads, SHA-256 verification, and cancellation cleanup). Launches `llama-server` strictly bound to `127.0.0.1:<port>` and registers `http://127.0.0.1:<port>/v1` through Open Skydive's standard OpenAI-compatible Chat Completions adapter.
+- **CLI Commands:**
+  ```bash
+  skydive local status [--json]
+  skydive local install [--model qwen3.5-4b-q4] [--mirror https://huggingface.co] --yes
+  skydive local start [--model qwen3.5-4b-q4] [--port 18080]
+  skydive local stop
+  skydive local uninstall [--binaries] [--models] [--endpoint] [--all] --yes
+  ```
+  Existing `skydive endpoints scan --import` discovery remains completely unaffected.

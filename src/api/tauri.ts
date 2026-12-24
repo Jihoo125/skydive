@@ -13,6 +13,12 @@ import type {
   EndpointTestResult,
   EndpointUpsertRequest,
   FileBackupRecord,
+  LocalLlmInstallRequest,
+  LocalLlmProgressEvent,
+  LocalLlmSettings,
+  LocalLlmStatusSnapshot,
+  LocalLlmUninstallRequest,
+  LocalLlmUninstallResult,
   MemoryItemRecord,
   MonitorInfo,
   OverlayUpdatePayload,
@@ -176,7 +182,22 @@ export const api = {
   installCliPath: () => invoke<CliPathStatus>("install_cli_path"),
   uninstallCliPath: () => invoke<CliPathStatus>("uninstall_cli_path"),
 
+  // Optional On-Demand Local LLM (llama.cpp)
+  getLocalLlmStatus: () => invoke<LocalLlmStatusSnapshot>("get_local_llm_status"),
+  detectLocalLlmHardware: () => invoke<LocalLlmStatusSnapshot>("detect_local_llm_hardware"),
+  saveLocalLlmSettings: (localSettings: LocalLlmSettings) =>
+    invoke<LocalLlmStatusSnapshot>("save_local_llm_settings", { localSettings }),
+  installLocalLlm: (request: LocalLlmInstallRequest) =>
+    invoke<LocalLlmStatusSnapshot>("install_local_llm", { request }),
+  cancelLocalLlmDownload: () => invoke<boolean>("cancel_local_llm_download"),
+  startLocalLlmServer: () => invoke<LocalLlmStatusSnapshot>("start_local_llm_server"),
+  stopLocalLlmServer: () => invoke<LocalLlmStatusSnapshot>("stop_local_llm_server"),
+  uninstallLocalLlm: (request: LocalLlmUninstallRequest) =>
+    invoke<LocalLlmUninstallResult>("uninstall_local_llm", { request }),
+
   // Events
+  onLocalLlmProgress: (cb: (payload: LocalLlmProgressEvent) => void): Promise<UnlistenFn> =>
+    listen<LocalLlmProgressEvent>("local-llm://progress", (e) => cb(e.payload)),
   onAgentState: (cb: (payload: AgentStateSnapshot) => void): Promise<UnlistenFn> =>
     listen<AgentStateSnapshot>("agent://state", (e) => cb(e.payload)),
   onStreamDelta: (cb: (payload: StreamDeltaPayload) => void): Promise<UnlistenFn> =>

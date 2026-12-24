@@ -4,6 +4,7 @@ pub mod cli;
 pub mod commands;
 pub mod error;
 pub mod interaction;
+pub mod local_llm;
 pub mod logging;
 pub mod models;
 pub mod overlay;
@@ -16,6 +17,7 @@ pub mod voice;
 use crate::agent::{TaskOrchestrator, TauriEventSink};
 use crate::ai::EndpointManager;
 use crate::commands::{register_global_shortcuts, AppState};
+use crate::local_llm::LocalLlmManager;
 use crate::logging::DiagnosticLogger;
 use crate::storage::credentials::default_credential_store;
 use crate::storage::Database;
@@ -73,6 +75,12 @@ pub fn run() {
                 TaskOrchestrator::new(db.clone(), endpoints.clone(), logger.clone());
             orchestrator.attach_vault(vault.clone());
             let voice = VoiceService::new(credentials, logger.clone());
+            let local_llm = LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
 
             orchestrator.attach_sink(Arc::new(TauriEventSink::new(app.handle().clone())));
 
@@ -121,6 +129,7 @@ pub fn run() {
                             "tray_quit" => {
                                 if let Some(st) = app_handle.try_state::<AppState>() {
                                     st.orchestrator.cancel_current_task();
+                                    st.local_llm.stop_server_sync();
                                 }
                                 app_handle.exit(0);
                             }
@@ -164,6 +173,7 @@ pub fn run() {
                 orchestrator,
                 vault,
                 voice,
+                local_llm,
                 logger,
             });
 
@@ -239,7 +249,22 @@ pub fn run() {
             commands::get_cli_path_status,
             commands::install_cli_path,
             commands::uninstall_cli_path,
+            commands::get_local_llm_status,
+            commands::detect_local_llm_hardware,
+            commands::save_local_llm_settings,
+            commands::install_local_llm,
+            commands::cancel_local_llm_download,
+            commands::start_local_llm_server,
+            commands::stop_local_llm_server,
+            commands::uninstall_local_llm,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Open Skydive");
+        .build(tauri::generate_context!())
+        .expect("error while building Open Skydive")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.local_llm.stop_server_sync();
+                }
+            }
+        });
 }

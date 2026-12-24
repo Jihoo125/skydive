@@ -54,6 +54,7 @@ export type SettingsTab =
 interface SettingsModalProps {
   open: boolean;
   initialTab: SettingsTab;
+  initialEndpointsSubTab?: "endpoints" | "local";
   settings: AppSettings;
   endpoints: EndpointConfig[];
   onClose: () => void;
@@ -66,6 +67,7 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   initialTab,
+  initialEndpointsSubTab = "endpoints",
   settings,
   endpoints,
   onClose,
@@ -356,6 +358,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {tab === "endpoints" && (
               <EndpointManager
                 endpoints={endpoints}
+                initialSubTab={initialEndpointsSubTab}
                 onRefresh={onRefreshEndpoints}
                 onNotify={onNotify}
               />

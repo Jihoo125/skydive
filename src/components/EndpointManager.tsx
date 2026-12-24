@@ -16,6 +16,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, formatError } from "@/api/tauri";
+import { LocalModelPanel } from "@/components/LocalModelPanel";
 import type {
   ApiProtocol,
   DiscoveredLocalModel,
@@ -25,6 +26,7 @@ import type {
 
 interface EndpointManagerProps {
   endpoints: EndpointConfig[];
+  initialSubTab?: "endpoints" | "local";
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, kind?: "info" | "success" | "error") => void;
 }
@@ -177,12 +179,18 @@ function createBlankEndpoint(tpl: ProviderTemplate = TEMPLATES[0]): EndpointConf
 
 export const EndpointManager: React.FC<EndpointManagerProps> = ({
   endpoints,
+  initialSubTab = "endpoints",
   onRefresh,
   onNotify,
 }) => {
+  const [subTab, setSubTab] = useState<"endpoints" | "local">(initialSubTab);
   const [selectedId, setSelectedId] = useState<string | "new">(
     endpoints[0]?.id ?? "new"
   );
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
   const [explicitNew, setExplicitNew] = useState(false);
   const [draft, setDraft] = useState<EndpointConfig>(() =>
     endpoints[0] ? structuredClone(endpoints[0]) : createBlankEndpoint()
@@ -456,6 +464,29 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div style={{ display: "flex", gap: 6, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
+        <button
+          type="button"
+          className={`btn btn-sm ${subTab === "endpoints" ? "btn-primary" : ""}`}
+          onClick={() => setSubTab("endpoints")}
+          aria-label="Custom and Cloud Endpoints tab"
+        >
+          Custom &amp; Cloud Endpoints
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${subTab === "local" ? "btn-primary" : ""}`}
+          onClick={() => setSubTab("local")}
+          aria-label="Local Model llama.cpp tab"
+        >
+          Local Model (llama.cpp)
+        </button>
+      </div>
+
+      {subTab === "local" ? (
+        <LocalModelPanel onRefreshEndpoints={onRefresh} onNotify={onNotify} />
+      ) : (
+        <>
       <div
         style={{
           display: "flex",
@@ -584,6 +615,9 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
                       ? "Gemini"
                       : "Chat"}
                   </span>
+                  {ep.provider_name === "local-llama-cpp" && (
+                    <span className="badge badge-success">Local Managed</span>
+                  )}
                   {ep.capabilities.supports_vision && (
                     <span className="badge badge-purple">Vision</span>
                   )}
@@ -1204,6 +1238,8 @@ export const EndpointManager: React.FC<EndpointManagerProps> = ({
           )}
         </form>
       </div>
+        </>
+      )}
     </div>
   );
 };

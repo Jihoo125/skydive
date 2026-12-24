@@ -5,10 +5,14 @@ use crate::cli::{
     uninstall_cli_from_path, CliPathStatus, PlatformToolStatus,
 };
 use crate::error::{AppError, AppResult};
+use crate::local_llm::{
+    LocalLlmInstallRequest, LocalLlmManager, LocalLlmStatusSnapshot, LocalLlmUninstallRequest,
+    LocalLlmUninstallResult,
+};
 use crate::logging::DiagnosticLogger;
 use crate::models::{
     AppSettings, DiagnosticLogEntry, DiscoveredLocalModel, EndpointConfig, EndpointExportBundle,
-    EndpointTestResult, EndpointUpsertRequest, MemoryItemRecord, TaskEventRecord,
+    EndpointTestResult, EndpointUpsertRequest, LocalLlmSettings, MemoryItemRecord, TaskEventRecord,
     TaskSessionRecord, VaultEntryMetadata, VaultUpsertRequest, WorkflowRecord,
 };
 use crate::perception::capture::{list_monitors, MonitorInfo};
@@ -32,6 +36,7 @@ pub struct AppState {
     pub orchestrator: TaskOrchestrator,
     pub vault: CredentialVault,
     pub voice: VoiceService,
+    pub local_llm: LocalLlmManager,
     pub logger: DiagnosticLogger,
 }
 
@@ -890,6 +895,68 @@ pub fn uninstall_cli_path(state: State<'_, AppState>) -> AppResult<CliPathStatus
         ),
     );
     Ok(status)
+}
+
+// ---- Optional On-Demand Local LLM (llama.cpp) ----
+
+#[tauri::command]
+pub fn get_local_llm_status(state: State<'_, AppState>) -> AppResult<LocalLlmStatusSnapshot> {
+    state.local_llm.get_status()
+}
+
+#[tauri::command]
+pub fn detect_local_llm_hardware(state: State<'_, AppState>) -> AppResult<LocalLlmStatusSnapshot> {
+    let _ = state.local_llm.get_or_detect_hardware(true);
+    state.local_llm.get_status()
+}
+
+#[tauri::command]
+pub async fn save_local_llm_settings(
+    state: State<'_, AppState>,
+    local_settings: LocalLlmSettings,
+) -> AppResult<LocalLlmStatusSnapshot> {
+    state.local_llm.save_local_settings(local_settings).await?;
+    state.local_llm.get_status()
+}
+
+#[tauri::command]
+pub async fn install_local_llm(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: LocalLlmInstallRequest,
+) -> AppResult<LocalLlmStatusSnapshot> {
+    let app_clone = app.clone();
+    let cb: crate::local_llm::installer::ProgressCallback = std::sync::Arc::new(move |ev| {
+        let _ = app_clone.emit("local-llm://progress", &ev);
+    });
+    state.local_llm.install(request, Some(cb)).await
+}
+
+#[tauri::command]
+pub fn cancel_local_llm_download(state: State<'_, AppState>) -> bool {
+    state.local_llm.cancel_download()
+}
+
+#[tauri::command]
+pub async fn start_local_llm_server(
+    state: State<'_, AppState>,
+) -> AppResult<LocalLlmStatusSnapshot> {
+    state.local_llm.start_server(false).await
+}
+
+#[tauri::command]
+pub async fn stop_local_llm_server(
+    state: State<'_, AppState>,
+) -> AppResult<LocalLlmStatusSnapshot> {
+    state.local_llm.stop_server().await
+}
+
+#[tauri::command]
+pub async fn uninstall_local_llm(
+    state: State<'_, AppState>,
+    request: LocalLlmUninstallRequest,
+) -> AppResult<LocalLlmUninstallResult> {
+    state.local_llm.uninstall(request).await
 }
 
 /// Registers configured global shortcuts (emergency stop & show/focus window).

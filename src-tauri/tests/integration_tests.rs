@@ -3081,6 +3081,399 @@ async fn test_v060_reversible_archive_delete_prewrite_backup_rollback_and_checkp
     assert_eq!(std::fs::read_to_string(&temp_file).unwrap(), "RECOVERABLE TEMP CONTENT");
 }
 
+#[tokio::test]
+async fn test_v070_mocked_llama_cpp_install_gguf_mmproj_resumable_and_cancel_cleanup() {
+    use open_skydive_lib::local_llm::hardware::{
+        GpuDeviceInfo, HardwareProfile, PlatformTarget,
+    };
+    use open_skydive_lib::local_llm::installer::{
+        download_file_resumable_verified, LocalLlmPaths,
+    };
+    use open_skydive_lib::local_llm::{LocalLlmInstallRequest, LocalLlmManager};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    // 1. Build tiny valid mock archives (ZIP for Windows x64, tar.gz for Linux x64)
+    let mut win_zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut win_zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("llama-b5120/llama-server.exe", opts).unwrap();
+        zw.write_all(b"MOCK_LLAMA_SERVER_WIN_EXE").unwrap();
+        zw.finish().unwrap();
+    }
+    let win_zip_bytes = win_zip_buf.into_inner();
+    let win_zip_sha = format!("{:x}", Sha256::digest(&win_zip_bytes));
+
+    let mut linux_tgz_bytes = Vec::new();
+    {
+        let enc = flate2::write::GzEncoder::new(&mut linux_tgz_bytes, flate2::Compression::default());
+        let mut tb = tar::Builder::new(enc);
+        let bin_data = b"#!/bin/sh\necho mock llama-server\n";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(bin_data.len() as u64);
+        hdr.set_mode(0o755);
+        hdr.set_cksum();
+        tb.append_data(&mut hdr, "build/bin/llama-server", &bin_data[..])
+            .unwrap();
+        tb.finish().unwrap();
+    }
+    let linux_tgz_sha = format!("{:x}", Sha256::digest(&linux_tgz_bytes));
+
+    let gguf_bytes: Vec<u8> = b"GGUF_MOCK_WEIGHTS_HEADER_0123456789ABCDEF_PAYLOAD".to_vec();
+    let gguf_sha = format!("{:x}", Sha256::digest(&gguf_bytes));
+    let mmproj_bytes: Vec<u8> = b"GGUF_MOCK_VISION_MMPROJ_PROJECTOR_9876543210".to_vec();
+    let mmproj_sha = format!("{:x}", Sha256::digest(&mmproj_bytes));
+
+    // 2. Spawn raw HTTP/1.1 mock server supporting Range 206, ETag SHA-256, and slow cancel route
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{}", addr);
+    let base_for_srv = base_url.clone();
+    let range_hits = Arc::new(AtomicUsize::new(0));
+    let range_hits_srv = range_hits.clone();
+
+    let win_zip_arc = Arc::new(win_zip_bytes);
+    let linux_tgz_arc = Arc::new(linux_tgz_bytes);
+    let gguf_arc = Arc::new(gguf_bytes.clone());
+    let mmproj_arc = Arc::new(mmproj_bytes.clone());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let base = base_for_srv.clone();
+            let wz = win_zip_arc.clone();
+            let lt = linux_tgz_arc.clone();
+            let gg = gguf_arc.clone();
+            let mm = mmproj_arc.clone();
+            let wz_sha = win_zip_sha.clone();
+            let lt_sha = linux_tgz_sha.clone();
+            let g_sha = gguf_sha.clone();
+            let m_sha = mmproj_sha.clone();
+            let rh = range_hits_srv.clone();
+
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut req_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut range_start: Option<usize> = None;
+                for line in req_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            if let Some(rest) = v.trim().strip_prefix("bytes=") {
+                                if let Some(s) = rest.split('-').next() {
+                                    range_start = s.parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if path == "/releases/latest" {
+                    let body = serde_json::json!({
+                        "tag_name": "b5120",
+                        "assets": [
+                            {
+                                "name": "llama-b5120-bin-win-vulkan-x64.zip",
+                                "browser_download_url": format!("{}/assets/win-vulkan.zip", base),
+                                "size": wz.len(),
+                                "digest": format!("sha256:{}", wz_sha)
+                            },
+                            {
+                                "name": "llama-b5120-bin-ubuntu-vulkan-x64.tar.gz",
+                                "browser_download_url": format!("{}/assets/linux-vulkan.tar.gz", base),
+                                "size": lt.len(),
+                                "digest": format!("sha256:{}", lt_sha)
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                    return;
+                }
+
+                if path == "/slow-cancel.bin" {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&vec![b'x'; 256]).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    return;
+                }
+
+                let (payload, etag_opt): (&[u8], Option<&str>) = match path {
+                    "/assets/win-vulkan.zip" => (&wz, Some(wz_sha.as_str())),
+                    "/assets/linux-vulkan.tar.gz" => (&lt, Some(lt_sha.as_str())),
+                    "/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf" => {
+                        (&gg, Some(g_sha.as_str()))
+                    }
+                    "/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf" => {
+                        (&mm, Some(m_sha.as_str()))
+                    }
+                    _ => {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                };
+
+                let etag_hdr = etag_opt
+                    .map(|e| format!("x-linked-etag: \"{}\"\r\n", e))
+                    .unwrap_or_default();
+
+                if let Some(start) = range_start.filter(|&s| s > 0 && s < payload.len()) {
+                    rh.fetch_add(1, Ordering::SeqCst);
+                    let slice = &payload[start..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n{}Content-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        etag_hdr,
+                        start,
+                        payload.len() - 1,
+                        payload.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        etag_hdr,
+                        payload.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(payload).await;
+                }
+            });
+        }
+    });
+
+    // 3. Run LocalLlmManager::install against mocked release & HF mirror (pre-seeding partial GGUF to verify Range resume!)
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _creds, ep_mgr) = make_endpoint_manager();
+    let mgr = LocalLlmManager::new(tmp.path(), db.clone(), ep_mgr, DiagnosticLogger::new(None));
+    mgr.set_releases_api_base_override(Some(format!("{}/releases", base_url)));
+    mgr.set_hardware_profile_for_test(HardwareProfile {
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        platform_supported: PlatformTarget::detect().is_supported(),
+        total_ram_mb: 16_384,
+        available_ram_mb: 12_000,
+        gpus: vec![GpuDeviceInfo {
+            vendor: "AMD".into(),
+            name: "Mock Vulkan GPU".into(),
+            dedicated_vram_mb: Some(8_192),
+            is_integrated_or_unified: false,
+            cuda_compatible: false,
+            vulkan_compatible: true,
+            driver_version: None,
+        }],
+        best_dedicated_vram_mb: Some(8_192),
+        nvidia_driver_version: None,
+        cuda_available: false,
+        vulkan_available: true,
+        notes: Vec::new(),
+    });
+
+    // Pre-seed first 12 bytes of GGUF as a partial download to verify resumable HTTP 206 works!
+    mgr.paths().ensure_dirs().unwrap();
+    std::fs::write(
+        mgr.paths().tmp_root.join("Qwen3.5-4B-Q4_K_M.gguf.part"),
+        &gguf_bytes[..12],
+    )
+    .unwrap();
+
+    let status = mgr
+        .install(
+            LocalLlmInstallRequest {
+                confirmed: true,
+                model_id: Some("qwen3.5-4b-q4".into()),
+                backend_override: Some("vulkan".into()),
+                hf_mirror_base_url: Some(base_url.clone()),
+                release_tag: Some("latest".into()),
+                install_binary: true,
+                install_model: true,
+                force_reinstall_binary: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(range_hits.load(Ordering::SeqCst), 1, "expected resumable 206 Range request");
+    let bin = status.installed_binary.expect("binary should be installed");
+    assert_eq!(bin.release_tag, "b5120");
+    assert_eq!(bin.build_number, Some(5120));
+    assert!(std::path::Path::new(&bin.executable_path).is_file());
+    assert_eq!(status.installed_models.len(), 1);
+    let m = &status.installed_models[0];
+    assert!(m.supports_vision);
+    assert_eq!(std::fs::read(&m.gguf_path).unwrap(), gguf_bytes);
+    assert_eq!(std::fs::read(&m.mmproj_path).unwrap(), mmproj_bytes);
+
+    // 4. Test download cancellation cleans up temporary `.part` file
+    let paths = LocalLlmPaths::from_app_data_dir(tmp.path());
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        cancel_trigger.cancel();
+    });
+    let client = open_skydive_lib::local_llm::installer::build_download_client().unwrap();
+    let dl_res = download_file_resumable_verified(
+        &client,
+        &format!("{}/slow-cancel.bin", base_url),
+        &paths.tmp_root,
+        &paths.models_root.join("cancelled.bin"),
+        "model",
+        "cancelled.bin",
+        1,
+        1,
+        None,
+        &cancel,
+        None,
+    )
+    .await;
+    assert!(matches!(dl_res, Err(AppError::Cancelled)));
+    assert!(!paths.tmp_root.join("cancelled.bin.part").exists());
+    assert!(!paths.models_root.join("cancelled.bin").exists());
+
+    // 5. Test SHA-256 mismatch rejection
+    let bad_sha = "0".repeat(64);
+    let mismatch = download_file_resumable_verified(
+        &client,
+        &format!("{}/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf", base_url),
+        &paths.tmp_root,
+        &paths.models_root.join("tampered.gguf"),
+        "mmproj",
+        "tampered.gguf",
+        1,
+        1,
+        Some(&bad_sha),
+        &CancellationToken::new(),
+        None,
+    )
+    .await;
+    assert!(mismatch.is_err());
+    assert!(!paths.models_root.join("tampered.gguf").exists());
+}
+
+#[tokio::test]
+async fn test_v070_local_health_openai_vision_endpoint_registration_and_cli_compat() {
+    use open_skydive_lib::local_llm::process::probe_local_server_health;
+    use open_skydive_lib::local_llm::{LocalLlmManager, LOCAL_MANAGED_PROVIDER_NAME};
+
+    let (base_url, recorded) = spawn_mock_server(|req, _idx| {
+        if req.path == "/health" {
+            MockHttpReply::json(200, serde_json::json!({"status": "ok"}))
+        } else if req.path == "/v1/models" {
+            MockHttpReply::json(
+                200,
+                serde_json::json!({"data": [{"id": "qwen3.5-4b-q4"}]}),
+            )
+        } else {
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "qwen3.5-4b-q4",
+                    "choices": [{"message": {"role": "assistant", "content": "Vision frame received by local llama-server"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 12, "total_tokens": 132}
+                }),
+            )
+        }
+    })
+    .await;
+
+    let port: u16 = base_url
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // 1. Verify /health probe succeeds on 127.0.0.1:<port>
+    assert!(probe_local_server_health(port).await);
+
+    // 2. Register through existing OpenAI-compatible EndpointManager & run a real vision request
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _creds, ep_mgr) = make_endpoint_manager();
+    let local_mgr = LocalLlmManager::new(
+        tmp.path(),
+        db.clone(),
+        ep_mgr.clone(),
+        DiagnosticLogger::new(None),
+    );
+    let ep = local_mgr
+        .register_or_update_local_endpoint(port, "qwen3.5-4b-q4", "Qwen3.5-4B Vision", 8192, true)
+        .unwrap();
+    assert_eq!(ep.provider_name, LOCAL_MANAGED_PROVIDER_NAME);
+    assert_eq!(ep.base_url, format!("http://127.0.0.1:{}/v1", port));
+    assert!(ep.capabilities.supports_vision);
+
+    let ai_resp = ep_mgr
+        .complete(
+            Some(&ep.id),
+            &AiRequest {
+                messages: vec![AiMessage::user_with_image(
+                    "Describe this screen",
+                    AiImage {
+                        mime_type: "image/png".into(),
+                        base64_data: "iVBORw0KGgo=".into(),
+                        detail: Some("auto".into()),
+                    },
+                )],
+                require_json: false,
+                stream: false,
+                max_output_tokens: Some(128),
+            },
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(ai_resp.text.contains("local llama-server"));
+
+    // Verify the OpenAI-compatible vision image_url payload actually reached our mock llama-server
+    let reqs = recorded.lock().unwrap();
+    let chat_req = reqs
+        .iter()
+        .find(|r| r.path == "/v1/chat/completions")
+        .expect("expected /v1/chat/completions call");
+    assert!(chat_req.body.contains("image_url"));
+    assert!(chat_req.body.contains("data:image/png;base64,iVBORw0KGgo="));
+
+    // 3. Disabling local inference keeps managed settings & files untouched
+    let mut local_cfg = db.load_settings().unwrap().local_llm;
+    local_cfg.enabled = false;
+    let saved_cfg = local_mgr.save_local_settings(local_cfg).await.unwrap();
+    assert!(!saved_cfg.enabled);
+    assert!(ep_mgr.get_endpoint(&ep.id).is_ok());
+
+    // 4. Backward compatibility: CLI parsing of `skydive endpoints scan --import` & `skydive local status/stop`
+    assert!(open_skydive_lib::cli::parse_cli_args(&[
+        "endpoints".into(),
+        "scan".into(),
+        "--import".into()
+    ])
+    .is_ok());
+    assert!(open_skydive_lib::cli::parse_cli_args(&["local".into(), "status".into()]).is_ok());
+    assert!(open_skydive_lib::cli::parse_cli_args(&["local".into(), "stop".into()]).is_ok());
+}
+
+
 
 
 
