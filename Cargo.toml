@@ -1,6 +1,6 @@
 [package]
 name = "open-skydive"
-version = "0.7.11"
+version = "0.7.12"
 description = "Independent open-source pure-Rust AI desktop agent for Windows & Linux (GUI + CLI) with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
@@ -73,6 +73,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_WinRT",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_Security",
     "Win32_Security_Credentials",

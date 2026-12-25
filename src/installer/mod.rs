@@ -1,3 +1,4 @@
+pub mod gui;
 pub mod ops;
 pub mod payload;
 
@@ -517,20 +518,7 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
             install_dir,
             source_dir,
         } => {
-            // Interactive Fluent egui wizard arrives in v0.7.12; fall back cleanly to CLI guidance in v0.7.11.
-            let mode = if uninstall_mode { "uninstall" } else { "install" };
-            println!(
-                "Open Skydive Pure-Rust Installer v{} ({} mode; dir={}, source={}).",
-                env!("CARGO_PKG_VERSION"),
-                mode,
-                install_dir
-                    .unwrap_or_else(ops::default_install_dir)
-                    .display(),
-                source_dir
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "<embedded>".into())
-            );
-            println!("Run with --install --silent or --help for CLI options (Fluent GUI wizard arriving in v0.7.12).");
+            gui::run_installer_gui(uninstall_mode, install_dir, source_dir)?;
             Ok(0)
         }
     }
