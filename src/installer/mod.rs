@@ -160,6 +160,7 @@ pub enum SetupCliAction {
         desktop_shortcut: bool,
         no_os_register: bool,
         force_close: bool,
+        log_file: Option<PathBuf>,
         as_json: bool,
     },
     SilentUninstall {
@@ -167,6 +168,7 @@ pub enum SetupCliAction {
         remove_user_data: bool,
         no_os_unregister: bool,
         force_close: bool,
+        log_file: Option<PathBuf>,
         as_json: bool,
     },
     Help,
@@ -197,6 +199,7 @@ OPTIONS:
   --no-os-register               Skip Windows Registry / XDG registration (isolated tests)
   --remove-user-data             Also delete %APPDATA%/org.openskydive.desktop on uninstall
   --force-close                  Close running open-skydive / skydive instances before install
+  --log <file>                   Write timestamped install/uninstall transcript to a log file
   --json                         Emit structured JSON result
   -h, --help                     Show this help message
   -V, --version                  Show installer version
@@ -225,6 +228,7 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
     let mut payload_dir: Option<PathBuf> = None;
     let mut out_exe: Option<PathBuf> = None;
     let mut target_exe: Option<PathBuf> = None;
+    let mut log_file: Option<PathBuf> = None;
     let mut version: Option<String> = None;
 
     let mut i = 0;
@@ -332,6 +336,13 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
                 target_exe = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--log" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--log requires a log file path".to_string())?;
+                log_file = Some(PathBuf::from(v));
+                i += 2;
+            }
             "--set-version" => {
                 let v = args
                     .get(i + 1)
@@ -381,6 +392,7 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
                 remove_user_data,
                 no_os_unregister: no_os_register,
                 force_close,
+                log_file,
                 as_json,
             });
         }
@@ -392,6 +404,7 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
             desktop_shortcut,
             no_os_register,
             force_close,
+            log_file,
             as_json,
         });
     }
@@ -520,6 +533,7 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
             desktop_shortcut,
             no_os_register,
             force_close,
+            log_file,
             as_json,
         } => {
             let opts = InstallOptions {
@@ -532,26 +546,51 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
                 register_os_uninstaller: !no_os_register,
                 force_close_running: force_close,
             };
-            let result = ops::execute_install(&opts, |ev| {
+            let mut transcript = Vec::new();
+            let exec_res = ops::execute_install(&opts, |ev| {
+                let line = format_transcript_line(&ev);
                 if !as_json {
-                    println!("[{:>3}%] {}", (ev.fraction * 100.0).round() as u32, ev.message);
+                    println!("{}", line);
                 }
-            })?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!(
-                    "Installed Open Skydive v{} to {} ({} files, {} bytes).",
-                    result.version, result.install_dir, result.files_installed, result.total_bytes
-                );
+                transcript.push(line);
+            });
+            match exec_res {
+                Ok(result) => {
+                    transcript.push(format!(
+                        "[{}] SUCCESS Installed v{} to {} ({} files, {} bytes)",
+                        Utc::now().to_rfc3339(),
+                        result.version,
+                        result.install_dir,
+                        result.files_installed,
+                        result.total_bytes
+                    ));
+                    write_optional_transcript(log_file.as_deref(), &transcript);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!(
+                            "Installed Open Skydive v{} to {} ({} files, {} bytes).",
+                            result.version,
+                            result.install_dir,
+                            result.files_installed,
+                            result.total_bytes
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(err) => {
+                    transcript.push(format!("[{}] ERROR {}", Utc::now().to_rfc3339(), err));
+                    write_optional_transcript(log_file.as_deref(), &transcript);
+                    Err(err)
+                }
             }
-            Ok(0)
         }
         SetupCliAction::SilentUninstall {
             install_dir,
             remove_user_data,
             no_os_unregister,
             force_close,
+            log_file,
             as_json,
         } => {
             let opts = UninstallOptions {
@@ -560,20 +599,39 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
                 unregister_os: !no_os_unregister,
                 force_close_running: force_close,
             };
-            let result = ops::execute_uninstall(&opts, |ev| {
+            let mut transcript = Vec::new();
+            let exec_res = ops::execute_uninstall(&opts, |ev| {
+                let line = format_transcript_line(&ev);
                 if !as_json {
-                    println!("[{:>3}%] {}", (ev.fraction * 100.0).round() as u32, ev.message);
+                    println!("{}", line);
                 }
-            })?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!(
-                    "Uninstalled Open Skydive from {} ({} files removed).",
-                    result.install_dir, result.files_removed
-                );
+                transcript.push(line);
+            });
+            match exec_res {
+                Ok(result) => {
+                    transcript.push(format!(
+                        "[{}] SUCCESS Uninstalled from {} ({} files removed)",
+                        Utc::now().to_rfc3339(),
+                        result.install_dir,
+                        result.files_removed
+                    ));
+                    write_optional_transcript(log_file.as_deref(), &transcript);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    } else {
+                        println!(
+                            "Uninstalled Open Skydive from {} ({} files removed).",
+                            result.install_dir, result.files_removed
+                        );
+                    }
+                    Ok(0)
+                }
+                Err(err) => {
+                    transcript.push(format!("[{}] ERROR {}", Utc::now().to_rfc3339(), err));
+                    write_optional_transcript(log_file.as_deref(), &transcript);
+                    Err(err)
+                }
             }
-            Ok(0)
         }
         SetupCliAction::LaunchGui {
             uninstall_mode,
@@ -586,9 +644,71 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
     }
 }
 
+/// Formats a timestamped, enterprise-friendly progress line for console or `--log` output.
+pub fn format_transcript_line(ev: &InstallProgressEvent) -> String {
+    format!(
+        "[{}] [{:>3}%] [{:?}] {}",
+        Utc::now().format("%H:%M:%S"),
+        (ev.fraction * 100.0).round() as u32,
+        ev.stage,
+        ev.message
+    )
+}
+
+fn write_optional_transcript(path: Option<&std::path::Path>, lines: &[String]) {
+    if let Some(p) = path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let _ = std::fs::write(p, format!("{}\n", lines.join("\n")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_log_and_check_install_enterprise_flags() {
+        let inst = parse_setup_args(
+            &[
+                "--install".into(),
+                "--silent".into(),
+                "--log".into(),
+                "C:\\Temp\\install.log".into(),
+                "--json".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            inst,
+            SetupCliAction::SilentInstall {
+                log_file: Some(ref p),
+                as_json: true,
+                ..
+            } if p == &PathBuf::from("C:\\Temp\\install.log")
+        ));
+
+        let chk = parse_setup_args(
+            &["--check-install".into(), "--dir".into(), "C:\\Apps\\Skydive".into(), "--json".into()],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            chk,
+            SetupCliAction::CheckInstall { as_json: true, .. }
+        ));
+
+        let line = format_transcript_line(&InstallProgressEvent {
+            stage: InstallStage::Extracting,
+            fraction: 0.5,
+            message: "Extracting skydive.exe".into(),
+        });
+        assert!(line.contains("50%") && line.contains("Extracting skydive.exe"));
+    }
 
     #[test]
     fn parses_pack_verify_silent_install_and_uninstall_flags() {

@@ -10,6 +10,8 @@ use crate::installer::{
     InstallIntegrityReport, InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult,
     InstallStage, UninstallOptions, UninstallResult,
 };
+use crate::interaction::input_win32::write_clipboard_text;
+use crate::local_llm::hardware::{detect_hardware_profile, select_best_backend, HardwareProfile};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -157,6 +159,9 @@ pub struct InstallerWizardApp {
     worker: Arc<Mutex<WorkerBridge>>,
     worker_started: bool,
     logo_texture: Option<egui::TextureHandle>,
+    hardware_slot: Arc<Mutex<Option<HardwareProfile>>>,
+    confirm_cancel: bool,
+    status_notice: Option<String>,
 }
 
 impl InstallerWizardApp {
@@ -197,6 +202,22 @@ impl InstallerWizardApp {
             .map(|r| r.desktop_shortcut)
             .unwrap_or(false);
 
+        let hardware_slot = Arc::new(Mutex::new(None));
+        {
+            let hw_clone = hardware_slot.clone();
+            let egui_ctx = cc.egui_ctx.clone();
+            std::thread::Builder::new()
+                .name("skydive-setup-hw-probe".into())
+                .spawn(move || {
+                    let profile = detect_hardware_profile();
+                    if let Ok(mut g) = hw_clone.lock() {
+                        *g = Some(profile);
+                    }
+                    egui_ctx.request_repaint();
+                })
+                .ok();
+        }
+
         Self {
             step: if uninstall_mode {
                 WizardStep::Maintenance
@@ -222,6 +243,9 @@ impl InstallerWizardApp {
             worker: Arc::new(Mutex::new(WorkerBridge::default())),
             worker_started: false,
             logo_texture,
+            hardware_slot,
+            confirm_cancel: false,
+            status_notice: None,
         }
     }
 
@@ -361,6 +385,17 @@ impl InstallerWizardApp {
         }
     }
 
+    fn open_install_folder(&self) {
+        let dir = PathBuf::from(self.install_dir_input.trim());
+        if !dir.is_dir() {
+            return;
+        }
+        #[cfg(windows)]
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        #[cfg(target_os = "linux")]
+        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    }
+
     fn render_stepper(&self, ui: &mut egui::Ui, p: FluentPalette) {
         let labels: &[&str] = if self.step.is_maintenance_flow() {
             &["1. Maintenance & Modify", "2. Uninstalling", "3. Complete"]
@@ -405,6 +440,31 @@ impl eframe::App for InstallerWizardApp {
         }
         if self.step == WizardStep::Uninstalling && uninst_done_ok {
             self.step = WizardStep::Uninstalled;
+        }
+
+        // Keyboard navigation: Enter advances on Welcome/License; Esc toggles cancel confirmation on non-active pages
+        let (enter_pressed, esc_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if enter_pressed
+            && !self.confirm_cancel
+            && matches!(self.step, WizardStep::Welcome | WizardStep::License)
+            && self.can_advance_from_current()
+        {
+            if let Some(next) = self.step.next() {
+                self.step = next;
+            }
+        }
+        if esc_pressed
+            && !matches!(
+                self.step,
+                WizardStep::Installing | WizardStep::Uninstalling | WizardStep::Finished | WizardStep::Uninstalled
+            )
+        {
+            self.confirm_cancel = !self.confirm_cancel;
         }
 
         // Top branded header
@@ -459,9 +519,30 @@ impl eframe::App for InstallerWizardApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if self.step != WizardStep::Installing && self.step != WizardStep::Finished {
-                        if ui.button("Cancel").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    if !matches!(
+                        self.step,
+                        WizardStep::Installing
+                            | WizardStep::Uninstalling
+                            | WizardStep::Finished
+                            | WizardStep::Uninstalled
+                    ) {
+                        if self.confirm_cancel {
+                            ui.label(
+                                egui::RichText::new("Exit setup?")
+                                    .color(p.warning)
+                                    .size(12.0),
+                            );
+                            if ui
+                                .button(egui::RichText::new("Yes, Exit").color(p.danger))
+                                .clicked()
+                            {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if ui.button("Stay").clicked() {
+                                self.confirm_cancel = false;
+                            }
+                        } else if ui.button("Cancel").clicked() {
+                            self.confirm_cancel = true;
                         }
                     }
 
@@ -659,6 +740,45 @@ impl InstallerWizardApp {
                 });
             });
         }
+
+        // Non-blocking hardware readiness preview (zero downloads during installation)
+        ui.add_space(8.0);
+        card_frame(p).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("System & Optional Local AI Readiness")
+                    .strong()
+                    .size(12.5),
+            );
+            let hw_opt = self.hardware_slot.lock().ok().and_then(|g| g.clone());
+            if let Some(hw) = hw_opt {
+                let backend = select_best_backend(&hw, None);
+                ui.horizontal_wrapped(|ui| {
+                    badge_ui(ui, backend.selected.label(), p.accent);
+                    ui.label(format!(
+                        "{}/{}  •  RAM {} GB  •  Dedicated VRAM {}",
+                        hw.os,
+                        hw.arch,
+                        hw.total_ram_mb / 1024,
+                        hw.best_dedicated_vram_mb
+                            .map(|v| format!("{:.1} GB", v as f64 / 1024.0))
+                            .unwrap_or_else(|| "None detected".into())
+                    ));
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Lightweight install only — optional local llama.cpp vision models are never bundled or downloaded without your consent in Quick Start.",
+                    )
+                    .size(11.0)
+                    .color(p.text_muted),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Inspecting system hardware...")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            }
+        });
     }
 
     fn render_license_step(&mut self, ui: &mut egui::Ui, p: FluentPalette) {
@@ -824,7 +944,18 @@ impl InstallerWizardApp {
 
         if let Some(err) = err_msg {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(err).color(p.danger).size(12.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(&err).color(p.danger).size(12.0));
+                if ui.small_button("Copy Error & Log").clicked() {
+                    let report = format!("Error: {}\n\n{}", err, logs.join("\n"));
+                    if write_clipboard_text(&report).is_ok() {
+                        self.status_notice = Some("Copied installer log to clipboard.".into());
+                    }
+                }
+            });
+        }
+        if let Some(note) = &self.status_notice {
+            ui.label(egui::RichText::new(note).size(11.0).color(p.accent));
         }
     }
 
@@ -872,6 +1003,20 @@ impl InstallerWizardApp {
         ui.add_space(10.0);
         ui.checkbox(&mut self.launch_after_finish, "Launch Open Skydive now");
         ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Open Install Folder").clicked() {
+                self.open_install_folder();
+            }
+            if ui.small_button("Copy `skydive doctor`").clicked() {
+                if write_clipboard_text("skydive doctor").is_ok() {
+                    self.status_notice = Some("Copied `skydive doctor` to clipboard.".into());
+                }
+            }
+        });
+        if let Some(note) = &self.status_notice {
+            ui.label(egui::RichText::new(note).size(11.0).color(p.accent));
+        }
+        ui.add_space(4.0);
         ui.label(
             egui::RichText::new(
                 "Tip: Open a new terminal and run `skydive doctor` or configure a cloud/local AI endpoint inside Quick Start.",
@@ -1143,14 +1288,24 @@ pub fn run_installer_gui(
     initial_dir: Option<PathBuf>,
     source_dir: Option<PathBuf>,
 ) -> AppResult<()> {
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title(if uninstall_mode {
             "Open Skydive — Maintenance & Uninstall"
         } else {
             "Open Skydive Setup"
         })
-        .with_inner_size([680.0, 520.0])
-        .with_min_inner_size([560.0, 440.0]);
+        .with_inner_size([680.0, 540.0])
+        .with_min_inner_size([560.0, 460.0]);
+
+    if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        viewport = viewport.with_icon(Arc::new(egui::IconData {
+            rgba: rgba.into_raw(),
+            width: w,
+            height: h,
+        }));
+    }
 
     let options = eframe::NativeOptions {
         viewport,
