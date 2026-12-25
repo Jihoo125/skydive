@@ -3,6 +3,7 @@ pub mod ai;
 pub mod cli;
 pub mod error;
 pub mod gui;
+pub mod installer;
 pub mod interaction;
 pub mod local_llm;
 pub mod logging;

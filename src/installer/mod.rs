@@ -1,0 +1,599 @@
+pub mod ops;
+pub mod payload;
+
+use crate::error::AppResult;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Persisted metadata written into `<install_dir>/install-receipt.json` so upgrades,
+/// integrity repairs, and uninstalls operate strictly on Open Skydive-managed files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallReceipt {
+    pub schema_version: u32,
+    pub app_name: String,
+    pub version: String,
+    pub target_os: String,
+    pub target_arch: String,
+    pub install_dir: String,
+    pub installed_at: DateTime<Utc>,
+    pub added_to_path: bool,
+    pub start_menu_shortcut: bool,
+    pub desktop_shortcut: bool,
+    pub files: Vec<InstalledFileRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledFileRecord {
+    pub rel_path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub executable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InstallStage {
+    Validating,
+    VerifyingPayload,
+    Extracting,
+    FinalizingFiles,
+    ConfiguringOs,
+    WritingReceipt,
+    Completed,
+    RollingBack,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallProgressEvent {
+    pub stage: InstallStage,
+    pub fraction: f32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    pub install_dir: PathBuf,
+    /// Optional unpacked source directory (dev fallback when no embedded payload is attached).
+    pub source_dir: Option<PathBuf>,
+    /// Override path to the self-extracting installer binary (defaults to `current_exe`).
+    pub self_exe_override: Option<PathBuf>,
+    pub add_to_path: bool,
+    pub create_start_menu_shortcut: bool,
+    pub create_desktop_shortcut: bool,
+    pub register_os_uninstaller: bool,
+    pub force_close_running: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            install_dir: ops::default_install_dir(),
+            source_dir: None,
+            self_exe_override: None,
+            add_to_path: true,
+            create_start_menu_shortcut: true,
+            create_desktop_shortcut: false,
+            register_os_uninstaller: true,
+            force_close_running: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallResult {
+    pub install_dir: String,
+    pub version: String,
+    pub previous_version: Option<String>,
+    pub files_installed: usize,
+    pub total_bytes: u64,
+    pub added_to_path: bool,
+    pub shortcuts_created: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UninstallOptions {
+    pub install_dir: PathBuf,
+    pub remove_user_data: bool,
+    pub unregister_os: bool,
+    pub force_close_running: bool,
+}
+
+impl Default for UninstallOptions {
+    fn default() -> Self {
+        Self {
+            install_dir: ops::default_install_dir(),
+            remove_user_data: false,
+            unregister_os: true,
+            force_close_running: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UninstallResult {
+    pub install_dir: String,
+    pub files_removed: usize,
+    pub path_removed: bool,
+    pub user_data_removed: bool,
+    pub deferred_self_delete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupCliAction {
+    LaunchGui {
+        uninstall_mode: bool,
+        install_dir: Option<PathBuf>,
+        source_dir: Option<PathBuf>,
+    },
+    Pack {
+        stub_exe: Option<PathBuf>,
+        payload_dir: PathBuf,
+        out_exe: PathBuf,
+        version: Option<String>,
+    },
+    Verify {
+        target_exe: Option<PathBuf>,
+        as_json: bool,
+    },
+    SilentInstall {
+        install_dir: PathBuf,
+        source_dir: Option<PathBuf>,
+        add_to_path: bool,
+        start_menu_shortcut: bool,
+        desktop_shortcut: bool,
+        no_os_register: bool,
+        force_close: bool,
+        as_json: bool,
+    },
+    SilentUninstall {
+        install_dir: PathBuf,
+        remove_user_data: bool,
+        no_os_unregister: bool,
+        force_close: bool,
+        as_json: bool,
+    },
+    Help,
+    Version,
+}
+
+pub fn setup_usage() -> &'static str {
+    r#"Open Skydive Pure-Rust Custom Installer (open-skydive-setup)
+
+USAGE:
+  open-skydive-setup [OPTIONS]
+
+MODES:
+  (no args)                      Launch interactive Pure-Rust Fluent Installer
+  --install --silent [OPTIONS]   Unattended installation
+  --uninstall [--silent]         Uninstall Open Skydive (preserves user data by default)
+  --verify [--file <exe>]        Verify embedded self-extracting payload SHA-256 & manifest
+  --pack --payload-dir <dir> --out <exe> [--stub <exe>] [--version <ver>]
+                                 Build a single-file self-extracting Pure-Rust installer
+
+OPTIONS:
+  --dir <path>                   Custom installation directory
+  --source-dir <dir>             Install from an unpacked directory (development fallback)
+  --add-to-path / --no-path      Control adding skydive CLI to User PATH (default: add)
+  --desktop-shortcut             Create Desktop shortcut (silent install)
+  --no-start-menu                Skip Start Menu / Application menu shortcut
+  --no-os-register               Skip Windows Registry / XDG registration (isolated tests)
+  --remove-user-data             Also delete %APPDATA%/org.openskydive.desktop on uninstall
+  --force-close                  Close running open-skydive / skydive instances before install
+  --json                         Emit structured JSON result
+  -h, --help                     Show this help message
+  -V, --version                  Show installer version
+"#
+}
+
+/// Parses CLI flags for `open-skydive-setup` (auto-detecting `Uninstall.exe` invocation name).
+pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result<SetupCliAction, String> {
+    let mut pack = false;
+    let mut verify = false;
+    let mut install = false;
+    let mut uninstall = invoked_as_uninstaller;
+    let mut silent = false;
+    let mut as_json = false;
+    let mut add_to_path = true;
+    let mut start_menu_shortcut = true;
+    let mut desktop_shortcut = false;
+    let mut no_os_register = false;
+    let mut remove_user_data = false;
+    let mut force_close = false;
+
+    let mut dir: Option<PathBuf> = None;
+    let mut source_dir: Option<PathBuf> = None;
+    let mut stub_exe: Option<PathBuf> = None;
+    let mut payload_dir: Option<PathBuf> = None;
+    let mut out_exe: Option<PathBuf> = None;
+    let mut target_exe: Option<PathBuf> = None;
+    let mut version: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(SetupCliAction::Help),
+            "-V" | "--version" => return Ok(SetupCliAction::Version),
+            "--pack" => {
+                pack = true;
+                i += 1;
+            }
+            "--verify" => {
+                verify = true;
+                i += 1;
+            }
+            "--install" => {
+                install = true;
+                uninstall = false;
+                i += 1;
+            }
+            "--uninstall" => {
+                uninstall = true;
+                install = false;
+                i += 1;
+            }
+            "--silent" | "-S" | "/S" => {
+                silent = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--add-to-path" => {
+                add_to_path = true;
+                i += 1;
+            }
+            "--no-path" => {
+                add_to_path = false;
+                i += 1;
+            }
+            "--desktop-shortcut" => {
+                desktop_shortcut = true;
+                i += 1;
+            }
+            "--no-start-menu" => {
+                start_menu_shortcut = false;
+                i += 1;
+            }
+            "--no-os-register" => {
+                no_os_register = true;
+                i += 1;
+            }
+            "--remove-user-data" => {
+                remove_user_data = true;
+                i += 1;
+            }
+            "--force-close" => {
+                force_close = true;
+                i += 1;
+            }
+            "--dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--dir requires a directory path".to_string())?;
+                dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--source-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--source-dir requires a directory path".to_string())?;
+                source_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--stub" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--stub requires a binary path".to_string())?;
+                stub_exe = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--payload-dir" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--payload-dir requires a directory path".to_string())?;
+                payload_dir = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--out" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--out requires an output file path".to_string())?;
+                out_exe = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--file" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--file requires an installer binary path".to_string())?;
+                target_exe = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--set-version" => {
+                let v = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--set-version requires a version string".to_string())?;
+                version = Some(v.clone());
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown installer flag '{}'. Run with --help for usage.",
+                    other
+                ));
+            }
+        }
+    }
+
+    if pack {
+        let pdir = payload_dir.ok_or_else(|| "--pack requires --payload-dir <dir>".to_string())?;
+        let out = out_exe.ok_or_else(|| "--pack requires --out <file>".to_string())?;
+        return Ok(SetupCliAction::Pack {
+            stub_exe,
+            payload_dir: pdir,
+            out_exe: out,
+            version,
+        });
+    }
+
+    if verify {
+        return Ok(SetupCliAction::Verify { target_exe, as_json });
+    }
+
+    if silent || install {
+        let target_dir = dir.unwrap_or_else(ops::default_install_dir);
+        if uninstall && !install {
+            return Ok(SetupCliAction::SilentUninstall {
+                install_dir: target_dir,
+                remove_user_data,
+                no_os_unregister: no_os_register,
+                force_close,
+                as_json,
+            });
+        }
+        return Ok(SetupCliAction::SilentInstall {
+            install_dir: target_dir,
+            source_dir,
+            add_to_path,
+            start_menu_shortcut,
+            desktop_shortcut,
+            no_os_register,
+            force_close,
+            as_json,
+        });
+    }
+
+    Ok(SetupCliAction::LaunchGui {
+        uninstall_mode: uninstall,
+        install_dir: dir,
+        source_dir,
+    })
+}
+
+/// Runs the `open-skydive-setup` CLI entrypoint and returns an OS exit code.
+pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
+    let exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
+    let invoked_as_uninstaller = exe_name.contains("uninstall");
+
+    let action = match parse_setup_args(args, invoked_as_uninstaller) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("Error: {}", msg);
+            return Ok(2);
+        }
+    };
+
+    match action {
+        SetupCliAction::Help => {
+            print!("{}", setup_usage());
+            Ok(0)
+        }
+        SetupCliAction::Version => {
+            println!("open-skydive-setup {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        SetupCliAction::Pack {
+            stub_exe,
+            payload_dir,
+            out_exe,
+            version,
+        } => {
+            let stub = match stub_exe {
+                Some(p) => p,
+                None => std::env::current_exe()?,
+            };
+            let ver = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let info = payload::pack_self_extracting_installer(&stub, &payload_dir, &ver, &out_exe)?;
+            println!(
+                "Packed Pure-Rust installer: {} (version={}, files={}, payload={} bytes, sha256={})",
+                out_exe.display(),
+                info.manifest.version,
+                info.manifest.files.len(),
+                info.payload_len,
+                &info.archive_sha256[..16]
+            );
+            Ok(0)
+        }
+        SetupCliAction::Verify {
+            target_exe,
+            as_json,
+        } => {
+            let path = match target_exe {
+                Some(p) => p,
+                None => std::env::current_exe()?,
+            };
+            match payload::inspect_embedded_payload(&path)? {
+                Some(info) => {
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&info)?);
+                    } else {
+                        println!(
+                            "OK: Valid Open Skydive v{} self-extracting payload ({} files, {} bytes, sha256={})",
+                            info.manifest.version,
+                            info.manifest.files.len(),
+                            info.payload_len,
+                            info.archive_sha256
+                        );
+                    }
+                    Ok(0)
+                }
+                None => {
+                    eprintln!(
+                        "No embedded payload found in '{}' (unpacked stub binary).",
+                        path.display()
+                    );
+                    Ok(1)
+                }
+            }
+        }
+        SetupCliAction::SilentInstall {
+            install_dir,
+            source_dir,
+            add_to_path,
+            start_menu_shortcut,
+            desktop_shortcut,
+            no_os_register,
+            force_close,
+            as_json,
+        } => {
+            let opts = InstallOptions {
+                install_dir,
+                source_dir,
+                self_exe_override: None,
+                add_to_path,
+                create_start_menu_shortcut: start_menu_shortcut,
+                create_desktop_shortcut: desktop_shortcut,
+                register_os_uninstaller: !no_os_register,
+                force_close_running: force_close,
+            };
+            let result = ops::execute_install(&opts, |ev| {
+                if !as_json {
+                    println!("[{:>3}%] {}", (ev.fraction * 100.0).round() as u32, ev.message);
+                }
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "Installed Open Skydive v{} to {} ({} files, {} bytes).",
+                    result.version, result.install_dir, result.files_installed, result.total_bytes
+                );
+            }
+            Ok(0)
+        }
+        SetupCliAction::SilentUninstall {
+            install_dir,
+            remove_user_data,
+            no_os_unregister,
+            force_close,
+            as_json,
+        } => {
+            let opts = UninstallOptions {
+                install_dir,
+                remove_user_data,
+                unregister_os: !no_os_unregister,
+                force_close_running: force_close,
+            };
+            let result = ops::execute_uninstall(&opts, |ev| {
+                if !as_json {
+                    println!("[{:>3}%] {}", (ev.fraction * 100.0).round() as u32, ev.message);
+                }
+            })?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "Uninstalled Open Skydive from {} ({} files removed).",
+                    result.install_dir, result.files_removed
+                );
+            }
+            Ok(0)
+        }
+        SetupCliAction::LaunchGui {
+            uninstall_mode,
+            install_dir,
+            source_dir,
+        } => {
+            // Interactive Fluent egui wizard arrives in v0.7.12; fall back cleanly to CLI guidance in v0.7.11.
+            let mode = if uninstall_mode { "uninstall" } else { "install" };
+            println!(
+                "Open Skydive Pure-Rust Installer v{} ({} mode; dir={}, source={}).",
+                env!("CARGO_PKG_VERSION"),
+                mode,
+                install_dir
+                    .unwrap_or_else(ops::default_install_dir)
+                    .display(),
+                source_dir
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<embedded>".into())
+            );
+            println!("Run with --install --silent or --help for CLI options (Fluent GUI wizard arriving in v0.7.12).");
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pack_verify_silent_install_and_uninstall_flags() {
+        let pack = parse_setup_args(
+            &[
+                "--pack".into(),
+                "--payload-dir".into(),
+                "stage".into(),
+                "--out".into(),
+                "setup.exe".into(),
+                "--set-version".into(),
+                "0.7.11".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            pack,
+            SetupCliAction::Pack {
+                version: Some(ref v),
+                ..
+            } if v == "0.7.11"
+        ));
+
+        let inst = parse_setup_args(
+            &[
+                "--install".into(),
+                "--silent".into(),
+                "--dir".into(),
+                "C:\\Apps\\Skydive".into(),
+                "--no-path".into(),
+                "--desktop-shortcut".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            inst,
+            SetupCliAction::SilentInstall {
+                add_to_path: false,
+                desktop_shortcut: true,
+                ..
+            }
+        ));
+
+        let uninst = parse_setup_args(&["--silent".into()], true).unwrap();
+        assert!(matches!(
+            uninst,
+            SetupCliAction::SilentUninstall {
+                remove_user_data: false,
+                ..
+            }
+        ));
+
+        assert!(parse_setup_args(&["--pack".into()], false).is_err());
+        assert!(parse_setup_args(&["--bogus".into()], false).is_err());
+    }
+}
