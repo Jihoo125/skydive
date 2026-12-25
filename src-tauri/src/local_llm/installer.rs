@@ -385,17 +385,22 @@ pub fn extract_zip_safely(archive_path: &Path, dest_dir: &Path) -> AppResult<Vec
             .by_index(idx)
             .map_err(|e| AppError::InvalidInput(format!("Corrupt ZIP entry: {}", e)))?;
 
+        let entry_name = entry
+            .name()
+            .map_err(|e| AppError::InvalidInput(format!("Invalid ZIP entry name: {}", e)))?
+            .into_owned();
+
         // Reject Unix symlinks stored inside zip
         if let Some(mode) = entry.unix_mode() {
             if (mode & 0o170000) == 0o120000 {
                 return Err(AppError::InvalidInput(format!(
                     "Refusing to extract symlink entry '{}' from archive",
-                    entry.name()
+                    entry_name
                 )));
             }
         }
 
-        let rel = validate_safe_relative_archive_path(Path::new(entry.name()))?;
+        let rel = validate_safe_relative_archive_path(Path::new(&entry_name))?;
         let target = canonical_dest.join(&rel);
 
         if entry.is_dir() {
