@@ -1,6 +1,6 @@
 # Open Skydive
 
-**An independent, open-source AI desktop agent for Windows 10/11 & Linux x64 (GUI + CLI) — built with Tauri 2, Rust, React, TypeScript, and native OS desktop APIs.**
+**An independent, open-source 100% Pure-Rust AI desktop agent for Windows 10/11 & Linux x64 (native `eframe`/`egui` GUI + `skydive` CLI) — zero Node.js, zero Electron/WebView, and native OS desktop APIs.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows & Linux x64](https://img.shields.io/badge/Platform-Windows%20%26%20Linux%20x64-0078D6.svg)](#installation)
@@ -138,6 +138,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Primary GUI Cutover & Complete Tauri Removal (v0.7.7)**: Cut over the primary `open-skydive` binary directly to the pure-Rust `eframe`/`egui` GUI, extracted pure-Rust `update.rs`, and stripped all Tauri/WebView2/WebKitGTK/wry/tao crates, `commands/mod.rs`, `build.rs`, `tauri.conf.json`, and `capabilities/`.
   - **Root Pure-Rust Repository Promotion & Pure-Rust Discord Notifiers (v0.7.8)**: Promoted the Cargo crate (`Cargo.toml`, `src/`, `tests/`, `icons/`, `packaging/`) directly to the repository root, removed all Node.js/npm/React/TypeScript/Vite files, and added pure-Rust `skydive release-notify` & `skydive pr-notify` (`src/notify.rs`) with full unit test coverage and zero hardcoded webhook URLs.
   - **100% Pure-Rust Cross-Platform CI & Native Packaging (v0.7.9)**: Rewrote GitHub Actions (`windows-ci.yml` & `discord-pr-notify.yml`) with zero Node.js, zero npm, and zero WebKitGTK/GTK3 dependencies; added standalone Windows NSIS installer (`packaging/windows/installer.nsi` bundling GUI + CLI + safe PATH registration) and native Linux `.deb` builder (`packaging/linux/build-deb.sh`).
+  - **100% Pure-Rust Documentation Rewrite & Final Release Audit (v0.7.10)**: Completed the `v0.7.1–v0.7.10` pure-Rust migration with refreshed Pure-Rust architecture & build guides (`README.md`, `docs/ARCHITECTURE.md`, `docs/BUILDING.md`), updated `0.7.10` Windows & Linux download links, verified zero Tauri/Node/WebView/zbus dependencies in `Cargo.lock`, and passed the full 150-test Rust unit & integration test suite + CLI smoke audit.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -173,13 +174,13 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 
 ### Installation (Windows x64 & Linux x64)
 
-#### Windows 10/11 x64 (GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.7.0_x64-setup.exe` (NSIS) or `Open-Skydive_0.7.0_x64_en-US.msi` (MSI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
-2. Run the installer — the NSIS wizard asks if you want to add **`skydive.exe`** to your Windows `PATH` (MSI adds it automatically; pass `ADDTOPATH=0` to opt out). You can also toggle it anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
-3. Open a new terminal and verify with `skydive doctor`, or launch the **Open Skydive** GUI and open **Settings → AI Endpoints** (or choose the optional **Use Local Model (auto-install llama.cpp)** setup in Quick Start).
+#### Windows 10/11 x64 (Pure-Rust GUI + `skydive` CLI)
+1. Download `Open-Skydive_0.7.10_x64-setup.exe` (NSIS installer bundling GUI + CLI + optional PATH setup), `open-skydive-0.7.10-windows-x64.exe` (portable GUI), or `skydive-0.7.10-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Run the NSIS installer — choose the **Add skydive CLI to User PATH** component (enabled by default). You can also toggle PATH anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
+3. Open a new terminal and verify with `skydive doctor`, or launch **Open Skydive** and configure **Settings → AI Endpoints** (or choose the optional **Use Local Model (auto-install llama.cpp)** setup in Quick Start).
 
-#### Linux x64 (`.deb` / `.rpm` / `.AppImage` + `skydive` CLI)
-1. Download `open-skydive_0.7.0_amd64.deb`, `open-skydive-0.7.0-1.x86_64.rpm`, or `Open-Skydive_0.7.0_amd64.AppImage` (plus standalone `skydive-0.7.0-linux-x64`) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+#### Linux x64 (`.deb` + Standalone Pure-Rust GUI & `skydive` CLI)
+1. Download `open-skydive_0.7.10_amd64.deb`, `open-skydive-0.7.10-linux-x64`, or `skydive-0.7.10-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -188,7 +189,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.7.0_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Install the `.deb` package (`sudo apt install ./open-skydive_0.7.10_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 
@@ -205,29 +206,27 @@ See [docs/API_PROVIDERS.md](docs/API_PROVIDERS.md) for Responses API, LM Studio,
 
 ---
 
-## Building & Testing From Source
+## Building & Testing From Source (100% Pure Rust)
 
-Prerequisites: Windows 10/11 x64, Node.js 20+, Rust stable (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools (C++ workload + Windows 10/11 SDK).
+Prerequisites: Rust stable (`1.78+`) — zero Node.js, zero npm, zero WebView2/WebKitGTK!
+- **Windows x64**: Visual Studio Build Tools (C++ workload + Windows 10/11 SDK) + optional NSIS (`makensis`) for installer packaging.
+- **Linux x64**: `build-essential pkg-config libssl-dev libxdo-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libgl1-mesa-dev dpkg-dev`.
 
 ```powershell
-# 1. Install frontend dependencies
-npm install
+# 1. Run all Rust unit + mocked HTTP/SSE integration tests (requires no API keys)
+.\scripts\with-msvc.ps1 cargo test --workspace
 
-# 2. Run frontend typecheck and unit tests
-npm run typecheck
-npm run test
+# 2. Launch the pure-Rust egui desktop GUI
+.\scripts\with-msvc.ps1 cargo run --bin open-skydive
 
-# 3. Run Rust unit + mocked HTTP/SSE integration tests (requires no API keys)
-.\scripts\with-msvc.ps1 cargo test --manifest-path src-tauri\Cargo.toml
+# 3. Run the skydive CLI directly
+.\scripts\with-msvc.ps1 cargo run --bin skydive -- doctor
 
-# 4. Run development app
-.\scripts\with-msvc.ps1 npm run tauri dev
-
-# 5. Build production Windows x64 installers (NSIS .exe & MSI)
-.\scripts\with-msvc.ps1 npm run tauri build
+# 4. Build optimized release GUI + CLI binaries
+.\scripts\with-msvc.ps1 cargo build --release --bins
 ```
 
-Full setup instructions live in [docs/BUILDING.md](docs/BUILDING.md).
+Full Windows & Linux packaging instructions live in [docs/BUILDING.md](docs/BUILDING.md).
 
 ---
 

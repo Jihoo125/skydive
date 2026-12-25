@@ -1,72 +1,72 @@
-# Building & Packaging Open Skydive on Windows
+# Building & Packaging Open Skydive (100% Pure Rust)
 
-This guide provides a reproducible process for building, testing, and packaging Open Skydive on Windows 10/11 x64.
+This guide provides a reproducible process for building, testing, and packaging Open Skydive on **Windows 10/11 x64** and **Linux x64** with **zero Node.js, zero npm, and zero WebView dependencies**.
 
-## Prerequisites
+## Windows 10/11 x64 Prerequisites
 
 1. **Windows 10 (1903+) or Windows 11 x64**
 2. **Visual Studio 2019 / 2022 Build Tools** with:
    - *Desktop development with C++* (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`)
    - *Windows 10 or Windows 11 SDK* (including UCRT libraries)
-3. **Rust Toolchain** (`stable-x86_64-pc-windows-msvc`, Rust 1.78+):
-   - Install via [https://rustup.rs](https://rustup.rs)
-4. **Node.js 20+** and npm
-5. **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11; automatically bootstrapped by the installer on Windows 10)
-6. **Python 3** (optional, only needed if regenerating app icons via `scripts/generate_icons.py`)
+3. **Rust Toolchain** (`stable-x86_64-pc-windows-msvc`, Rust 1.78+): [https://rustup.rs](https://rustup.rs)
+4. **NSIS (`makensis`)** *(optional, only needed to build the `.exe` Windows installer)*
+5. **Python 3** *(optional, only needed if regenerating app icons via `scripts/generate_icons.py`)*
 
-## Helper Script for MSVC + Windows SDK Environment
+### Helper Script for MSVC + Windows SDK Environment
 
-If you have multiple Visual Studio instances installed (for example, Build Tools 2019 paired with Windows 11 SDK 10.0.26100.0), use the included `scripts/with-msvc.ps1` wrapper. It automatically locates `vcvars64.bat`, appends Windows SDK UCRT paths if needed, and adds `%USERPROFILE%\.cargo\bin` to `PATH`.
+If you have multiple Visual Studio instances installed, use `scripts/with-msvc.ps1`, which locates `vcvars64.bat`, configures Windows SDK UCRT paths, and adds `%USERPROFILE%\.cargo\bin` to `PATH`.
 
-## Step-by-Step Build
+### Windows Step-by-Step Build & Package
 
 ```powershell
-# 1. Install frontend dependencies
-npm install
+# 1. Run all Rust unit + mocked HTTP/SSE integration tests (no API keys required)
+.\scripts\with-msvc.ps1 cargo test --workspace
 
-# 2. Typecheck & run frontend automated tests
-npm run typecheck
-npm run test
+# 2. Launch the pure-Rust egui GUI directly
+.\scripts\with-msvc.ps1 cargo run --bin open-skydive
 
-# 3. Run Rust unit + integration tests (uses local mocked HTTP/SSE endpoints)
-.\scripts\with-msvc.ps1 cargo test --manifest-path src-tauri\Cargo.toml
+# 3. Run the skydive CLI directly
+.\scripts\with-msvc.ps1 cargo run --bin skydive -- doctor
 
-# 4. Launch in development mode with live reload
-.\scripts\with-msvc.ps1 npm run tauri dev
+# 4. Build optimized release GUI & CLI binaries
+.\scripts\with-msvc.ps1 cargo build --release --bins
 
-# 5. Build production frontend + Rust binary + Windows x64 installers (NSIS .exe & MSI)
-.\scripts\with-msvc.ps1 npm run tauri build
+# 5. (Optional) Package Windows NSIS installer (bundles GUI + CLI + optional PATH setup)
+makensis /DVERSION=0.7.10 /DOUTFILE=Open-Skydive_0.7.10_x64-setup.exe packaging\windows\installer.nsi
 ```
 
-## Build Artifacts
+### Windows Release Artifacts
 
-After running `npm run tauri build`, production artifacts are generated in:
+- Pure-Rust GUI executable: `target/release/open-skydive.exe`
+- Pure-Rust CLI executable: `target/release/skydive.exe`
+- NSIS Installer (GUI + CLI + safe `skydive path install` PATH registration): `Open-Skydive_<version>_x64-setup.exe`
 
-- Standalone GUI executable: `src-tauri/target/release/open-skydive.exe`
-- Standalone CLI executable: `src-tauri/target/release/skydive.exe` (also bundled inside NSIS & MSI)
-- NSIS Windows Installer (with optional Add-to-PATH prompt): `src-tauri/target/release/bundle/nsis/Open Skydive_<version>_x64-setup.exe`
-- Windows MSI Installer (adds to System PATH by default; `ADDTOPATH=0` to skip): `src-tauri/target/release/bundle/msi/Open Skydive_<version>_x64_en-US.msi`
+---
 
-## Building on Linux x64 (Ubuntu / Debian)
+## Linux x64 (Ubuntu / Debian) Build & Package
+
+Open Skydive requires **no WebKitGTK, no GTK3, and no Node.js** — only minimal OpenGL/X11/Wayland headers for `eframe`/`egui` plus standard runtime desktop utilities.
 
 ```bash
-# 1. Install Tauri 2 build dependencies + desktop runtime tools
+# 1. Install minimal pure-Rust build dependencies + desktop automation runtime tools
 sudo apt-get update
-sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  librsvg2-dev patchelf libgtk-3-dev libssl-dev libxdo-dev rpm \
+sudo apt-get install -y \
+  build-essential pkg-config libssl-dev libxdo-dev \
+  libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libxkbcommon-dev libgl1-mesa-dev dpkg-dev \
   scrot xdotool wmctrl xclip tesseract-ocr libsecret-tools
 
-# 2. Install frontend dependencies & run tests
-npm ci
-npm run typecheck
-npm run test
-cargo test --manifest-path src-tauri/Cargo.toml
+# 2. Run full Rust unit + mocked integration test suite
+cargo test --workspace
 
-# 3. Build GUI + CLI sidecar + .deb / .rpm / .AppImage
-APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri build
+# 3. Build optimized release GUI & CLI binaries
+cargo build --release --bins
+
+# 4. Package native Debian/Ubuntu .deb installer (places open-skydive & skydive in /usr/bin)
+bash packaging/linux/build-deb.sh 0.7.10 release-linux
 ```
 
-Linux artifacts are output to `src-tauri/target/release/bundle/{deb,rpm,appimage}/`, and installing the `.deb` or `.rpm` places both `open-skydive` and `skydive` directly in `/usr/bin`.
+---
 
 ## Regenerating App Icons
 
@@ -74,4 +74,4 @@ Linux artifacts are output to `src-tauri/target/release/bundle/{deb,rpm,appimage
 python scripts/generate_icons.py
 ```
 
-This regenerates `32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, and multi-resolution `icon.ico` inside `src-tauri/icons/`.
+This regenerates `32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, and multi-resolution `icon.ico` inside `icons/`.
