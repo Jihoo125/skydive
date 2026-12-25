@@ -85,7 +85,7 @@ impl SkydiveNativeApp {
             .frame(
                 egui::Frame::none()
                     .fill(p.bg_panel)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
             )
             .show(ctx, |ui| {
@@ -241,7 +241,7 @@ impl eframe::App for SkydiveNativeApp {
                 .frame(
                     egui::Frame::none()
                         .fill(p.bg_card)
-                        .stroke(egui::Stroke::new(1.0, col))
+                        .stroke(egui::Stroke::new(1.0_f32, col))
                         .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
                 )
                 .show(ctx, |ui| {

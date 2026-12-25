@@ -81,19 +81,19 @@ pub fn apply_fluent_theme(ctx: &egui::Context, theme: &str, compact: bool) -> Fl
     visuals.window_rounding = Rounding::same(10.0);
     visuals.menu_rounding = Rounding::same(8.0);
     visuals.selection.bg_fill = p.accent.linear_multiply(0.32);
-    visuals.selection.stroke = Stroke::new(1.0, p.accent);
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
     visuals.widgets.noninteractive.bg_fill = p.bg_card;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.noninteractive.rounding = Rounding::same(8.0);
     visuals.widgets.inactive.bg_fill = p.bg_card;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_primary);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.inactive.rounding = Rounding::same(7.0);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2, p.accent);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, p.accent);
     visuals.widgets.hovered.rounding = Rounding::same(7.0);
     visuals.widgets.active.bg_fill = p.accent;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.active.rounding = Rounding::same(7.0);
 
     ctx.set_visuals(visuals);
@@ -116,7 +116,7 @@ pub fn apply_fluent_theme(ctx: &egui::Context, theme: &str, compact: bool) -> Fl
 pub fn card_frame(p: FluentPalette) -> egui::Frame {
     egui::Frame::none()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.0, p.border))
+        .stroke(Stroke::new(1.0_f32, p.border))
         .rounding(Rounding::same(10.0))
         .inner_margin(egui::Margin::same(12.0))
 }
@@ -125,7 +125,7 @@ pub fn badge_ui(ui: &mut egui::Ui, label: &str, color: Color32) {
     let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
     egui::Frame::none()
         .fill(bg)
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 110)))
         .rounding(Rounding::same(99.0))
         .inner_margin(egui::Margin::symmetric(7.0, 2.0))
         .show(ui, |ui| {
