@@ -1,11 +1,26 @@
+pub mod activity_panel;
+pub mod command_bar;
 pub mod state;
 pub mod theme;
 
+use crate::cli::{format_session_markdown_report, pilot_rank_for_completed};
 use crate::error::AppResult;
+use crate::gui::activity_panel::{
+    render_activity_panel, ActivityPanelEvent, ActivityPanelState,
+};
+use crate::gui::command_bar::{
+    parse_slash_command, pick_next_surprise_prompt, render_command_bar, CommandBarEvent,
+    CommandBarState, SlashAction,
+};
 use crate::gui::state::{AppCore, SettingsSection, ToastKind, ToastNotice};
 use crate::gui::theme::{apply_fluent_theme, badge_ui, card_frame, FluentPalette};
+use crate::interaction::input_win32::write_clipboard_text;
 use crate::local_llm::LOCAL_MANAGED_PROVIDER_NAME;
-use crate::models::{AppSettings, EndpointConfig, WorkflowRecord};
+use crate::models::{
+    apply_permission_profile, AppSettings, EndpointConfig, MemoryItemRecord, TaskSessionRecord,
+    WorkflowRecord,
+};
+use chrono::Utc;
 use eframe::egui;
 
 pub struct SkydiveNativeApp {
@@ -14,7 +29,9 @@ pub struct SkydiveNativeApp {
     endpoints: Vec<EndpointConfig>,
     active_endpoint_id: String,
     workflows: Vec<WorkflowRecord>,
-    instruction: String,
+    sessions: Vec<TaskSessionRecord>,
+    command_bar: CommandBarState,
+    activity_panel: ActivityPanelState,
     settings_open: bool,
     settings_section: SettingsSection,
     quick_start_dismissed: bool,
@@ -34,6 +51,7 @@ impl SkydiveNativeApp {
             .map(|e| e.id.clone())
             .unwrap_or_default();
         let workflows = core.db.list_workflows().unwrap_or_default();
+        let sessions = core.db.list_sessions(40).unwrap_or_default();
 
         apply_fluent_theme(
             &cc.egui_ctx,
@@ -47,13 +65,19 @@ impl SkydiveNativeApp {
             endpoints,
             active_endpoint_id,
             workflows,
-            instruction: String::new(),
+            sessions,
+            command_bar: CommandBarState::default(),
+            activity_panel: ActivityPanelState::default(),
             settings_open: false,
             settings_section: SettingsSection::Endpoints,
             quick_start_dismissed: false,
             mini_mode: false,
             toast: None,
         }
+    }
+
+    fn notify(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.toast = Some(ToastNotice::new(msg, kind));
     }
 
     fn reload_endpoints(&mut self) {
@@ -71,12 +95,158 @@ impl SkydiveNativeApp {
         }
     }
 
+    fn reload_sessions(&mut self) {
+        if let Ok(list) = self.core.db.list_sessions(40) {
+            self.sessions = list;
+        }
+    }
+
     fn save_settings(&mut self) {
         if let Err(e) = self.core.db.save_settings(&self.settings) {
-            self.toast = Some(ToastNotice::new(
-                format!("Failed to save settings: {}", e),
-                ToastKind::Error,
-            ));
+            self.notify(format!("Failed to save settings: {}", e), ToastKind::Error);
+        }
+    }
+
+    fn selected_endpoint_opt(&self) -> Option<String> {
+        if self.active_endpoint_id.is_empty() {
+            None
+        } else {
+            Some(self.active_endpoint_id.clone())
+        }
+    }
+
+    fn handle_submit_instruction(&mut self, raw: String) {
+        if let Some(parsed) = parse_slash_command(&raw) {
+            match parsed {
+                Ok(SlashAction::ToggleDryRun) => {
+                    self.settings.agent.dry_run_mode = !self.settings.agent.dry_run_mode;
+                    self.save_settings();
+                    self.notify(
+                        format!(
+                            "Dry-Run Mode {}",
+                            if self.settings.agent.dry_run_mode { "enabled" } else { "disabled" }
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Ok(SlashAction::ToggleStepByStep) => {
+                    self.settings.agent.step_by_step_mode = !self.settings.agent.step_by_step_mode;
+                    self.save_settings();
+                    self.notify(
+                        format!(
+                            "Step-by-Step Mode {}",
+                            if self.settings.agent.step_by_step_mode {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            }
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Ok(SlashAction::TogglePrivacyBlur) => {
+                    self.settings.privacy.privacy_blur_mode =
+                        !self.settings.privacy.privacy_blur_mode;
+                    self.save_settings();
+                }
+                Ok(SlashAction::ToggleMiniMode) => {
+                    self.mini_mode = !self.mini_mode;
+                }
+                Ok(SlashAction::EnqueueTask(task)) => {
+                    let _g = self.core.runtime.enter();
+                    match self.core.orchestrator.enqueue_task(
+                        task,
+                        self.selected_endpoint_opt(),
+                        self.command_bar.continue_context,
+                    ) {
+                        Ok(_) => self.notify("Added task to sequential queue.", ToastKind::Success),
+                        Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                    }
+                }
+                Ok(SlashAction::ClearQueue) => {
+                    self.core.orchestrator.clear_task_queue();
+                    self.notify("Cleared task queue.", ToastKind::Info);
+                }
+                Ok(SlashAction::SaveMemory(fact)) => {
+                    let now = Utc::now();
+                    let item = MemoryItemRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        category: "Preferences".into(),
+                        content: fact,
+                        enabled: true,
+                        pinned: false,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    match self.core.db.upsert_memory(&item) {
+                        Ok(()) => self.notify("Saved local agent memory fact.", ToastKind::Success),
+                        Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                    }
+                }
+                Ok(SlashAction::ApplyProfile(prof)) => {
+                    apply_permission_profile(&mut self.settings, prof);
+                    self.save_settings();
+                    self.notify(
+                        format!("Applied Safety Profile: {}.", prof.label()),
+                        ToastKind::Success,
+                    );
+                }
+                Ok(SlashAction::ShowCost) => {
+                    let st = self.core.orchestrator.current_state();
+                    self.notify(
+                        format!(
+                            "Session spend: ${:.4} ({} tokens){}",
+                            st.metrics.estimated_cost_usd,
+                            st.metrics.total_tokens,
+                            self.settings
+                                .agent
+                                .max_cost_usd_per_task
+                                .map(|c| format!(" | Cap: ${:.2}", c))
+                                .unwrap_or_default()
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Ok(SlashAction::ShowStats) => {
+                    let done = self.sessions.iter().filter(|s| s.status == "completed").count();
+                    let (rank, _) = pilot_rank_for_completed(done);
+                    self.notify(
+                        format!(
+                            "Pilot Rank: {} ({} completed / {} total runs)",
+                            rank,
+                            done,
+                            self.sessions.len()
+                        ),
+                        ToastKind::Info,
+                    );
+                }
+                Ok(SlashAction::ClearTimeline) => {
+                    if let Ok(mut g) = self.core.live.lock() {
+                        g.events.clear();
+                        g.stream_buffer.clear();
+                    }
+                    self.notify("Cleared live timeline.", ToastKind::Info);
+                }
+                Ok(SlashAction::ShowHelp) => {
+                    self.notify(
+                        "Slash commands: /dry /step /blur /mini /queue <task> /clearqueue /memory <fact> /profile <strict|balanced|power> /cost /stats /clear",
+                        ToastKind::Info,
+                    );
+                }
+                Err(msg) => self.notify(msg, ToastKind::Error),
+            }
+            return;
+        }
+
+        let ep = self.selected_endpoint_opt();
+        let _guard = self.core.runtime.enter();
+        match self.core.orchestrator.start_task_with_options(
+            raw,
+            ep,
+            self.command_bar.continue_context,
+        ) {
+            Ok(_) => self.notify("Started desktop agent task.", ToastKind::Info),
+            Err(err) => self.notify(err.to_string(), ToastKind::Error),
         }
     }
 
@@ -100,7 +270,6 @@ impl SkydiveNativeApp {
 
                     ui.separator();
 
-                    // Endpoint switcher dropdown
                     let selected_label = self
                         .endpoints
                         .iter()
@@ -211,16 +380,25 @@ impl eframe::App for SkydiveNativeApp {
             self.settings.appearance.compact_mode,
         );
 
-        // Drain async notifications & refresh flags
-        let (refresh_eps, incoming_toast, snapshot) = {
+        let (refresh_eps, refresh_sess, incoming_toast, snapshot, events_copy, stream_copy) = {
             let mut g = self.core.live.lock().expect("live gui mutex poisoned");
             let re = std::mem::take(&mut g.needs_refresh_endpoints);
+            let rs = std::mem::take(&mut g.needs_refresh_sessions);
             let t = g.pending_toast.take();
-            let s = g.agent_state.clone();
-            (re, t, s)
+            (
+                re,
+                rs,
+                t,
+                g.agent_state.clone(),
+                g.events.clone(),
+                g.stream_buffer.clone(),
+            )
         };
         if refresh_eps {
             self.reload_endpoints();
+        }
+        if refresh_sess {
+            self.reload_sessions();
         }
         if let Some(t) = incoming_toast {
             self.toast = Some(t);
@@ -258,75 +436,162 @@ impl eframe::App for SkydiveNativeApp {
             .show(ctx, |ui| {
                 self.render_quick_start_banner(ui, p);
 
-                // Core Command Input Strip (expanded with full controls in v0.7.2)
-                card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let resp = ui.add_sized(
-                            egui::vec2((ui.available_width() - 180.0).max(160.0), 30.0),
-                            egui::TextEdit::singleline(&mut self.instruction)
-                                .hint_text("Tell Open Skydive what to do on your desktop…"),
-                        );
-                        let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            || ui.button("Run Task").clicked();
-                        if submit && !self.instruction.trim().is_empty() {
-                            let instr = self.instruction.trim().to_string();
-                            let ep = if self.active_endpoint_id.is_empty() {
-                                None
-                            } else {
-                                Some(self.active_endpoint_id.clone())
-                            };
-                            let orch = self.core.orchestrator.clone();
-                            let _guard = self.core.runtime.enter();
-                            match orch.start_task(instr, ep) {
-                                Ok(_) => {
-                                    self.instruction.clear();
-                                    self.toast = Some(ToastNotice::new("Task started.", ToastKind::Info));
+                let recent_prompts: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .map(|s| s.instruction.clone())
+                    .take(20)
+                    .collect();
+
+                let bar_events = render_command_bar(
+                    ui,
+                    p,
+                    &mut self.command_bar,
+                    &snapshot,
+                    &self.settings,
+                    !self.endpoints.is_empty(),
+                    &recent_prompts,
+                );
+
+                for ev in bar_events {
+                    match ev {
+                        CommandBarEvent::Submit(txt) => self.handle_submit_instruction(txt),
+                        CommandBarEvent::InjectGuidance(msg) => {
+                            match self.core.orchestrator.inject_user_guidance(msg) {
+                                Ok(()) => self.notify("Guidance queued for next step.", ToastKind::Success),
+                                Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                            }
+                        }
+                        CommandBarEvent::Enqueue(task) => {
+                            let _g = self.core.runtime.enter();
+                            match self.core.orchestrator.enqueue_task(
+                                task,
+                                self.selected_endpoint_opt(),
+                                self.command_bar.continue_context,
+                            ) {
+                                Ok(_) => self.notify("Task added to queue.", ToastKind::Success),
+                                Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                            }
+                        }
+                        CommandBarEvent::RemoveQueued(qid) => {
+                            let _ = self.core.orchestrator.remove_queued_task(&qid);
+                        }
+                        CommandBarEvent::ClearQueue => self.core.orchestrator.clear_task_queue(),
+                        CommandBarEvent::Pause => {
+                            if let Err(e) = self.core.orchestrator.pause() {
+                                self.notify(e.to_string(), ToastKind::Error);
+                            }
+                        }
+                        CommandBarEvent::Resume => {
+                            if let Err(e) = self.core.orchestrator.resume() {
+                                self.notify(e.to_string(), ToastKind::Error);
+                            }
+                        }
+                        CommandBarEvent::StepOnce => {
+                            if let Err(e) = self.core.orchestrator.step_once() {
+                                self.notify(e.to_string(), ToastKind::Error);
+                            }
+                        }
+                        CommandBarEvent::Stop => self.core.orchestrator.cancel_current_task(),
+                        CommandBarEvent::ToggleDryRun(v) => {
+                            self.settings.agent.dry_run_mode = v;
+                            self.save_settings();
+                        }
+                        CommandBarEvent::ToggleStepByStep(v) => {
+                            self.settings.agent.step_by_step_mode = v;
+                            self.save_settings();
+                        }
+                        CommandBarEvent::SurpriseMe => {
+                            self.command_bar.surprise_counter += 1;
+                            self.command_bar.instruction = pick_next_surprise_prompt(
+                                &self.command_bar.instruction,
+                                self.command_bar.surprise_counter,
+                            )
+                            .to_string();
+                        }
+                    }
+                }
+
+                if !self.mini_mode {
+                    ui.add_space(8.0);
+                    let act_events = render_activity_panel(
+                        ui,
+                        p,
+                        &mut self.activity_panel,
+                        &snapshot,
+                        &events_copy,
+                        &stream_copy,
+                        &self.sessions,
+                        self.settings.privacy.privacy_blur_mode,
+                    );
+                    for aev in act_events {
+                        match aev {
+                            ActivityPanelEvent::ResolveApproval { id, decision } => {
+                                if let Err(e) = self.core.orchestrator.submit_approval(&id, decision) {
+                                    self.notify(e.to_string(), ToastKind::Error);
                                 }
-                                Err(err) => {
-                                    self.toast = Some(ToastNotice::new(err.to_string(), ToastKind::Error));
+                            }
+                            ActivityPanelEvent::ReplyQuestion { text, is_sensitive } => {
+                                if let Err(e) = self.core.orchestrator.submit_user_reply(text, is_sensitive) {
+                                    self.notify(e.to_string(), ToastKind::Error);
+                                }
+                            }
+                            ActivityPanelEvent::ReplyWithVault(entry_id) => {
+                                match self.core.vault.resolve_secret(&entry_id) {
+                                    Ok(secret) => {
+                                        if let Err(e) = self.core.orchestrator.submit_user_reply(secret, true) {
+                                            self.notify(e.to_string(), ToastKind::Error);
+                                        }
+                                    }
+                                    Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                                }
+                            }
+                            ActivityPanelEvent::RetryTask(instr) => {
+                                self.handle_submit_instruction(instr);
+                            }
+                            ActivityPanelEvent::CopyVisibleTimeline(txt) => {
+                                match write_clipboard_text(&txt) {
+                                    Ok(()) => self.notify("Copied visible timeline to clipboard.", ToastKind::Success),
+                                    Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                                }
+                            }
+                            ActivityPanelEvent::SelectHistorySession(sid) => {
+                                self.activity_panel.history_events =
+                                    self.core.db.list_session_events(&sid).unwrap_or_default();
+                                self.activity_panel.history_checkpoints =
+                                    self.core.db.list_task_checkpoints(&sid).unwrap_or_default();
+                                self.activity_panel.selected_history_id = Some(sid);
+                            }
+                            ActivityPanelEvent::RerunSession(instr) => {
+                                self.command_bar.instruction = instr;
+                            }
+                            ActivityPanelEvent::DeleteSession(sid) => {
+                                if self.core.db.delete_session(&sid).is_ok() {
+                                    if self.activity_panel.selected_history_id.as_deref()
+                                        == Some(sid.as_str())
+                                    {
+                                        self.activity_panel.selected_history_id = None;
+                                    }
+                                    self.reload_sessions();
+                                    self.notify("Deleted task session.", ToastKind::Info);
+                                }
+                            }
+                            ActivityPanelEvent::ExportSessionMarkdown(sid) => {
+                                if let Some(sess) = self.sessions.iter().find(|s| s.id == sid) {
+                                    let evs = self.core.db.list_session_events(&sid).unwrap_or_default();
+                                    let md = format_session_markdown_report(sess, &evs);
+                                    match write_clipboard_text(&md) {
+                                        Ok(()) => self.notify(
+                                            "Copied Markdown session report to clipboard.",
+                                            ToastKind::Success,
+                                        ),
+                                        Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                                    }
                                 }
                             }
                         }
-                        if ui.button("Stop").clicked() {
-                            self.core.orchestrator.cancel_current_task();
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // Status & Workflow overview shell
-                card_frame(p).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Status: {:?}", snapshot.status))
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Steps: {}/{} | Endpoints: {} | Workflows: {}",
-                                snapshot.step_number,
-                                snapshot.max_steps,
-                                self.endpoints.len(),
-                                self.workflows.len()
-                            ))
-                            .color(p.text_secondary),
-                        );
-                    });
-                    if !snapshot.reasoning_summary.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(&snapshot.reasoning_summary);
                     }
-                    if let Some(msg) = &snapshot.final_message {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(msg).color(p.success));
-                    }
-                    if let Some(err) = &snapshot.error_message {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(err).color(p.danger));
-                    }
-                });
+                }
             });
     }
 }
