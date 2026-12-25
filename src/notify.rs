@@ -184,9 +184,9 @@ pub fn build_discord_release_payload(
     .join("\n");
 
     let macos_links = [
-        format!("• [Intel macOS .app Bundle (.tar.gz)]({}/Open-Skydive_{}_macos-x64.tar.gz)", dl_base, ver),
-        format!("• [Pure-Rust Custom Installer]({}/open-skydive-{}-macos-x64-setup)", dl_base, ver),
-        format!("• [Standalone GUI]({}/open-skydive-{}-macos-x64) • [CLI]({}/skydive-{}-macos-x64)", dl_base, ver, dl_base, ver),
+        format!("• [Apple Silicon .app (.tar.gz)]({}/Open-Skydive_{}_macos-arm64.tar.gz) • [Installer]({}/open-skydive-{}-macos-arm64-setup)", dl_base, ver, dl_base, ver),
+        format!("• [Intel x64 .app (.tar.gz)]({}/Open-Skydive_{}_macos-x64.tar.gz) • [Installer]({}/open-skydive-{}-macos-x64-setup)", dl_base, ver, dl_base, ver),
+        format!("• [CLI arm64]({}/skydive-{}-macos-arm64) • [CLI x64]({}/skydive-{}-macos-x64)", dl_base, ver, dl_base, ver),
     ]
     .join("\n");
 
@@ -202,7 +202,7 @@ pub fn build_discord_release_payload(
             "fields": [
                 { "name": "🪟 Windows x64 (GUI + skydive CLI)", "value": win_links, "inline": true },
                 { "name": "🐧 Linux x64 (GUI + skydive CLI)", "value": linux_links, "inline": true },
-                { "name": "🍎 Intel macOS x64 (GUI + skydive CLI)", "value": macos_links, "inline": true },
+                { "name": "🍎 macOS 14/15/26 (Apple Silicon & Intel)", "value": macos_links, "inline": true },
                 {
                     "name": "🔗 Release & Verification",
                     "value": format!("[Full GitHub Release Page]({}) • [SHA256SUMS.txt]({}/SHA256SUMS.txt)", release_url, dl_base),
@@ -513,6 +513,8 @@ mod tests {
         assert!(linux.contains("open-skydive-0.7.8-linux-x64-setup"));
         assert!(linux.contains("open-skydive_0.7.8_amd64.deb"));
         assert!(linux.contains("skydive-0.7.8-linux-x64"));
+        assert!(macos.contains("Open-Skydive_0.7.8_macos-arm64.tar.gz"));
+        assert!(macos.contains("open-skydive-0.7.8-macos-arm64-setup"));
         assert!(macos.contains("Open-Skydive_0.7.8_macos-x64.tar.gz"));
         assert!(macos.contains("open-skydive-0.7.8-macos-x64-setup"));
         assert!(macos.contains("skydive-0.7.8-macos-x64"));

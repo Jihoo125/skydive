@@ -1,7 +1,7 @@
 [package]
 name = "open-skydive"
-version = "0.8.0"
-description = "Independent open-source pure-Rust AI desktop agent for Windows, Linux & Intel macOS (GUI + CLI) with custom AI endpoint support"
+version = "0.8.1"
+description = "Independent open-source pure-Rust AI desktop agent for Windows, Linux & macOS (Apple Silicon & Intel, GUI + CLI) with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
 repository = "https://github.com/Jihoo125/skydive"

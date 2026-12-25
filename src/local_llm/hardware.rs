@@ -7,6 +7,7 @@ use std::process::Command;
 pub enum PlatformTarget {
     WindowsX64,
     LinuxX64,
+    MacosArm64,
     MacosX64,
     Unsupported { os: String, arch: String },
 }
@@ -20,6 +21,7 @@ impl PlatformTarget {
         match (os, arch) {
             ("windows", "x86_64") => Self::WindowsX64,
             ("linux", "x86_64") => Self::LinuxX64,
+            ("macos", "aarch64") => Self::MacosArm64,
             ("macos", "x86_64") => Self::MacosX64,
             _ => Self::Unsupported {
                 os: os.to_string(),
@@ -1037,13 +1039,19 @@ mod tests {
             PlatformTarget::LinuxX64
         );
         assert_eq!(
+            PlatformTarget::from_os_arch("macos", "aarch64"),
+            PlatformTarget::MacosArm64
+        );
+        assert_eq!(
             PlatformTarget::from_os_arch("macos", "x86_64"),
             PlatformTarget::MacosX64
         );
+        assert!(PlatformTarget::MacosArm64.is_supported());
         assert!(PlatformTarget::MacosX64.is_supported());
-        assert!(!PlatformTarget::from_os_arch("macos", "aarch64").is_supported());
+        assert!(!PlatformTarget::from_os_arch("freebsd", "x86_64").is_supported());
         assert_eq!(PlatformTarget::WindowsX64.executable_name(), "llama-server.exe");
         assert_eq!(PlatformTarget::LinuxX64.executable_name(), "llama-server");
+        assert_eq!(PlatformTarget::MacosArm64.executable_name(), "llama-server");
         assert_eq!(PlatformTarget::MacosX64.executable_name(), "llama-server");
 
         let mac_gpus = parse_macos_gpu_json(

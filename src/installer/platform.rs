@@ -1,4 +1,6 @@
-use crate::error::{AppError, AppResult};
+#[cfg(windows)]
+use crate::error::AppError;
+use crate::error::AppResult;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub fn render_macos_info_plist(version: &str) -> String {
   <key>CFBundleVersion</key>
   <string>{}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>

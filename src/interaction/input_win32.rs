@@ -26,9 +26,9 @@ pub fn parse_virtual_key(key: &str) -> Option<u16> {
         "rctrl" => Some(0xA3),
         "shift" | "lshift" => Some(0x10),
         "rshift" => Some(0xA1),
-        "alt" | "menu" | "lalt" => Some(0x12),
+        "alt" | "menu" | "lalt" | "option" => Some(0x12),
         "ralt" => Some(0xA5),
-        "win" | "lwin" | "super" | "meta" | "windows" => Some(0x5B),
+        "win" | "lwin" | "super" | "meta" | "windows" | "cmd" | "command" => Some(0x5B),
         "rwin" => Some(0x5C),
         "capslock" => Some(0x14),
         "printscreen" | "prtsc" => Some(0x2C),
@@ -1549,6 +1549,8 @@ mod tests {
     #[test]
     fn parses_common_virtual_keys() {
         assert_eq!(parse_virtual_key("Ctrl"), Some(0x11));
+        assert_eq!(parse_virtual_key("Cmd"), Some(0x5B));
+        assert_eq!(parse_virtual_key("Option"), Some(0x12));
         assert_eq!(parse_virtual_key("Shift"), Some(0x10));
         assert_eq!(parse_virtual_key("Enter"), Some(0x0D));
         assert_eq!(parse_virtual_key("F12"), Some(0x7B));

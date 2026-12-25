@@ -75,23 +75,22 @@ bash packaging/linux/build-deb.sh 0.8.0 release-linux
 
 ---
 
-## Building on Intel macOS x64 (`x86_64-apple-darwin`)
+## Building on macOS 14 Sonoma / 15 Sequoia / 26 Tahoe (Apple Silicon & Intel)
 
-Prerequisites: macOS 12+ (Intel x86_64), Xcode Command Line Tools (`xcode-select --install`), and Rust stable (`x86_64-apple-darwin`). Zero Node.js or Homebrew build dependencies required!
+Prerequisites: macOS 14+, Xcode Command Line Tools (`xcode-select --install`), and Rust stable (`aarch64-apple-darwin` or `x86_64-apple-darwin`). Zero Node.js or Homebrew build dependencies required!
 
 ```bash
-# 1. Run full Rust unit + mocked integration test suite
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+# Apple Silicon (M1/M2/M3/M4):
+cargo test --workspace --target aarch64-apple-darwin
+cargo build --release --bins --target aarch64-apple-darwin
+bash packaging/macos/build-app.sh 0.8.1 release-macos target/aarch64-apple-darwin/release macos-arm64
+
+# Intel Mac (x86_64):
 cargo test --workspace --target x86_64-apple-darwin
-
-# 2. Build optimized Intel macOS GUI, CLI & Custom Installer binaries
 cargo build --release --bins --target x86_64-apple-darwin
-
-# 3. Pack Pure-Rust macOS Custom Installer + .app bundle (.tar.gz)
-mkdir -p stage-macos
-cp target/x86_64-apple-darwin/release/open-skydive target/x86_64-apple-darwin/release/skydive LICENSE stage-macos/
-cp icons/128x128.png stage-macos/open-skydive.png
-./target/x86_64-apple-darwin/release/open-skydive-setup --pack --payload-dir stage-macos --set-version 0.8.0 --out open-skydive-0.8.0-macos-x64-setup
-bash packaging/macos/build-app.sh 0.8.0 release-macos target/x86_64-apple-darwin/release
+bash packaging/macos/build-app.sh 0.8.1 release-macos target/x86_64-apple-darwin/release macos-x64
 ```
 
 ---

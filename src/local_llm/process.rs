@@ -186,7 +186,21 @@ pub fn is_managed_process_alive(pid: u32, expected_exe_name: &str) -> bool {
             || cmdline.contains(&expected_stem)
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let info = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+                !info.trim().is_empty() && info.contains(&expected_stem)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = expected_stem;
         false
@@ -222,7 +236,7 @@ pub fn terminate_verified_pid(pid: u32, expected_exe_name: &str) -> AppResult<bo
         Ok(true)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let pid_str = pid.to_string();
         let _ = std::process::Command::new("kill")
@@ -243,7 +257,7 @@ pub fn terminate_verified_pid(pid: u32, expected_exe_name: &str) -> AppResult<bo
         Ok(true)
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Ok(false)
     }

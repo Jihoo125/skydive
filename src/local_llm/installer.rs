@@ -288,15 +288,14 @@ pub fn select_llama_release_asset(
     target: &PlatformTarget,
     backend: LocalBackend,
 ) -> Option<ReleaseAssetInfo> {
-    let is_archive = |name: &str, allow_macos: bool| {
+    let is_archive = |name: &str, allow_macos: bool, allow_arm64: bool| {
         let l = name.to_ascii_lowercase();
         (l.ends_with(".zip") || l.ends_with(".tar.gz") || l.ends_with(".tgz"))
             && !l.contains("cudart-")
             && !l.contains("xcframework")
             && !l.contains("android")
             && (allow_macos || !l.contains("macos"))
-            && !l.contains("arm64")
-            && !l.contains("aarch64")
+            && (allow_arm64 || (!l.contains("arm64") && !l.contains("aarch64")))
     };
 
     match target {
@@ -305,7 +304,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, false) && l.contains("win") && l.contains("x64")
+                    is_archive(&l, false, false) && l.contains("win") && l.contains("x64")
                 })
                 .collect();
 
@@ -334,7 +333,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, false) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
+                    is_archive(&l, false, false) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
                 })
                 .collect();
 
@@ -357,12 +356,23 @@ pub fn select_llama_release_asset(
                     }),
             }
         }
+        PlatformTarget::MacosArm64 => {
+            assets
+                .iter()
+                .find(|a| {
+                    let l = a.name.to_ascii_lowercase();
+                    is_archive(&l, true, true)
+                        && (l.contains("macos") || l.contains("darwin"))
+                        && (l.contains("arm64") || l.contains("aarch64"))
+                })
+                .cloned()
+        }
         PlatformTarget::MacosX64 => {
             assets
                 .iter()
                 .find(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, true)
+                    is_archive(&l, true, false)
                         && (l.contains("macos") || l.contains("darwin"))
                         && (l.contains("x64") || l.contains("x86_64"))
                 })
@@ -1386,6 +1396,12 @@ mod tests {
                 .unwrap()
                 .name,
             "llama-b5120-bin-ubuntu-x64.tar.gz"
+        );
+        assert_eq!(
+            select_llama_release_asset(&assets, &PlatformTarget::MacosArm64, LocalBackend::Cpu)
+                .unwrap()
+                .name,
+            "llama-b5120-bin-macos-arm64.zip"
         );
         assert_eq!(
             select_llama_release_asset(&assets, &PlatformTarget::MacosX64, LocalBackend::Cpu)

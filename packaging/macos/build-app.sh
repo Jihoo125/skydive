@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:?Usage: build-app.sh <version> [output-dir] [target-dir]}"
+VERSION="${1:?Usage: build-app.sh <version> [output-dir] [bin-dir] [arch-label]}"
 OUT_DIR="${2:-release-macos}"
-BIN_DIR="${3:-target/x86_64-apple-darwin/release}"
+BIN_DIR="${3:-target/release}"
+ARCH_LABEL="${4:-macos-x64}"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -43,7 +44,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSScreenCaptureUsageDescription</key>
@@ -54,6 +55,6 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-OUT_TAR="${OUT_DIR}/Open-Skydive_${VERSION}_macos-x64.tar.gz"
+OUT_TAR="${OUT_DIR}/Open-Skydive_${VERSION}_${ARCH_LABEL}.tar.gz"
 tar -C "${WORK_DIR}" -czf "${OUT_TAR}" "Open Skydive.app"
 ls -lh "${OUT_TAR}"

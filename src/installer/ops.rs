@@ -63,18 +63,34 @@ pub fn default_install_dir() -> PathBuf {
     }
 }
 
-/// Rejects dangerous install targets (empty paths, filesystem root, parent traversal).
+/// Rejects dangerous install targets (empty paths, filesystem root, bare drive root, parent traversal).
 pub fn validate_install_dir(dir: &Path) -> AppResult<()> {
-    let s = dir.to_string_lossy();
-    if s.trim().is_empty() {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(AppError::InvalidInput(
             "Installation directory cannot be empty.".into(),
         ));
     }
-    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+    // Check traversal with BOTH '/' and '\' so validation behaves identically on Windows, Linux & macOS.
+    let norm = trimmed.replace('\\', "/");
+    if dir.components().any(|c| matches!(c, Component::ParentDir))
+        || norm.split('/').any(|seg| seg == "..")
+    {
         return Err(AppError::PermissionDenied(
             "Installation directory cannot contain '..' traversal segments.".into(),
         ));
+    }
+    // Reject bare Windows drive root like "C:", "C:/", "C:\" on all platforms
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = norm[2..].trim_matches('/');
+        if rest.is_empty() {
+            return Err(AppError::PermissionDenied(format!(
+                "Refusing to install directly into drive root '{}'.",
+                dir.display()
+            )));
+        }
     }
     let normal_count = dir
         .components()
@@ -644,7 +660,9 @@ mod tests {
         assert!(validate_install_dir(Path::new("/")).is_err());
         assert!(validate_install_dir(Path::new("C:\\")).is_err());
         assert!(validate_install_dir(Path::new("C:\\Users\\foo\\..\\bar")).is_err());
+        assert!(validate_install_dir(Path::new("/Users/me/foo/../bar")).is_err());
         assert!(validate_install_dir(Path::new("C:\\Users\\iris8\\Programs\\Open Skydive")).is_ok());
+        assert!(validate_install_dir(Path::new("/Users/me/Applications/Open Skydive")).is_ok());
     }
 
     #[test]

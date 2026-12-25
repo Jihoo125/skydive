@@ -57,7 +57,7 @@ pub fn build_agent_system_prompt_for_os(os: &str) -> String {
         let mut prompt = AGENT_SYSTEM_PROMPT
             .replace(
                 "operating on Windows 10/11.",
-                "operating on macOS (Intel x86_64).",
+                "operating on macOS (Apple Silicon / Intel).",
             )
             .replace("Read current Windows clipboard text", "Read current macOS clipboard text")
             .replace("C:\\\\Users\\\\Me\\\\Documents\\\\README.md", "/Users/me/Documents/README.md")
@@ -166,7 +166,7 @@ mod tests {
         assert!(!linux.contains("notepad.exe"));
 
         let mac = build_agent_system_prompt_for_os("macos");
-        assert!(mac.contains("macOS (Intel x86_64)"));
+        assert!(mac.contains("macOS (Apple Silicon / Intel)"));
         assert!(mac.contains("/Users/me/Documents"));
         assert!(mac.contains("Cmd"));
         assert!(mac.contains("TextEdit"));
