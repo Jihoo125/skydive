@@ -3193,6 +3193,18 @@ async fn test_v070_mocked_llama_cpp_install_gguf_mmproj_resumable_and_cancel_cle
                                 "browser_download_url": format!("{}/assets/linux-vulkan.tar.gz", base),
                                 "size": lt.len(),
                                 "digest": format!("sha256:{}", lt_sha)
+                            },
+                            {
+                                "name": "llama-b5120-bin-macos-arm64.tar.gz",
+                                "browser_download_url": format!("{}/assets/macos-arm64.tar.gz", base),
+                                "size": lt.len(),
+                                "digest": format!("sha256:{}", lt_sha)
+                            },
+                            {
+                                "name": "llama-b5120-bin-macos-x64.tar.gz",
+                                "browser_download_url": format!("{}/assets/macos-x64.tar.gz", base),
+                                "size": lt.len(),
+                                "digest": format!("sha256:{}", lt_sha)
                             }
                         ]
                     })
@@ -3216,7 +3228,9 @@ async fn test_v070_mocked_llama_cpp_install_gguf_mmproj_resumable_and_cancel_cle
 
                 let (payload, etag_opt): (&[u8], Option<&str>) = match path {
                     "/assets/win-vulkan.zip" => (&wz, Some(wz_sha.as_str())),
-                    "/assets/linux-vulkan.tar.gz" => (&lt, Some(lt_sha.as_str())),
+                    "/assets/linux-vulkan.tar.gz"
+                    | "/assets/macos-arm64.tar.gz"
+                    | "/assets/macos-x64.tar.gz" => (&lt, Some(lt_sha.as_str())),
                     "/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf" => {
                         (&gg, Some(g_sha.as_str()))
                     }

@@ -183,15 +183,20 @@ jobs:
           path: release-linux/*
           if-no-files-found: error
 
-  macos-arm64:
-    name: macOS Apple Silicon Test & Build (aarch64-apple-darwin, macOS 14/15/26)
-    runs-on: macos-15
+  macos-27-arm64:
+    name: macOS 27 Apple Silicon Test & Build (aarch64-apple-darwin, macOS 14–27)
+    runs-on: xcode-27
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Inspect macOS 27 Apple Silicon runner environment
+        run: |
+          sw_vers
+          uname -a
 
       - name: Setup Rust stable (Apple Silicon arm64)
         uses: dtolnay/rust-toolchain@stable
@@ -201,25 +206,25 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Rust unit & mocked integration tests (macOS Apple Silicon)
+      - name: Rust unit & mocked integration tests (macOS 27 Apple Silicon)
         shell: bash
         run: |
           set -o pipefail
           set +e
-          cargo test --workspace --target aarch64-apple-darwin --no-fail-fast 2>&1 | tee cargo-test-macos-arm64.log
+          cargo test --workspace --target aarch64-apple-darwin --no-fail-fast 2>&1 | tee cargo-test-macos27-arm64.log
           RC=${PIPESTATUS[0]}
           set -e
           if [ "$RC" -ne 0 ]; then
-            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-macos-arm64.log | head -n 40 | while IFS= read -r line; do
-              echo "::error title=macOS arm64 cargo test failure::${line}"
+            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-macos27-arm64.log | head -n 40 | while IFS= read -r line; do
+              echo "::error title=macOS 27 arm64 cargo test failure::${line}"
             done
             exit "$RC"
           fi
 
-      - name: Build Apple Silicon macOS GUI, CLI & Custom Installer
+      - name: Build Apple Silicon macOS GUI, CLI & Custom Installer (macOS 14–27)
         run: cargo build --release --bins --target aarch64-apple-darwin
 
-      - name: Verify Mach-O arm64 architecture & smoke test CLI
+      - name: Verify Mach-O arm64 architecture & smoke test CLI on macOS 27
         shell: bash
         run: |
           set -euo pipefail
@@ -232,36 +237,20 @@ jobs:
           "${BIN_DIR}/skydive" doctor
           "${BIN_DIR}/skydive" release-notify --dry-run > /dev/null
 
-      - name: Pack & verify Pure-Rust Apple Silicon macOS Installer, .app & standalone binaries
+      - name: Pack & E2E verify signed macOS 27 Apple Silicon .app, Installer.app & standalone binaries
         shell: bash
         run: |
           set -euo pipefail
           BIN_DIR="target/aarch64-apple-darwin/release"
-          mkdir -p stage-macos release-macos-arm64
+          mkdir -p release-macos-arm64
           VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 
-          cp "${BIN_DIR}/open-skydive" stage-macos/open-skydive
-          cp "${BIN_DIR}/skydive" stage-macos/skydive
-          cp icons/128x128.png stage-macos/open-skydive.png
-          cp LICENSE stage-macos/LICENSE
-
-          SETUP_BIN="release-macos-arm64/open-skydive-${VER}-macos-arm64-setup"
-          "${BIN_DIR}/open-skydive-setup" --pack --payload-dir stage-macos --set-version "${VER}" --out "${SETUP_BIN}"
-          chmod +x "${SETUP_BIN}"
-
-          "${SETUP_BIN}" --verify
-          SMOKE_DIR="$(mktemp -d)"
-          "${SETUP_BIN}" --install --silent --no-os-register --no-path --dir "${SMOKE_DIR}"
-          "${SETUP_BIN}" --check-install --dir "${SMOKE_DIR}"
-          "${SETUP_BIN}" --uninstall --silent --no-os-register --dir "${SMOKE_DIR}"
-          rm -rf "${SMOKE_DIR}"
-
+          bash packaging/macos/build-app.sh "${VER}" release-macos-arm64 "${BIN_DIR}" macos-arm64
           cp "${BIN_DIR}/open-skydive" "release-macos-arm64/open-skydive-${VER}-macos-arm64"
           cp "${BIN_DIR}/skydive" "release-macos-arm64/skydive-${VER}-macos-arm64"
-          bash packaging/macos/build-app.sh "${VER}" release-macos-arm64 "${BIN_DIR}" macos-arm64
           ls -lh release-macos-arm64/
 
-      - name: Upload Apple Silicon macOS Artifacts
+      - name: Upload Apple Silicon macOS Artifacts (macOS 14/15/26/27)
         uses: actions/upload-artifact@v4
         with:
           name: open-skydive-macos-arm64
@@ -317,33 +306,17 @@ jobs:
           "${BIN_DIR}/skydive" doctor
           "${BIN_DIR}/skydive" release-notify --dry-run > /dev/null
 
-      - name: Pack & verify Pure-Rust Intel macOS Installer, .app & standalone binaries
+      - name: Pack & E2E verify signed Intel macOS .app, Installer.app & standalone binaries
         shell: bash
         run: |
           set -euo pipefail
           BIN_DIR="target/x86_64-apple-darwin/release"
-          mkdir -p stage-macos release-macos-x64
+          mkdir -p release-macos-x64
           VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
 
-          cp "${BIN_DIR}/open-skydive" stage-macos/open-skydive
-          cp "${BIN_DIR}/skydive" stage-macos/skydive
-          cp icons/128x128.png stage-macos/open-skydive.png
-          cp LICENSE stage-macos/LICENSE
-
-          SETUP_BIN="release-macos-x64/open-skydive-${VER}-macos-x64-setup"
-          "${BIN_DIR}/open-skydive-setup" --pack --payload-dir stage-macos --set-version "${VER}" --out "${SETUP_BIN}"
-          chmod +x "${SETUP_BIN}"
-
-          "${SETUP_BIN}" --verify
-          SMOKE_DIR="$(mktemp -d)"
-          "${SETUP_BIN}" --install --silent --no-os-register --no-path --dir "${SMOKE_DIR}"
-          "${SETUP_BIN}" --check-install --dir "${SMOKE_DIR}"
-          "${SETUP_BIN}" --uninstall --silent --no-os-register --dir "${SMOKE_DIR}"
-          rm -rf "${SMOKE_DIR}"
-
+          bash packaging/macos/build-app.sh "${VER}" release-macos-x64 "${BIN_DIR}" macos-x64
           cp "${BIN_DIR}/open-skydive" "release-macos-x64/open-skydive-${VER}-macos-x64"
           cp "${BIN_DIR}/skydive" "release-macos-x64/skydive-${VER}-macos-x64"
-          bash packaging/macos/build-app.sh "${VER}" release-macos-x64 "${BIN_DIR}" macos-x64
           ls -lh release-macos-x64/
 
       - name: Upload Intel macOS Artifacts
@@ -386,7 +359,7 @@ jobs:
 
   publish-release:
     name: Publish Cross-Platform GitHub Release
-    needs: [windows-x64, linux-x64, macos-arm64, macos-intel, macos-26-verify]
+    needs: [windows-x64, linux-x64, macos-27-arm64, macos-intel, macos-26-verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 

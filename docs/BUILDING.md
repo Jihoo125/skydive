@@ -75,22 +75,24 @@ bash packaging/linux/build-deb.sh 0.8.0 release-linux
 
 ---
 
-## Building on macOS 14 Sonoma / 15 Sequoia / 26 Tahoe (Apple Silicon & Intel)
+## Building on macOS 14 Sonoma / 15 Sequoia / 26 Tahoe / 27 (Apple Silicon & Intel)
 
 Prerequisites: macOS 14+, Xcode Command Line Tools (`xcode-select --install`), and Rust stable (`aarch64-apple-darwin` or `x86_64-apple-darwin`). Zero Node.js or Homebrew build dependencies required!
+
+`packaging/macos/build-app.sh` automatically packages and ad-hoc signs both `Open Skydive.app` and `Open Skydive Installer.app` (using a standalone SHA-256-verified `.skydinst` resource container so Apple Silicon Mach-O signatures remain AMFI-compliant on macOS 14–27).
 
 ```bash
 export MACOSX_DEPLOYMENT_TARGET=14.0
 
-# Apple Silicon (M1/M2/M3/M4):
+# Apple Silicon (M1–M4+, macOS 14/15/26/27):
 cargo test --workspace --target aarch64-apple-darwin
 cargo build --release --bins --target aarch64-apple-darwin
-bash packaging/macos/build-app.sh 0.8.1 release-macos target/aarch64-apple-darwin/release macos-arm64
+bash packaging/macos/build-app.sh 0.8.2 release-macos target/aarch64-apple-darwin/release macos-arm64
 
-# Intel Mac (x86_64):
+# Intel Mac (x86_64, macOS 14/15/26):
 cargo test --workspace --target x86_64-apple-darwin
 cargo build --release --bins --target x86_64-apple-darwin
-bash packaging/macos/build-app.sh 0.8.1 release-macos target/x86_64-apple-darwin/release macos-x64
+bash packaging/macos/build-app.sh 0.8.2 release-macos target/x86_64-apple-darwin/release macos-x64
 ```
 
 ---

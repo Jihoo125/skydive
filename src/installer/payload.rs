@@ -10,6 +10,10 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Magic 8-byte signature at the very end of every packed Open Skydive self-extracting installer.
 pub const FOOTER_MAGIC: [u8; 8] = *b"SKYDINST";
+/// Magic 8-byte prefix for standalone `.skydinst` payload containers (used inside signed macOS `.app` bundles
+/// so Apple Silicon Mach-O code signatures are never modified).
+pub const STANDALONE_HEADER_MAGIC: [u8; 8] = *b"SKYDPAK1";
+pub const BUNDLE_PAYLOAD_FILENAME: &str = "installer-payload.skydinst";
 /// Layout of trailing footer:
 /// `[u64 payload_offset_le][u64 payload_len_le][32-byte archive SHA-256][8-byte FOOTER_MAGIC]`
 pub const FOOTER_SIZE: u64 = 8 + 8 + 32 + 8;
@@ -288,6 +292,62 @@ pub fn pack_self_extracting_installer(
         archive_sha256,
         manifest,
     })
+}
+
+/// Packs a directory of Open Skydive release files into a standalone SHA-256-verified `.skydinst`
+/// payload container (`SKYDPAK1` header + Deflate ZIP + 56-byte `SKYDINST` footer).
+/// Used on Apple Silicon & Intel macOS inside signed `Open Skydive Installer.app/Contents/Resources/`
+/// so Mach-O arm64 code signatures remain 100% pristine and AMFI-valid on macOS 14/15/26/27.
+pub fn pack_standalone_payload_container(
+    payload_dir: &Path,
+    version: &str,
+    out_file: &Path,
+) -> AppResult<EmbeddedPayloadInfo> {
+    if !payload_dir.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "Payload directory not found: '{}'",
+            payload_dir.display()
+        )));
+    }
+    let tmp_header = out_file.with_extension(format!("hdr-{}", uuid::Uuid::new_v4()));
+    if let Some(parent) = out_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&tmp_header, STANDALONE_HEADER_MAGIC)?;
+    let res = pack_self_extracting_installer(&tmp_header, payload_dir, version, out_file);
+    let _ = fs::remove_file(&tmp_header);
+    res
+}
+
+/// Resolves the active payload container for an installer executable:
+/// 1. Trailing `SKYDINST` footer inside `exe_path` itself (Windows `.exe` & Linux ELF self-extracting setups)
+/// 2. Companion macOS `.app` bundle resource `../Resources/installer-payload.skydinst`
+/// 3. Adjacent sidecar `<exe_path>.skydinst`
+pub fn resolve_installer_payload_path(exe_path: &Path) -> AppResult<Option<PathBuf>> {
+    if inspect_embedded_payload(exe_path)?.is_some() {
+        return Ok(Some(exe_path.to_path_buf()));
+    }
+    if let Some(parent) = exe_path.parent() {
+        // Inside `Open Skydive Installer.app/Contents/MacOS/open-skydive-setup`
+        if let Some(contents_dir) = parent.parent() {
+            let bundle_res = contents_dir.join("Resources").join(BUNDLE_PAYLOAD_FILENAME);
+            if bundle_res.is_file() {
+                return Ok(Some(bundle_res));
+            }
+        }
+        // Adjacent sidecar in the same folder
+        let adjacent = parent.join(BUNDLE_PAYLOAD_FILENAME);
+        if adjacent.is_file() {
+            return Ok(Some(adjacent));
+        }
+    }
+    let sidecar = PathBuf::from(format!("{}.skydinst", exe_path.display()));
+    if sidecar.is_file() {
+        return Ok(Some(sidecar));
+    }
+    Ok(None)
 }
 
 /// Inspects an executable for a valid, SHA-256-verified embedded `SKYDINST` payload.
@@ -580,5 +640,46 @@ mod tests {
             validate_safe_rel_path("bin/skydive.exe").unwrap(),
             PathBuf::from("bin/skydive.exe")
         );
+    }
+
+    #[test]
+    fn packs_verifies_and_resolves_standalone_macos_bundle_payload_container() {
+        let tmp = tempdir().unwrap();
+        let payload_dir = tmp.path().join("stage-macos");
+        fs::create_dir_all(&payload_dir).unwrap();
+        fs::write(payload_dir.join("open-skydive"), b"ARM64-MACHO-GUI").unwrap();
+        fs::write(payload_dir.join("skydive"), b"ARM64-MACHO-CLI").unwrap();
+
+        let app_bundle = tmp.path().join("Open Skydive Installer.app");
+        let macos_dir = app_bundle.join("Contents/MacOS");
+        let res_dir = app_bundle.join("Contents/Resources");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(&res_dir).unwrap();
+
+        let pristine_setup = macos_dir.join("open-skydive-setup");
+        fs::write(&pristine_setup, b"PRISTINE-SIGNED-ARM64-MACHO").unwrap();
+
+        let container = res_dir.join(BUNDLE_PAYLOAD_FILENAME);
+        let info = pack_standalone_payload_container(&payload_dir, "0.8.2", &container).unwrap();
+        assert_eq!(info.stub_len, 8);
+        assert_eq!(info.manifest.version, "0.8.2");
+        assert_eq!(info.manifest.files.len(), 2);
+
+        // Resolving from pristine signed binary finds ../Resources/installer-payload.skydinst
+        let resolved = resolve_installer_payload_path(&pristine_setup).unwrap().unwrap();
+        assert_eq!(resolved, container);
+
+        // Extracts cleanly with SHA-256 verification
+        let out_dir = tmp.path().join("extracted-mac");
+        let manifest = extract_verified_payload(&resolved, &out_dir, |_, _, _| {}).unwrap();
+        assert_eq!(manifest.version, "0.8.2");
+        assert_eq!(fs::read(out_dir.join("skydive")).unwrap(), b"ARM64-MACHO-CLI");
+
+        // Tampering with container triggers SHA-256 failure
+        let mut bad = fs::read(&container).unwrap();
+        bad[16] ^= 0xAA;
+        let bad_path = tmp.path().join("bad.skydinst");
+        fs::write(&bad_path, &bad).unwrap();
+        assert!(inspect_embedded_payload(&bad_path).is_err());
     }
 }

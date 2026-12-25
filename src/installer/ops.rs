@@ -1,8 +1,8 @@
 use crate::cli::{default_app_data_dir, install_cli_to_path, uninstall_cli_from_path};
 use crate::error::{AppError, AppResult};
 use crate::installer::payload::{
-    copy_unpacked_stub, extract_verified_payload, sha256_file_hex, stage_from_source_dir,
-    validate_safe_rel_path,
+    copy_unpacked_stub, extract_verified_payload, resolve_installer_payload_path, sha256_file_hex,
+    stage_from_source_dir, validate_safe_rel_path,
 };
 use crate::installer::platform::{
     create_os_shortcuts, detect_running_app_processes, register_os_uninstaller,
@@ -280,7 +280,9 @@ where
             );
         })
     } else {
-        extract_verified_payload(&self_exe, &stage_dir, |idx, total, name| {
+        let payload_src = resolve_installer_payload_path(&self_exe)?
+            .unwrap_or_else(|| self_exe.clone());
+        extract_verified_payload(&payload_src, &stage_dir, |idx, total, name| {
             let frac = 0.20 + 0.45 * (idx as f32 / total.max(1) as f32);
             emit_step(
                 &mut on_progress,
@@ -345,6 +347,14 @@ where
         if !same_exe && self_exe.is_file() {
             let tmp_uninst = stage_dir.join(uninst_name);
             let stub_bytes = copy_unpacked_stub(&self_exe, &tmp_uninst)?;
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(&tmp_uninst)
+                    .status();
+            }
+            let uninst_size = fs::metadata(&tmp_uninst).map(|m| m.len()).unwrap_or(stub_bytes);
             let uninst_sha = sha256_file_hex(&tmp_uninst)?;
             if uninst_path.exists() {
                 let bak = uninst_path.with_extension(format!("prev-{}", uuid::Uuid::new_v4()));
@@ -356,7 +366,7 @@ where
             installed_records.push(InstalledFileRecord {
                 rel_path: uninst_name.to_string(),
                 sha256: uninst_sha,
-                size_bytes: stub_bytes,
+                size_bytes: uninst_size,
                 executable: true,
             });
         }

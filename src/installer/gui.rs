@@ -4,7 +4,9 @@ use crate::installer::ops::{
     apply_modify_options, default_install_dir, execute_install, execute_uninstall,
     read_existing_receipt, validate_install_dir, verify_installed_files,
 };
-use crate::installer::payload::{inspect_embedded_payload, EmbeddedPayloadInfo};
+use crate::installer::payload::{
+    inspect_embedded_payload, resolve_installer_payload_path, EmbeddedPayloadInfo,
+};
 use crate::installer::platform::detect_previous_install_dir;
 use crate::installer::{
     InstallIntegrityReport, InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult,
@@ -179,7 +181,12 @@ impl InstallerWizardApp {
         let existing_version = existing_receipt.as_ref().map(|r| r.version.clone());
         let payload_info = std::env::current_exe()
             .map_err(|e| e.to_string())
-            .and_then(|p| inspect_embedded_payload(&p).map_err(|e| e.to_string()));
+            .and_then(|p| {
+                let resolved = resolve_installer_payload_path(&p)
+                    .map_err(|e| e.to_string())?
+                    .unwrap_or(p);
+                inspect_embedded_payload(&resolved).map_err(|e| e.to_string())
+            });
 
         let logo_texture = image::load_from_memory(APP_ICON_PNG).ok().map(|img| {
             let rgba = img.to_rgba8();

@@ -144,6 +144,11 @@ pub enum SetupCliAction {
         out_exe: PathBuf,
         version: Option<String>,
     },
+    PackPayload {
+        payload_dir: PathBuf,
+        out_file: PathBuf,
+        version: Option<String>,
+    },
     Verify {
         target_exe: Option<PathBuf>,
         as_json: bool,
@@ -187,8 +192,10 @@ MODES:
   --uninstall [--silent]         Uninstall Open Skydive (preserves user data by default)
   --verify [--file <exe>]        Verify embedded self-extracting payload SHA-256 & manifest
   --check-install [--dir <path>] Verify SHA-256 integrity of an existing installation
-  --pack --payload-dir <dir> --out <exe> [--stub <exe>] [--version <ver>]
+  --pack --payload-dir <dir> --out <exe> [--stub <exe>] [--set-version <ver>]
                                  Build a single-file self-extracting Pure-Rust installer
+  --pack-payload --payload-dir <dir> --out <file> [--set-version <ver>]
+                                 Build a standalone .skydinst payload container (for signed macOS .app bundles)
 
 OPTIONS:
   --dir <path>                   Custom installation directory
@@ -209,6 +216,7 @@ OPTIONS:
 /// Parses CLI flags for `open-skydive-setup` (auto-detecting `Uninstall.exe` invocation name).
 pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result<SetupCliAction, String> {
     let mut pack = false;
+    let mut pack_payload = false;
     let mut verify = false;
     let mut check_install = false;
     let mut install = false;
@@ -238,6 +246,10 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
             "-V" | "--version" => return Ok(SetupCliAction::Version),
             "--pack" => {
                 pack = true;
+                i += 1;
+            }
+            "--pack-payload" => {
+                pack_payload = true;
                 i += 1;
             }
             "--verify" => {
@@ -370,6 +382,17 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
         });
     }
 
+    if pack_payload {
+        let pdir =
+            payload_dir.ok_or_else(|| "--pack-payload requires --payload-dir <dir>".to_string())?;
+        let out = out_exe.ok_or_else(|| "--pack-payload requires --out <file>".to_string())?;
+        return Ok(SetupCliAction::PackPayload {
+            payload_dir: pdir,
+            out_file: out,
+            version,
+        });
+    }
+
     if verify {
         return Ok(SetupCliAction::Verify { target_exe, as_json });
     }
@@ -463,21 +486,40 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
             );
             Ok(0)
         }
+        SetupCliAction::PackPayload {
+            payload_dir,
+            out_file,
+            version,
+        } => {
+            let ver = version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let info = payload::pack_standalone_payload_container(&payload_dir, &ver, &out_file)?;
+            println!(
+                "Packed standalone Pure-Rust installer payload: {} (version={}, files={}, payload={} bytes, sha256={})",
+                out_file.display(),
+                info.manifest.version,
+                info.manifest.files.len(),
+                info.payload_len,
+                &info.archive_sha256[..16]
+            );
+            Ok(0)
+        }
         SetupCliAction::Verify {
             target_exe,
             as_json,
         } => {
-            let path = match target_exe {
+            let base_path = match target_exe {
                 Some(p) => p,
                 None => std::env::current_exe()?,
             };
-            match payload::inspect_embedded_payload(&path)? {
+            let resolved = payload::resolve_installer_payload_path(&base_path)?
+                .unwrap_or(base_path);
+            match payload::inspect_embedded_payload(&resolved)? {
                 Some(info) => {
                     if as_json {
                         println!("{}", serde_json::to_string_pretty(&info)?);
                     } else {
                         println!(
-                            "OK: Valid Open Skydive v{} self-extracting payload ({} files, {} bytes, sha256={})",
+                            "OK: Valid Open Skydive v{} installer payload ({} files, {} bytes, sha256={})",
                             info.manifest.version,
                             info.manifest.files.len(),
                             info.payload_len,
@@ -488,8 +530,8 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
                 }
                 None => {
                     eprintln!(
-                        "No embedded payload found in '{}' (unpacked stub binary).",
-                        path.display()
+                        "No embedded or bundle payload found for '{}' (unpacked stub binary).",
+                        resolved.display()
                     );
                     Ok(1)
                 }

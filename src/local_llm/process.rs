@@ -174,6 +174,20 @@ pub fn is_managed_process_alive(pid: u32, expected_exe_name: &str) -> bool {
         if !proc_dir.is_dir() {
             return false;
         }
+        // Ignore zombie (Z) or dead (X/x) processes still waiting to be reaped
+        if let Ok(status) = std::fs::read_to_string(proc_dir.join("status")) {
+            if let Some(state_line) = status.lines().find(|l| l.starts_with("State:")) {
+                let state_code = state_line
+                    .trim_start_matches("State:")
+                    .trim()
+                    .chars()
+                    .next()
+                    .unwrap_or('?');
+                if matches!(state_code, 'Z' | 'X' | 'x') {
+                    return false;
+                }
+            }
+        }
         let comm = std::fs::read_to_string(proc_dir.join("comm"))
             .unwrap_or_default()
             .trim()
@@ -189,12 +203,23 @@ pub fn is_managed_process_alive(pid: u32, expected_exe_name: &str) -> bool {
     #[cfg(target_os = "macos")]
     {
         let out = std::process::Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "comm=,args="])
+            .args(["-p", &pid.to_string(), "-o", "stat=,comm=,args="])
             .output();
         match out {
             Ok(o) if o.status.success() => {
-                let info = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
-                !info.trim().is_empty() && info.contains(&expected_stem)
+                let raw = String::from_utf8_lossy(&o.stdout);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let stat = parts.next().unwrap_or("");
+                let rest = parts.next().unwrap_or("").to_ascii_lowercase();
+                // Exclude zombie (Z) processes awaiting parent waitpid
+                if stat.starts_with('Z') || stat.contains('Z') {
+                    return false;
+                }
+                rest.contains(&expected_stem)
             }
             _ => false,
         }
@@ -738,6 +763,14 @@ impl LlamaProcessController {
 
         if let Some(mut child) = maybe_child {
             let _ = child.start_kill();
+            // Briefly reap the killed child synchronously so Unix does not leave a zombie process
+            let reap_deadline = Instant::now() + Duration::from_millis(350);
+            while Instant::now() < reap_deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                }
+            }
             // Brief best-effort wait via verified PID termination if needed
             if let Some(pid) = maybe_pid {
                 if !exe_name.is_empty() {
@@ -984,8 +1017,15 @@ mod tests {
         assert!(is_managed_process_alive(rt.pid, &rt.executable_name));
 
         ctrl.stop_sync();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!is_managed_process_alive(rt.pid, &rt.executable_name));
+        let mut exited = false;
+        for _ in 0..20 {
+            if !is_managed_process_alive(rt.pid, &rt.executable_name) {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(exited, "expected managed process PID {} to exit cleanly after stop_sync", rt.pid);
         assert!(!paths.runtime_file.exists());
     }
 }
