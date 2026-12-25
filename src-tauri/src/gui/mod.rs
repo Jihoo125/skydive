@@ -2,6 +2,7 @@ pub mod activity_panel;
 pub mod command_bar;
 pub mod endpoints_view;
 pub mod local_model_view;
+pub mod settings_view;
 pub mod state;
 pub mod theme;
 pub mod visualizer;
@@ -18,6 +19,7 @@ use crate::gui::command_bar::{
 };
 use crate::gui::endpoints_view::{render_endpoints_view, EndpointsViewState};
 use crate::gui::local_model_view::{render_local_model_view, LocalModelViewState};
+use crate::gui::settings_view::{render_settings_section, SettingsViewState};
 use crate::gui::state::{AppCore, SettingsSection, ToastKind, ToastNotice};
 use crate::gui::theme::{apply_fluent_theme, badge_ui, card_frame, FluentPalette};
 use crate::gui::visualizer::{render_desktop_visualizer, VisualizerEvent, VisualizerState};
@@ -46,6 +48,7 @@ pub struct SkydiveNativeApp {
     visualizer: VisualizerState,
     endpoints_view: EndpointsViewState,
     local_model_view: LocalModelViewState,
+    settings_view: SettingsViewState,
     settings_open: bool,
     settings_section: SettingsSection,
     quick_start_dismissed: bool,
@@ -87,6 +90,7 @@ impl SkydiveNativeApp {
             visualizer: VisualizerState::default(),
             endpoints_view: EndpointsViewState::default(),
             local_model_view: LocalModelViewState::default(),
+            settings_view: SettingsViewState::default(),
             settings_open: false,
             settings_section: SettingsSection::Endpoints,
             quick_start_dismissed: false,
@@ -691,10 +695,11 @@ impl eframe::App for SkydiveNativeApp {
                 }
             });
 
-        // Settings Window (AI Endpoints, Local Model llama.cpp, etc.)
+        // Settings Window (all 9 sections pure-Rust egui)
         if self.settings_open {
             let mut open = self.settings_open;
             let mut reload_eps = false;
+            let mut settings_dirty = false;
             egui::Window::new("Open Skydive Settings")
                 .open(&mut open)
                 .default_size([920.0, 580.0])
@@ -718,29 +723,37 @@ impl eframe::App for SkydiveNativeApp {
                             }
                         });
                         ui.separator();
-                        ui.vertical(|ui| {
-                            match self.settings_section {
-                                SettingsSection::Endpoints => {
-                                    if render_endpoints_view(
-                                        ui,
-                                        p,
-                                        &mut self.endpoints_view,
-                                        &self.endpoints,
-                                        &self.core,
-                                    ) {
-                                        reload_eps = true;
-                                    }
+                        ui.vertical(|ui| match self.settings_section {
+                            SettingsSection::Endpoints => {
+                                if render_endpoints_view(
+                                    ui,
+                                    p,
+                                    &mut self.endpoints_view,
+                                    &self.endpoints,
+                                    &self.core,
+                                ) {
+                                    reload_eps = true;
                                 }
-                                SettingsSection::LocalModel => {
-                                    render_local_model_view(
-                                        ui,
-                                        p,
-                                        &mut self.local_model_view,
-                                        &self.core,
-                                    );
-                                }
-                                _ => {
-                                    ui.label("Select AI Endpoints or Local Model (additional tabs arriving in v0.7.5).");
+                            }
+                            SettingsSection::LocalModel => {
+                                render_local_model_view(
+                                    ui,
+                                    p,
+                                    &mut self.local_model_view,
+                                    &self.core,
+                                );
+                            }
+                            sec => {
+                                if render_settings_section(
+                                    ui,
+                                    p,
+                                    sec,
+                                    &mut self.settings_view,
+                                    &mut self.settings,
+                                    &self.endpoints,
+                                    &self.core,
+                                ) {
+                                    settings_dirty = true;
                                 }
                             }
                         });
@@ -749,6 +762,9 @@ impl eframe::App for SkydiveNativeApp {
             self.settings_open = open;
             if reload_eps {
                 self.reload_endpoints();
+            }
+            if settings_dirty {
+                self.save_settings();
             }
         }
     }
