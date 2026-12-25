@@ -4,6 +4,7 @@ use crate::installer::ops::{
     default_install_dir, execute_install, read_existing_receipt, validate_install_dir,
 };
 use crate::installer::payload::{inspect_embedded_payload, EmbeddedPayloadInfo};
+use crate::installer::platform::detect_previous_install_dir;
 use crate::installer::{InstallOptions, InstallProgressEvent, InstallResult, InstallStage};
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -141,7 +142,9 @@ impl InstallerWizardApp {
         source_dir: Option<PathBuf>,
     ) -> Self {
         apply_fluent_theme(&cc.egui_ctx, "dark", false);
-        let dir = initial_dir.unwrap_or_else(default_install_dir);
+        let dir = initial_dir
+            .or_else(detect_previous_install_dir)
+            .unwrap_or_else(default_install_dir);
         let existing_version = read_existing_receipt(&dir).map(|r| r.version);
         let payload_info = std::env::current_exe()
             .map_err(|e| e.to_string())
@@ -198,7 +201,7 @@ impl InstallerWizardApp {
         }
     }
 
-    fn start_install_worker(&mut self, ctx: egui::Context) {
+    fn start_install_worker(&mut self, ctx: egui::Context, force_close: bool) {
         if self.worker_started {
             return;
         }
@@ -211,7 +214,7 @@ impl InstallerWizardApp {
             create_start_menu_shortcut: self.create_start_menu,
             create_desktop_shortcut: self.create_desktop_shortcut,
             register_os_uninstaller: true,
-            force_close_running: false,
+            force_close_running: force_close,
         };
         let bridge = self.worker.clone();
         if let Ok(mut g) = bridge.lock() {
@@ -382,20 +385,25 @@ impl eframe::App for InstallerWizardApp {
                                     self.validation_error = None;
                                     self.worker_started = false;
                                     self.step = WizardStep::Installing;
-                                    self.start_install_worker(ctx.clone());
+                                    self.start_install_worker(ctx.clone(), false);
                                 }
                             }
                             WizardStep::Installing => {
-                                let failed = self
+                                let err_opt = self
                                     .worker
                                     .lock()
                                     .ok()
-                                    .and_then(|g| g.finished.as_ref().map(|r| r.is_err()))
-                                    .unwrap_or(false);
-                                if failed {
+                                    .and_then(|g| g.finished.as_ref().and_then(|r| r.as_ref().err().cloned()));
+                                if let Some(err_str) = err_opt {
+                                    if err_str.contains("currently running")
+                                        && ui.button("Close Running App & Retry").clicked()
+                                    {
+                                        self.worker_started = false;
+                                        self.start_install_worker(ctx.clone(), true);
+                                    }
                                     if ui.button("Retry").clicked() {
                                         self.worker_started = false;
-                                        self.start_install_worker(ctx.clone());
+                                        self.start_install_worker(ctx.clone(), false);
                                     }
                                     if ui.button("<- Back").clicked() {
                                         self.worker_started = false;

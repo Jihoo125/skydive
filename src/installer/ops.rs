@@ -4,6 +4,11 @@ use crate::installer::payload::{
     copy_unpacked_stub, extract_verified_payload, sha256_file_hex, stage_from_source_dir,
     validate_safe_rel_path,
 };
+use crate::installer::platform::{
+    create_os_shortcuts, detect_running_app_processes, register_os_uninstaller,
+    remove_os_shortcuts, schedule_windows_self_delete, terminate_running_app_processes,
+    unregister_os_uninstaller,
+};
 use crate::installer::{
     InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult, InstallStage,
     InstalledFileRecord, UninstallOptions, UninstallResult,
@@ -105,6 +110,32 @@ where
         format!("Validating installation target '{}'...", opts.install_dir.display()),
     );
     validate_install_dir(&opts.install_dir)?;
+
+    // Check for running Open Skydive instances that could lock binaries during upgrade
+    if opts.register_os_uninstaller {
+        let running = detect_running_app_processes();
+        if !running.is_empty() {
+            if opts.force_close_running {
+                emit_step(
+                    &mut on_progress,
+                    InstallStage::Validating,
+                    0.08,
+                    format!("Closing {} running Open Skydive process(es)...", running.len()),
+                );
+                terminate_running_app_processes(&running);
+            } else {
+                let list = running
+                    .iter()
+                    .map(|p| format!("{} (PID {})", p.name, p.pid))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(AppError::InvalidInput(format!(
+                    "Open Skydive is currently running ({}). Close it first or enable 'Close Running App & Retry' (--force-close).",
+                    list
+                )));
+            }
+        }
+    }
 
     let previous_version = read_existing_receipt(&opts.install_dir).map(|r| r.version);
     if let Some(prev) = &previous_version {
@@ -259,11 +290,26 @@ where
     );
 
     let mut path_added = false;
-    if opts.add_to_path && opts.register_os_uninstaller {
-        let dir_str = opts.install_dir.to_string_lossy().to_string();
-        if install_cli_to_path(Some(&dir_str)).is_ok() {
-            path_added = true;
+    let mut shortcuts_created = Vec::new();
+    let total_bytes: u64 = installed_records.iter().map(|r| r.size_bytes).sum();
+
+    if opts.register_os_uninstaller {
+        if opts.add_to_path {
+            let dir_str = opts.install_dir.to_string_lossy().to_string();
+            if install_cli_to_path(Some(&dir_str)).is_ok() {
+                path_added = true;
+            }
         }
+        if opts.create_start_menu_shortcut || opts.create_desktop_shortcut {
+            if let Ok(sc) = create_os_shortcuts(
+                &opts.install_dir,
+                opts.create_start_menu_shortcut,
+                opts.create_desktop_shortcut,
+            ) {
+                shortcuts_created = sc;
+            }
+        }
+        let _ = register_os_uninstaller(&opts.install_dir, &manifest.version, total_bytes);
     }
 
     emit_step(
@@ -273,7 +319,6 @@ where
         "Writing installation receipt...",
     );
 
-    let total_bytes: u64 = installed_records.iter().map(|r| r.size_bytes).sum();
     let receipt = InstallReceipt {
         schema_version: 1,
         app_name: "Open Skydive".to_string(),
@@ -306,7 +351,7 @@ where
         files_installed: installed_records.len(),
         total_bytes,
         added_to_path: path_added,
-        shortcuts_created: Vec::new(),
+        shortcuts_created,
     })
 }
 
@@ -327,12 +372,18 @@ where
     let mut path_removed = false;
 
     if opts.unregister_os {
+        let running = detect_running_app_processes();
+        if !running.is_empty() && opts.force_close_running {
+            terminate_running_app_processes(&running);
+        }
         emit_step(
             &mut on_progress,
             InstallStage::ConfiguringOs,
             0.30,
-            "Removing skydive CLI from User PATH...",
+            "Removing shortcuts, Add/Remove Programs registration & PATH...",
         );
+        remove_os_shortcuts();
+        unregister_os_uninstaller();
         let dir_str = opts.install_dir.to_string_lossy().to_string();
         if let Ok((_, changed)) = uninstall_cli_from_path(Some(&dir_str)) {
             path_removed = changed;
@@ -379,6 +430,7 @@ where
             .map(|(a, b)| a == b)
             .unwrap_or(false);
         if is_self && cfg!(windows) {
+            schedule_windows_self_delete(&target, &opts.install_dir);
             deferred_self_delete = true;
             continue;
         }

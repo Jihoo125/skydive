@@ -1,6 +1,7 @@
 pub mod gui;
 pub mod ops;
 pub mod payload;
+pub mod platform;
 
 use crate::error::AppResult;
 use chrono::{DateTime, Utc};
