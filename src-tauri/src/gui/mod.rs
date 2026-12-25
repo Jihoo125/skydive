@@ -1,7 +1,9 @@
 pub mod activity_panel;
 pub mod command_bar;
 pub mod endpoints_view;
+pub mod hotkeys;
 pub mod local_model_view;
+pub mod modals;
 pub mod settings_view;
 pub mod state;
 pub mod theme;
@@ -18,7 +20,12 @@ use crate::gui::command_bar::{
     CommandBarState, SlashAction,
 };
 use crate::gui::endpoints_view::{render_endpoints_view, EndpointsViewState};
+use crate::gui::hotkeys::{poll_in_app_shortcuts, GlobalStopHotkeyGuard, ShortcutTrigger};
 use crate::gui::local_model_view::{render_local_model_view, LocalModelViewState};
+use crate::gui::modals::{
+    render_command_palette, render_workflows_modal, CommandPaletteState, ModalAction,
+    WorkflowsModalState,
+};
 use crate::gui::settings_view::{render_settings_section, SettingsViewState};
 use crate::gui::state::{AppCore, SettingsSection, ToastKind, ToastNotice};
 use crate::gui::theme::{apply_fluent_theme, badge_ui, card_frame, FluentPalette};
@@ -39,7 +46,6 @@ pub struct SkydiveNativeApp {
     settings: AppSettings,
     endpoints: Vec<EndpointConfig>,
     active_endpoint_id: String,
-    #[allow(dead_code)]
     workflows: Vec<WorkflowRecord>,
     sessions: Vec<TaskSessionRecord>,
     monitors: Vec<MonitorInfo>,
@@ -49,10 +55,14 @@ pub struct SkydiveNativeApp {
     endpoints_view: EndpointsViewState,
     local_model_view: LocalModelViewState,
     settings_view: SettingsViewState,
+    workflows_modal: WorkflowsModalState,
+    palette: CommandPaletteState,
+    _hotkey_guard: GlobalStopHotkeyGuard,
     settings_open: bool,
     settings_section: SettingsSection,
     quick_start_dismissed: bool,
     mini_mode: bool,
+    last_applied_mini_mode: bool,
     toast: Option<ToastNotice>,
 }
 
@@ -77,6 +87,25 @@ impl SkydiveNativeApp {
             settings.appearance.compact_mode,
         );
 
+        let orch_hk = core.orchestrator.clone();
+        let voice_hk = core.voice.clone();
+        let live_hk = core.live.clone();
+        let sink_hk = core.sink.clone();
+        let hotkey_guard = GlobalStopHotkeyGuard::start(
+            &settings.shortcuts.global_stop_shortcut,
+            std::sync::Arc::new(move || {
+                orch_hk.cancel_current_task();
+                voice_hk.interrupt();
+                if let Ok(mut g) = live_hk.lock() {
+                    g.pending_toast = Some(ToastNotice::new(
+                        "Emergency Stop hotkey triggered!",
+                        ToastKind::Error,
+                    ));
+                }
+                sink_hk.wake_ui();
+            }),
+        );
+
         Self {
             core,
             settings,
@@ -91,10 +120,14 @@ impl SkydiveNativeApp {
             endpoints_view: EndpointsViewState::default(),
             local_model_view: LocalModelViewState::default(),
             settings_view: SettingsViewState::default(),
+            workflows_modal: WorkflowsModalState::default(),
+            palette: CommandPaletteState::default(),
+            _hotkey_guard: hotkey_guard,
             settings_open: false,
             settings_section: SettingsSection::Endpoints,
             quick_start_dismissed: false,
             mini_mode: false,
+            last_applied_mini_mode: false,
             toast: None,
         }
     }
@@ -121,6 +154,120 @@ impl SkydiveNativeApp {
     fn reload_sessions(&mut self) {
         if let Ok(list) = self.core.db.list_sessions(40) {
             self.sessions = list;
+        }
+    }
+
+    fn reload_workflows(&mut self) {
+        if let Ok(list) = self.core.db.list_workflows() {
+            self.workflows = list;
+        }
+    }
+
+    fn apply_modal_action(&mut self, action: ModalAction) {
+        match action {
+            ModalAction::RunInstruction(instr) => self.handle_submit_instruction(instr),
+            ModalAction::SwitchEndpoint(ep_id) => {
+                self.active_endpoint_id = ep_id;
+                self.notify("Switched active AI endpoint.", ToastKind::Success);
+            }
+            ModalAction::ApplySafetyProfile(prof) => {
+                apply_permission_profile(&mut self.settings, prof);
+                self.save_settings();
+                self.notify(
+                    format!("Applied Safety Profile: {}.", prof.label()),
+                    ToastKind::Success,
+                );
+            }
+            ModalAction::SetCostCap(cap) => {
+                self.settings.agent.max_cost_usd_per_task = cap;
+                self.settings_view.numeric_bufs_synced = false;
+                self.save_settings();
+                let msg = cap
+                    .map(|v| format!("Set per-task USD spend cap to ${:.2}.", v))
+                    .unwrap_or_else(|| "Cleared per-task USD spend cap (Unlimited).".into());
+                self.notify(msg, ToastKind::Success);
+            }
+            ModalAction::OpenSettings(sec) => {
+                self.settings_section = sec;
+                self.settings_open = true;
+            }
+            ModalAction::OpenWorkflows => {
+                self.reload_workflows();
+                self.workflows_modal.open = true;
+            }
+            ModalAction::ToggleTheme => {
+                self.settings.appearance.theme =
+                    if self.settings.appearance.theme.eq_ignore_ascii_case("light") {
+                        "dark".into()
+                    } else {
+                        "light".into()
+                    };
+                self.save_settings();
+            }
+            ModalAction::TogglePrivacyBlur => {
+                self.settings.privacy.privacy_blur_mode = !self.settings.privacy.privacy_blur_mode;
+                self.save_settings();
+            }
+            ModalAction::ToggleMiniMode => {
+                self.mini_mode = !self.mini_mode;
+            }
+            ModalAction::ToggleDryRun => {
+                self.settings.agent.dry_run_mode = !self.settings.agent.dry_run_mode;
+                self.save_settings();
+            }
+            ModalAction::ToggleStepByStep => {
+                self.settings.agent.step_by_step_mode = !self.settings.agent.step_by_step_mode;
+                self.save_settings();
+            }
+            ModalAction::StartLocalServer => {
+                let mgr = self.core.local_llm.clone();
+                let live = self.core.live.clone();
+                let sink = self.core.sink.clone();
+                self.core.runtime.spawn(async move {
+                    let res = mgr.start_server(false).await;
+                    if let Ok(mut g) = live.lock() {
+                        match res {
+                            Ok(st) => {
+                                g.needs_refresh_endpoints = true;
+                                g.pending_toast = Some(ToastNotice::new(
+                                    format!(
+                                        "Local llama-server started ({}).",
+                                        st.server.endpoint_url.unwrap_or_default()
+                                    ),
+                                    ToastKind::Success,
+                                ));
+                            }
+                            Err(e) => {
+                                g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                            }
+                        }
+                    }
+                    sink.wake_ui();
+                });
+            }
+            ModalAction::StopLocalServer => {
+                let mgr = self.core.local_llm.clone();
+                let live = self.core.live.clone();
+                let sink = self.core.sink.clone();
+                self.core.runtime.spawn(async move {
+                    let res = mgr.stop_server().await;
+                    if let Ok(mut g) = live.lock() {
+                        match res {
+                            Ok(_) => {
+                                g.pending_toast = Some(ToastNotice::new(
+                                    "Stopped local llama-server.",
+                                    ToastKind::Info,
+                                ));
+                            }
+                            Err(e) => {
+                                g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                            }
+                        }
+                    }
+                    sink.wake_ui();
+                });
+            }
+            ModalAction::WorkflowsChanged => self.reload_workflows(),
         }
     }
 
@@ -324,6 +471,14 @@ impl SkydiveNativeApp {
                         if ui.button("Settings").clicked() {
                             self.settings_open = !self.settings_open;
                         }
+                        if ui.button("Workflows").clicked() {
+                            self.reload_workflows();
+                            self.workflows_modal.open = !self.workflows_modal.open;
+                        }
+                        if ui.button("Palette (Ctrl+P)").clicked() {
+                            self.palette.open = !self.palette.open;
+                            self.palette.just_opened = self.palette.open;
+                        }
 
                         let next_theme = if self.settings.appearance.theme.eq_ignore_ascii_case("light") {
                             "dark"
@@ -402,6 +557,63 @@ impl eframe::App for SkydiveNativeApp {
             &self.settings.appearance.theme,
             self.settings.appearance.compact_mode,
         );
+
+        // Apply native Mini Command Bar viewport resize + Always-on-Top window level on transition.
+        if self.mini_mode != self.last_applied_mini_mode {
+            self.last_applied_mini_mode = self.mini_mode;
+            if self.mini_mode {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(640.0, 200.0)));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(1240.0, 800.0)));
+            }
+        }
+
+        // Poll in-app keyboard shortcuts (Ctrl+P, Ctrl+Shift+M, Ctrl+Shift+B, Ctrl+,, Ctrl+Shift+W, Esc)
+        for trig in poll_in_app_shortcuts(ctx) {
+            match trig {
+                ShortcutTrigger::ToggleCommandPalette => {
+                    self.palette.open = !self.palette.open;
+                    self.palette.just_opened = self.palette.open;
+                }
+                ShortcutTrigger::ToggleMiniMode => self.mini_mode = !self.mini_mode,
+                ShortcutTrigger::TogglePrivacyBlur => {
+                    self.settings.privacy.privacy_blur_mode = !self.settings.privacy.privacy_blur_mode;
+                    self.save_settings();
+                }
+                ShortcutTrigger::ToggleSettings => self.settings_open = !self.settings_open,
+                ShortcutTrigger::ToggleWorkflows => {
+                    self.reload_workflows();
+                    self.workflows_modal.open = !self.workflows_modal.open;
+                }
+                ShortcutTrigger::EmergencyStopOrClose => {
+                    let st = self.core.orchestrator.current_state();
+                    let is_active = !matches!(
+                        st.status,
+                        crate::agent::AgentStatus::Idle
+                            | crate::agent::AgentStatus::Completed
+                            | crate::agent::AgentStatus::Cancelled
+                            | crate::agent::AgentStatus::Error
+                    );
+                    if is_active {
+                        self.core.orchestrator.cancel_current_task();
+                        self.core.voice.interrupt();
+                        self.notify("Emergency Stop triggered.", ToastKind::Error);
+                    } else if self.palette.open {
+                        self.palette.open = false;
+                    } else if self.workflows_modal.open {
+                        self.workflows_modal.open = false;
+                    } else if self.settings_open {
+                        self.settings_open = false;
+                    }
+                }
+            }
+        }
 
         let (
             refresh_eps,
@@ -766,6 +978,29 @@ impl eframe::App for SkydiveNativeApp {
             if settings_dirty {
                 self.save_settings();
             }
+        }
+
+        // Saved Workflows & Template Variables Modal
+        let wf_actions = render_workflows_modal(
+            ctx,
+            p,
+            &mut self.workflows_modal,
+            &self.workflows,
+            &self.core,
+        );
+        for act in wf_actions {
+            self.apply_modal_action(act);
+        }
+
+        // Command Palette (Ctrl+P)
+        if let Some(act) = render_command_palette(
+            ctx,
+            p,
+            &mut self.palette,
+            &self.workflows,
+            &self.endpoints,
+        ) {
+            self.apply_modal_action(act);
         }
     }
 }
