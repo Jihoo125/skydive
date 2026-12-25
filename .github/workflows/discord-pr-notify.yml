@@ -9,15 +9,21 @@ permissions:
 
 jobs:
   notify-discord:
-    name: Notify Discord about Pull Request
+    name: Notify Discord about Pull Request (Pure Rust)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Send Discord PR notification
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Send Discord PR notification via skydive CLI
         env:
           DISCORD_PR_WEBHOOK_URL: ${{ secrets.DISCORD_PR_WEBHOOK_URL }}
           GITHUB_EVENT_PATH: ${{ github.event_path }}
           GITHUB_EVENT_ACTION: ${{ github.event.action }}
-        run: node scripts/notify-discord-pr.mjs
+        run: cargo run --quiet --bin skydive -- pr-notify
