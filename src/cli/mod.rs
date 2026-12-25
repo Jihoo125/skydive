@@ -1,4 +1,4 @@
-use crate::agent::{AgentEventSink, AgentStateSnapshot, StreamDeltaPayload, TaskOrchestrator};
+﻿use crate::agent::{AgentEventSink, AgentStateSnapshot, StreamDeltaPayload, TaskOrchestrator};
 use crate::ai::EndpointManager;
 use crate::error::{AppError, AppResult};
 use crate::interaction::input_win32::{
@@ -419,6 +419,15 @@ pub enum CliCommand {
         remove_models: bool,
         remove_endpoint: bool,
         confirmed: bool,
+    },
+    ReleaseNotify {
+        dry_run: bool,
+        tag: Option<String>,
+        repo: Option<String>,
+    },
+    PrNotify {
+        dry_run: bool,
+        event_path: Option<String>,
     },
 }
 
@@ -3198,6 +3207,64 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "release-notify" => {
+            let mut dry_run = false;
+            let mut tag = None;
+            let mut repo = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--tag" => {
+                        tag = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--tag requires a release tag".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--repo" => {
+                        repo = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--repo requires owner/name".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("Unknown 'release-notify' option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::ReleaseNotify { dry_run, tag, repo })
+        }
+        "pr-notify" => {
+            let mut dry_run = false;
+            let mut event_path = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--dry-run" => {
+                        dry_run = true;
+                        i += 1;
+                    }
+                    "--event-path" => {
+                        event_path = Some(
+                            args.get(i + 1)
+                                .ok_or_else(|| "--event-path requires a JSON file path".to_string())?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("Unknown 'pr-notify' option '{}'", other)),
+                }
+            }
+            Ok(CliCommand::PrNotify {
+                dry_run,
+                event_path,
+            })
+        }
         other => Err(format!(
             "Unknown command '{}'. Run 'skydive --help' for usage.",
             other
@@ -5087,6 +5154,15 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 println!("Open Skydive v{} is up to date (latest: v{}).", current, latest);
             }
             return Ok(0);
+        }
+        CliCommand::ReleaseNotify { dry_run, tag, repo } => {
+            return crate::notify::run_release_notify(dry_run, tag.as_deref(), repo.as_deref()).await;
+        }
+        CliCommand::PrNotify {
+            dry_run,
+            event_path,
+        } => {
+            return crate::notify::run_pr_notify(dry_run, event_path.as_deref()).await;
         }
         CliCommand::PathInstall { dir } => {
             let (status, changed) = install_cli_to_path(dir.as_deref())?;

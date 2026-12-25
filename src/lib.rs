@@ -7,6 +7,7 @@ pub mod interaction;
 pub mod local_llm;
 pub mod logging;
 pub mod models;
+pub mod notify;
 pub mod overlay;
 pub mod perception;
 pub mod safety;

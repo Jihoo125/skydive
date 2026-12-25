@@ -1,25 +1,20 @@
 # Logs
 logs
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
-# Node & Frontend
-node_modules
-dist
-dist-ssr
-.vite
-coverage
-*.local
-
-# Rust / Tauri
-src-tauri/target
-src-tauri/binaries
-src-tauri/gen/schemas
+# Rust Build Artifacts
+/target
+Cargo.lock.bak
 *.rs.bk
 *.pdb
+
+# Packaging Outputs
+packaging/out/
+*.exe
+*.msi
+*.deb
+*.rpm
+*.AppImage
 
 # Databases & User Runtime Data
 *.db
