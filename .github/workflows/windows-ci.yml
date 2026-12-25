@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   windows-x64:
     name: Windows x64 Test & Build (Pure-Rust GUI + CLI + Custom Installer)
@@ -29,7 +33,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Rust unit & mocked integration tests
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          $out = cargo test --workspace --no-fail-fast 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          if ($rc -ne 0) {
+            $out | Select-String -Pattern '^error(\[|:)|^test .* FAILED$|^thread .* panicked|assertion .* failed|left:|right:' | Select-Object -First 40 | ForEach-Object {
+              Write-Output "::error title=Windows cargo test failure::$($_.Line)"
+            }
+            exit $rc
+          }
 
       - name: Build Windows x64 Pure-Rust GUI, CLI & Custom Installer
         run: cargo build --release --bins
@@ -111,7 +125,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Rust unit & mocked integration tests (Linux)
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --workspace --no-fail-fast 2>&1 | tee cargo-test-linux.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-linux.log | head -n 40 | while IFS= read -r line; do
+              echo "::error title=Linux cargo test failure::${line}"
+            done
+            exit "$RC"
+          fi
 
       - name: Build Linux x64 Pure-Rust GUI, CLI & Custom Installer
         run: cargo build --release --bins
@@ -176,7 +202,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Rust unit & mocked integration tests (macOS Apple Silicon)
-        run: cargo test --workspace --target aarch64-apple-darwin
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --workspace --target aarch64-apple-darwin --no-fail-fast 2>&1 | tee cargo-test-macos-arm64.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-macos-arm64.log | head -n 40 | while IFS= read -r line; do
+              echo "::error title=macOS arm64 cargo test failure::${line}"
+            done
+            exit "$RC"
+          fi
 
       - name: Build Apple Silicon macOS GUI, CLI & Custom Installer
         run: cargo build --release --bins --target aarch64-apple-darwin
@@ -249,7 +287,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Rust unit & mocked integration tests (Intel macOS)
-        run: cargo test --workspace --target x86_64-apple-darwin
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --workspace --target x86_64-apple-darwin --no-fail-fast 2>&1 | tee cargo-test-macos-x64.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-macos-x64.log | head -n 40 | while IFS= read -r line; do
+              echo "::error title=macOS Intel cargo test failure::${line}"
+            done
+            exit "$RC"
+          fi
 
       - name: Build Intel macOS x64 Pure-Rust GUI, CLI & Custom Installer
         run: cargo build --release --bins --target x86_64-apple-darwin
@@ -320,7 +370,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run full workspace tests on macOS 26 Tahoe
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -o pipefail
+          set +e
+          cargo test --workspace --no-fail-fast 2>&1 | tee cargo-test-macos26.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            grep -E "^error(\[|:)|^test .* FAILED$|^thread '.*' panicked|assertion .* failed|^\s*left:|^\s*right:" cargo-test-macos26.log | head -n 40 | while IFS= read -r line; do
+              echo "::error title=macOS 26 cargo test failure::${line}"
+            done
+            exit "$RC"
+          fi
 
   publish-release:
     name: Publish Cross-Platform GitHub Release
