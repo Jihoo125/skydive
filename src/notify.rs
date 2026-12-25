@@ -170,16 +170,16 @@ pub fn build_discord_release_payload(
 
     let description = truncate_text(&sections.join("\n\n"), 3600);
     let win_links = [
-        format!("• [NSIS Installer (.exe)]({}/Open-Skydive_{}_x64-setup.exe)", dl_base, ver),
+        format!("• [Pure-Rust Custom Installer (.exe)]({}/Open-Skydive_{}_x64-setup.exe)", dl_base, ver),
         format!("• [Portable GUI (.exe)]({}/open-skydive-{}-windows-x64.exe)", dl_base, ver),
         format!("• [Standalone CLI (.exe)]({}/skydive-{}-windows-x64.exe)", dl_base, ver),
     ]
     .join("\n");
 
     let linux_links = [
+        format!("• [Pure-Rust Custom Installer]({}/open-skydive-{}-linux-x64-setup)", dl_base, ver),
         format!("• [Debian / Ubuntu (.deb)]({}/open-skydive_{}_amd64.deb)", dl_base, ver),
-        format!("• [Standalone GUI]({}/open-skydive-{}-linux-x64)", dl_base, ver),
-        format!("• [Standalone CLI]({}/skydive-{}-linux-x64)", dl_base, ver),
+        format!("• [Standalone GUI]({}/open-skydive-{}-linux-x64) • [CLI]({}/skydive-{}-linux-x64)", dl_base, ver, dl_base, ver),
     ]
     .join("\n");
 
@@ -501,6 +501,7 @@ mod tests {
         let linux = payload["embeds"][0]["fields"][1]["value"].as_str().unwrap();
         assert!(win.contains("Open-Skydive_0.7.8_x64-setup.exe"));
         assert!(win.contains("skydive-0.7.8-windows-x64.exe"));
+        assert!(linux.contains("open-skydive-0.7.8-linux-x64-setup"));
         assert!(linux.contains("open-skydive_0.7.8_amd64.deb"));
         assert!(linux.contains("skydive-0.7.8-linux-x64"));
     }

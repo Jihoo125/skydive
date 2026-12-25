@@ -144,6 +144,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Native OS Installer Integration — Win32 COM `.lnk` Shortcuts, Registry, Process Guard & Linux XDG (v0.7.13)**: Added `src/installer/platform.rs` with zero-shell native Win32 COM (`IShellLinkW`/`IPersistFile`) Start Menu & Desktop shortcuts, Windows Add/Remove Programs (`HKCU\...\Uninstall\OpenSkydive`) registration & previous-install discovery, running-process lock detection with 1-click "Close Running App & Retry" (`--force-close`), Windows post-exit self-delete scheduling, and Linux XDG `.desktop` + icon installation.
   - **Built-in Pure-Rust Uninstaller, SHA-256 Integrity Verifier & Repair/Modify Mode (v0.7.14)**: Added interactive Maintenance & Uninstall GUI mode (auto-launched by `Uninstall.exe` or `--uninstall`) with 1-click SHA-256 integrity verification (`--check-install`), in-place PATH/shortcut modification, Repair/Reinstall, and safe opt-in user-data removal (preserving SQLite history & local models by default).
   - **Installer UX Polish, Hardware Readiness Preview, Native Window Icon & Enterprise `--log` Transcripts (v0.7.15)**: Added non-blocking hardware & local-LLM readiness preview on the Welcome screen, native taskbar/window icon embedding, keyboard navigation (`Enter`/`Esc` with cancel guard), Copy Error & Log, Open Install Folder, and unattended `--log <file>` timestamped transcript logging.
+  - **CI Cutover to 100% Pure-Rust Custom Installer, NSIS Retirement & End-to-End Audit (v0.7.16)**: Replaced NSIS (`makensis`) completely with `open-skydive-setup --pack` in Windows & Linux GitHub Actions with live `--verify` → `--install --silent` → `--check-install` → `--uninstall --silent` CI smoke tests, updated Discord release download embeds and docs to `0.7.16`, and verified the packed self-extracting installer end-to-end on Windows.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -179,13 +180,13 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 
 ### Installation (Windows x64 & Linux x64)
 
-#### Windows 10/11 x64 (Pure-Rust GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.7.10_x64-setup.exe` (NSIS installer bundling GUI + CLI + optional PATH setup), `open-skydive-0.7.10-windows-x64.exe` (portable GUI), or `skydive-0.7.10-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
-2. Run the NSIS installer — choose the **Add skydive CLI to User PATH** component (enabled by default). You can also toggle PATH anytime inside **Settings → Logs & Diagnostics** or via `skydive path install` / `skydive path uninstall`.
+#### Windows 10/11 x64 (Pure-Rust Custom Installer, GUI + `skydive` CLI)
+1. Download `Open-Skydive_0.7.16_x64-setup.exe` (our 100% Pure-Rust Fluent self-extracting installer bundling GUI + CLI + SHA-256 verification + built-in Uninstaller/Repair + optional PATH setup), `open-skydive-0.7.16-windows-x64.exe` (portable GUI), or `skydive-0.7.16-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Run `Open-Skydive_0.7.16_x64-setup.exe` (or deploy silently with `--install --silent --add-to-path --log install.log`) — no administrator/UAC elevation required. Toggle PATH anytime inside **Settings → Logs & Diagnostics**, via `Uninstall.exe`, or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, or launch **Open Skydive** and configure **Settings → AI Endpoints** (or choose the optional **Use Local Model (auto-install llama.cpp)** setup in Quick Start).
 
-#### Linux x64 (`.deb` + Standalone Pure-Rust GUI & `skydive` CLI)
-1. Download `open-skydive_0.7.10_amd64.deb`, `open-skydive-0.7.10-linux-x64`, or `skydive-0.7.10-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+#### Linux x64 (Pure-Rust Custom Installer, `.deb` & Standalone GUI + `skydive` CLI)
+1. Download `open-skydive-0.7.16-linux-x64-setup` (pure-Rust Fluent self-extracting installer), `open-skydive_0.7.16_amd64.deb`, `open-skydive-0.7.16-linux-x64`, or `skydive-0.7.16-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -194,7 +195,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Install the `.deb` package (`sudo apt install ./open-skydive_0.7.10_amd64.deb`), which places both `open-skydive` and `skydive` directly in `/usr/bin`, then run `skydive doctor` or `open-skydive`!
+3. Run `chmod +x open-skydive-0.7.16-linux-x64-setup && ./open-skydive-0.7.16-linux-x64-setup` (user-local install with XDG `.desktop` + PATH) or install the `.deb` package (`sudo apt install ./open-skydive_0.7.16_amd64.deb`), then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

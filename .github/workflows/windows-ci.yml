@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   windows-x64:
-    name: Windows x64 Test & Build (Pure-Rust GUI + CLI)
+    name: Windows x64 Test & Build (Pure-Rust GUI + CLI + Custom Installer)
     runs-on: windows-latest
 
     steps:
@@ -31,7 +31,7 @@ jobs:
       - name: Rust unit & mocked integration tests
         run: cargo test --workspace
 
-      - name: Build Windows x64 Pure-Rust GUI & CLI
+      - name: Build Windows x64 Pure-Rust GUI, CLI & Custom Installer
         run: cargo build --release --bins
 
       - name: Smoke test Windows CLI binary
@@ -41,15 +41,34 @@ jobs:
           .\target\release\skydive.exe --help | Out-Null
           .\target\release\skydive.exe release-notify --dry-run | Out-Null
 
-      - name: Package Windows NSIS installer & stage release assets
+      - name: Pack & end-to-end verify Pure-Rust Windows Custom Installer
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path stage-win, release-win | Out-Null
           $verMatch = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $ver = $verMatch.Matches[0].Groups[1].Value
-          $nsisOut = (Resolve-Path release-win).Path + "\Open-Skydive_${ver}_x64-setup.exe"
-          makensis /DVERSION=$ver "/DOUTFILE=$nsisOut" packaging\windows\installer.nsi
+
+          Copy-Item "target\release\open-skydive.exe" "stage-win\open-skydive.exe"
+          Copy-Item "target\release\skydive.exe" "stage-win\skydive.exe"
+          Copy-Item "icons\icon.ico" "stage-win\icon.ico"
+          Copy-Item "LICENSE" "stage-win\LICENSE"
+
+          $setupOut = "release-win\Open-Skydive_${ver}_x64-setup.exe"
+          .\target\release\open-skydive-setup.exe --pack --payload-dir stage-win --set-version $ver --out $setupOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # End-to-end self-extracting installer verification (verify -> silent install -> check-install -> uninstall)
+          & $setupOut --verify
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $smokeDir = Join-Path $env:RUNNER_TEMP "skydive-setup-smoke"
+          & $setupOut --install --silent --no-os-register --no-path --dir $smokeDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $setupOut --check-install --dir $smokeDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $setupOut --uninstall --silent --no-os-register --dir $smokeDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           Copy-Item "target\release\open-skydive.exe" "release-win\open-skydive-${ver}-windows-x64.exe"
           Copy-Item "target\release\skydive.exe" "release-win\skydive-${ver}-windows-x64.exe"
           Get-ChildItem release-win
@@ -62,7 +81,7 @@ jobs:
           if-no-files-found: error
 
   linux-x64:
-    name: Linux x64 Test & Build (Pure-Rust GUI + CLI)
+    name: Linux x64 Test & Build (Pure-Rust GUI + CLI + Custom Installer)
     runs-on: ubuntu-22.04
 
     steps:
@@ -95,7 +114,7 @@ jobs:
       - name: Rust unit & mocked integration tests (Linux)
         run: cargo test --workspace
 
-      - name: Build Linux x64 Pure-Rust GUI & CLI
+      - name: Build Linux x64 Pure-Rust GUI, CLI & Custom Installer
         run: cargo build --release --bins
 
       - name: Smoke test Linux CLI binary
@@ -104,12 +123,30 @@ jobs:
           ./target/release/skydive doctor
           ./target/release/skydive release-notify --dry-run > /dev/null
 
-      - name: Package Linux .deb & stage release assets
+      - name: Pack & verify Pure-Rust Linux Custom Installer, .deb & standalone binaries
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-linux
+          mkdir -p stage-linux release-linux
           VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+
+          cp target/release/open-skydive stage-linux/open-skydive
+          cp target/release/skydive stage-linux/skydive
+          cp icons/128x128.png stage-linux/open-skydive.png
+          cp LICENSE stage-linux/LICENSE
+
+          SETUP_BIN="release-linux/open-skydive-${VER}-linux-x64-setup"
+          ./target/release/open-skydive-setup --pack --payload-dir stage-linux --set-version "${VER}" --out "${SETUP_BIN}"
+          chmod +x "${SETUP_BIN}"
+
+          # End-to-end self-extracting installer verification
+          "${SETUP_BIN}" --verify
+          SMOKE_DIR="$(mktemp -d)"
+          "${SETUP_BIN}" --install --silent --no-os-register --no-path --dir "${SMOKE_DIR}"
+          "${SETUP_BIN}" --check-install --dir "${SMOKE_DIR}"
+          "${SETUP_BIN}" --uninstall --silent --no-os-register --dir "${SMOKE_DIR}"
+          rm -rf "${SMOKE_DIR}"
+
           cp target/release/open-skydive "release-linux/open-skydive-${VER}-linux-x64"
           cp target/release/skydive "release-linux/skydive-${VER}-linux-x64"
           bash packaging/linux/build-deb.sh "${VER}" release-linux

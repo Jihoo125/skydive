@@ -54,6 +54,7 @@ flowchart TB
 | 8 | `src/agent/` | `TaskOrchestrator` with observe → plan → validate → approve → execute → settle loop, Dry-Run, Step-by-Step debugging, live mid-run guidance, fallback endpoint auto-failover, token & USD spend budget guards, sequential Multi-Task Queue, perceptual `wait_for_change`, and SQLite step checkpoints. |
 | 9 | `src/storage/` & `src/vault/` | Bundled SQLite storage (`endpoints`, `settings`, `task_sessions`, `task_events`, `task_checkpoints`, `workflows`, `vault_entries`, `agent_memories`, `file_backups`), AES-256-GCM authenticated encryption backed by OS-protected keys (Windows Credential Manager / DPAPI; fail-closed Linux Freedesktop Secret Service), and encrypted desktop Credential Vault. |
 | 10 | `src/logging/`, `src/update.rs`, `src/notify.rs` | Secret-redacting ring-buffer + `0600` file diagnostic logger, GitHub release semver update checker, and pure-Rust Discord release/PR webhook notifiers (`release-notify` / `pr-notify`). |
+| 11 | `src/installer/` (`open-skydive-setup`) | 100% Pure-Rust single-file self-extracting custom installer: `SKYDINST` SHA-256-verified deflate payload engine (`payload.rs`), transactional install/upgrade/repair/uninstall (`ops.rs`), Win32 COM `.lnk` shortcuts + Add/Remove Programs Registry + running-process guard + Linux XDG integration (`platform.rs`), and 5-step Fluent `egui` Install & Maintenance Wizard (`gui.rs`). |
 
 ## Execution Cycle
 

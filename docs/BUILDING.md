@@ -9,8 +9,8 @@ This guide provides a reproducible process for building, testing, and packaging 
    - *Desktop development with C++* (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`)
    - *Windows 10 or Windows 11 SDK* (including UCRT libraries)
 3. **Rust Toolchain** (`stable-x86_64-pc-windows-msvc`, Rust 1.78+): [https://rustup.rs](https://rustup.rs)
-4. **NSIS (`makensis`)** *(optional, only needed to build the `.exe` Windows installer)*
-5. **Python 3** *(optional, only needed if regenerating app icons via `scripts/generate_icons.py`)*
+4. **Python 3** *(optional, only needed if regenerating app icons via `scripts/generate_icons.py`)*
+*(No NSIS, no WiX, no Node.js, and no WebView2 SDK required — Open Skydive packages its own pure-Rust self-extracting installer!)*
 
 ### Helper Script for MSVC + Windows SDK Environment
 
@@ -28,18 +28,21 @@ If you have multiple Visual Studio instances installed, use `scripts/with-msvc.p
 # 3. Run the skydive CLI directly
 .\scripts\with-msvc.ps1 cargo run --bin skydive -- doctor
 
-# 4. Build optimized release GUI & CLI binaries
+# 4. Build optimized release GUI, CLI & Custom Installer stub binaries
 .\scripts\with-msvc.ps1 cargo build --release --bins
 
-# 5. (Optional) Package Windows NSIS installer (bundles GUI + CLI + optional PATH setup)
-makensis /DVERSION=0.7.10 /DOUTFILE=Open-Skydive_0.7.10_x64-setup.exe packaging\windows\installer.nsi
+# 5. Pack single-file SHA-256-verified Pure-Rust Custom Installer (.exe)
+mkdir stage-win
+copy target\release\open-skydive.exe, target\release\skydive.exe, icons\icon.ico, LICENSE stage-win\
+.\target\release\open-skydive-setup.exe --pack --payload-dir stage-win --set-version 0.7.16 --out Open-Skydive_0.7.16_x64-setup.exe
+.\Open-Skydive_0.7.16_x64-setup.exe --verify
 ```
 
 ### Windows Release Artifacts
 
-- Pure-Rust GUI executable: `target/release/open-skydive.exe`
-- Pure-Rust CLI executable: `target/release/skydive.exe`
-- NSIS Installer (GUI + CLI + safe `skydive path install` PATH registration): `Open-Skydive_<version>_x64-setup.exe`
+- Pure-Rust Self-Extracting Custom Installer (Fluent GUI + Built-in Uninstaller/Repair + Win32 COM shortcuts + Registry + PATH): `Open-Skydive_<version>_x64-setup.exe`
+- Pure-Rust Portable GUI executable: `target/release/open-skydive.exe`
+- Pure-Rust Standalone CLI executable: `target/release/skydive.exe`
 
 ---
 
@@ -62,8 +65,12 @@ cargo test --workspace
 # 3. Build optimized release GUI & CLI binaries
 cargo build --release --bins
 
-# 4. Package native Debian/Ubuntu .deb installer (places open-skydive & skydive in /usr/bin)
-bash packaging/linux/build-deb.sh 0.7.10 release-linux
+# 4. Pack Pure-Rust Linux self-extracting installer + native Debian/Ubuntu .deb
+mkdir -p stage-linux
+cp target/release/open-skydive target/release/skydive LICENSE stage-linux/
+cp icons/128x128.png stage-linux/open-skydive.png
+./target/release/open-skydive-setup --pack --payload-dir stage-linux --set-version 0.7.16 --out open-skydive-0.7.16-linux-x64-setup
+bash packaging/linux/build-deb.sh 0.7.16 release-linux
 ```
 
 ---
