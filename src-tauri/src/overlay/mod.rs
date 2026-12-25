@@ -1,9 +1,6 @@
-use crate::models::AppearanceSettings;
-use crate::perception::capture::MonitorInfo;
 use crate::perception::privacy_blur::SensitiveRegion;
 use crate::perception::uia::UiElementNode;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayElementBox {
@@ -40,51 +37,6 @@ pub struct OverlayUpdatePayload {
     pub dry_run: bool,
     #[serde(default)]
     pub queued_count: usize,
-}
-
-/// Synchronizes the transparent click-through desktop overlay window and broadcasts visual state.
-pub fn update_overlay(
-    app: &AppHandle,
-    appearance: &AppearanceSettings,
-    monitor: Option<&MonitorInfo>,
-    payload: OverlayUpdatePayload,
-) {
-    // Always broadcast to both main preview and overlay window
-    let _ = app.emit("overlay://update", &payload);
-
-    let show = appearance.show_desktop_overlay && payload.active;
-    let mon = monitor.cloned();
-    let app_handle = app.clone();
-
-    let _ = app.run_on_main_thread(move || {
-        let Some(win) = app_handle.get_webview_window("overlay") else {
-            return;
-        };
-        if !show {
-            let _ = win.hide();
-            return;
-        }
-        if let Some(m) = mon {
-            let _ = win.set_position(PhysicalPosition::new(m.x, m.y));
-            let _ = win.set_size(PhysicalSize::new(m.width, m.height));
-        }
-        let _ = win.set_ignore_cursor_events(true);
-        let _ = win.show();
-    });
-}
-
-pub fn hide_overlay(app: &AppHandle) {
-    let payload = OverlayUpdatePayload {
-        active: false,
-        ..Default::default()
-    };
-    let _ = app.emit("overlay://update", &payload);
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(win) = app_handle.get_webview_window("overlay") {
-            let _ = win.hide();
-        }
-    });
 }
 
 pub fn build_overlay_elements(

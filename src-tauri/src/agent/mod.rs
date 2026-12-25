@@ -11,7 +11,7 @@ use crate::models::{
     estimate_token_cost_usd, AppSettings, CaptureSettings, ObservationPermissions, QueuedTaskItem,
     SessionMetrics, TaskCheckpointRecord, TaskEventRecord, TaskSessionRecord, VaultEntryMetadata,
 };
-use crate::overlay::{build_overlay_elements, hide_overlay, update_overlay, OverlayUpdatePayload};
+use crate::overlay::{build_overlay_elements, OverlayUpdatePayload};
 use crate::perception::fs_tools::{
     create_file_backup_snapshot, default_backups_dir, safe_append_text_file,
     safe_archive_delete_file, safe_copy_file, safe_create_directory, safe_file_checksum,
@@ -33,7 +33,6 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -171,7 +170,7 @@ impl PerceptionProvider for WindowsPerceptionProvider {
     }
 }
 
-/// Event emission sink decoupling agent orchestration from Tauri window transport.
+/// Event emission sink decoupling agent orchestration from the GUI/CLI transport.
 pub trait AgentEventSink: Send + Sync {
     fn emit_state(&self, state: &AgentStateSnapshot);
     fn emit_stream(&self, delta: &StreamDeltaPayload);
@@ -185,92 +184,6 @@ pub trait AgentEventSink: Send + Sync {
     );
     fn hide_overlay(&self);
     fn set_main_window_hidden_for_capture(&self, _hidden: bool) {}
-}
-
-pub struct TauriEventSink {
-    app: AppHandle,
-}
-
-impl TauriEventSink {
-    pub fn new(app: AppHandle) -> Self {
-        Self { app }
-    }
-}
-
-impl AgentEventSink for TauriEventSink {
-    fn emit_state(&self, state: &AgentStateSnapshot) {
-        let _ = self.app.emit("agent://state", state);
-        if let Some(tray) = self.app.tray_by_id("open-skydive-tray") {
-            let tip = match state.status {
-                AgentStatus::Idle => "Open Skydive — Ready".to_string(),
-                AgentStatus::Observing | AgentStatus::Thinking | AgentStatus::Executing => {
-                    format!(
-                        "Open Skydive — Running Step {}/{}",
-                        state.step_number, state.max_steps
-                    )
-                }
-                AgentStatus::Paused => format!(
-                    "Open Skydive — Paused at Step {}/{}",
-                    state.step_number, state.max_steps
-                ),
-                AgentStatus::AwaitingApproval => {
-                    "Open Skydive — Action Confirmation Required!".to_string()
-                }
-                AgentStatus::AwaitingUserInput => {
-                    "Open Skydive — Clarification Needed".to_string()
-                }
-                AgentStatus::Completed => "Open Skydive — Task Completed".to_string(),
-                AgentStatus::Cancelled => "Open Skydive — Stopped".to_string(),
-                AgentStatus::Error => "Open Skydive — Attention Needed (Error)".to_string(),
-            };
-            let _ = tray.set_tooltip(Some(tip));
-        }
-    }
-
-    fn emit_stream(&self, delta: &StreamDeltaPayload) {
-        let _ = self.app.emit("agent://stream", delta);
-    }
-
-    fn emit_event(&self, event: &TaskEventRecord) {
-        let _ = self.app.emit("agent://event", event);
-    }
-
-    fn emit_observation(&self, obs: &DesktopObservation) {
-        let _ = self.app.emit("agent://observation", obs);
-    }
-
-    fn emit_overlay(
-        &self,
-        settings: &AppSettings,
-        obs: Option<&DesktopObservation>,
-        payload: OverlayUpdatePayload,
-    ) {
-        let monitor = obs.and_then(|o| {
-            o.screenshot
-                .as_ref()
-                .and_then(|s| o.monitors.iter().find(|m| m.id == s.monitor_id))
-                .or_else(|| o.monitors.iter().find(|m| m.is_primary))
-                .or_else(|| o.monitors.first())
-        });
-        update_overlay(&self.app, &settings.appearance, monitor, payload);
-    }
-
-    fn hide_overlay(&self) {
-        hide_overlay(&self.app);
-    }
-
-    fn set_main_window_hidden_for_capture(&self, hidden: bool) {
-        let app_handle = self.app.clone();
-        let _ = self.app.run_on_main_thread(move || {
-            if let Some(win) = app_handle.get_webview_window("main") {
-                if hidden {
-                    let _ = win.hide();
-                } else {
-                    let _ = win.show();
-                }
-            }
-        });
-    }
 }
 
 /// No-op/recording sink for automated tests.
@@ -756,11 +669,21 @@ impl TaskOrchestrator {
             }
         };
 
-        // Works safely whether invoked from a Tokio worker thread OR Tauri's main UI thread
+        // Works safely whether invoked inside an active Tokio runtime or from an OS UI thread
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(task_future);
         } else {
-            tauri::async_runtime::spawn(task_future);
+            std::thread::Builder::new()
+                .name("skydive-task-runner".into())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(task_future);
+                    }
+                })
+                .map_err(|e| AppError::Internal(format!("Failed spawning task thread: {}", e)))?;
         }
 
         Ok(session_id)

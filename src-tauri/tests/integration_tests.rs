@@ -1096,7 +1096,7 @@ async fn test_start_task_from_non_tokio_thread_does_not_panic() {
     .expect("plain OS thread must not panic");
     assert!(!session_id.is_empty());
 
-    // Wait for completion on tauri::async_runtime
+    // Wait for completion on Tokio runtime
     let mut completed = false;
     for _ in 0..80 {
         let st = orch.current_state();
@@ -1576,7 +1576,7 @@ async fn test_vault_auto_suggest_metrics_and_saved_workflows() {
 
 #[tokio::test]
 async fn test_semver_comparison_and_followup_context_carryover() {
-    use open_skydive_lib::commands::{is_newer_version, parse_semver_tuple};
+    use open_skydive_lib::update::{is_newer_version, parse_semver_tuple};
 
     assert_eq!(parse_semver_tuple("v0.2.1"), (0, 2, 1));
     assert!(is_newer_version("0.2.0", "0.2.1"));

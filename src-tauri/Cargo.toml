@@ -1,7 +1,7 @@
 [package]
 name = "open-skydive"
-version = "0.7.6"
-description = "Independent open-source AI desktop agent for Windows & Linux (GUI + CLI) with custom AI endpoint support"
+version = "0.7.7"
+description = "Independent open-source pure-Rust AI desktop agent for Windows & Linux (GUI + CLI) with custom AI endpoint support"
 authors = ["Jihoo Lee <jihoo.lee@jihoo125.it.kr>", "Open Skydive Contributors"]
 license = "MIT"
 repository = "https://github.com/Jihoo125/skydive"
@@ -11,7 +11,7 @@ default-run = "open-skydive"
 
 [lib]
 name = "open_skydive_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "open-skydive"
@@ -21,17 +21,7 @@ path = "src/main.rs"
 name = "skydive"
 path = "src/bin/skydive.rs"
 
-[[bin]]
-name = "open-skydive-gui"
-path = "src/bin/open_skydive_gui.rs"
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

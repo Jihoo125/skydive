@@ -5067,7 +5067,7 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("https://github.com/Jihoo125/skydive/releases")
                 .to_string();
-            let update_available = crate::commands::is_newer_version(&current, &latest);
+            let update_available = crate::update::is_newer_version(&current, &latest);
             if as_json {
                 println!(
                     "{}",
