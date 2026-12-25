@@ -1,11 +1,15 @@
 use crate::error::{AppError, AppResult};
 use crate::gui::theme::{apply_fluent_theme, badge_ui, card_frame, FluentPalette};
 use crate::installer::ops::{
-    default_install_dir, execute_install, read_existing_receipt, validate_install_dir,
+    apply_modify_options, default_install_dir, execute_install, execute_uninstall,
+    read_existing_receipt, validate_install_dir, verify_installed_files,
 };
 use crate::installer::payload::{inspect_embedded_payload, EmbeddedPayloadInfo};
 use crate::installer::platform::detect_previous_install_dir;
-use crate::installer::{InstallOptions, InstallProgressEvent, InstallResult, InstallStage};
+use crate::installer::{
+    InstallIntegrityReport, InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult,
+    InstallStage, UninstallOptions, UninstallResult,
+};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +24,9 @@ pub enum WizardStep {
     Options,
     Installing,
     Finished,
+    Maintenance,
+    Uninstalling,
+    Uninstalled,
 }
 
 impl WizardStep {
@@ -30,7 +37,14 @@ impl WizardStep {
             Self::Options => 2,
             Self::Installing => 3,
             Self::Finished => 4,
+            Self::Maintenance => 0,
+            Self::Uninstalling => 1,
+            Self::Uninstalled => 2,
         }
+    }
+
+    pub fn is_maintenance_flow(self) -> bool {
+        matches!(self, Self::Maintenance | Self::Uninstalling | Self::Uninstalled)
     }
 
     pub fn next(self) -> Option<Self> {
@@ -39,7 +53,7 @@ impl WizardStep {
             Self::License => Some(Self::Options),
             Self::Options => Some(Self::Installing),
             Self::Installing => Some(Self::Finished),
-            Self::Finished => None,
+            Self::Finished | Self::Maintenance | Self::Uninstalling | Self::Uninstalled => None,
         }
     }
 
@@ -48,7 +62,11 @@ impl WizardStep {
             Self::Welcome => None,
             Self::License => Some(Self::Welcome),
             Self::Options => Some(Self::License),
-            Self::Installing | Self::Finished => None,
+            Self::Installing
+            | Self::Finished
+            | Self::Maintenance
+            | Self::Uninstalling
+            | Self::Uninstalled => None,
         }
     }
 }
@@ -115,6 +133,7 @@ struct WorkerBridge {
     stage_label: String,
     logs: Vec<String>,
     finished: Option<Result<InstallResult, String>>,
+    uninstall_finished: Option<Result<UninstallResult, String>>,
 }
 
 pub struct InstallerWizardApp {
@@ -123,11 +142,16 @@ pub struct InstallerWizardApp {
     payload_info: Result<Option<EmbeddedPayloadInfo>, String>,
     source_dir: Option<PathBuf>,
     install_dir_input: String,
+    existing_receipt: Option<InstallReceipt>,
     existing_version: Option<String>,
+    integrity_report: Option<Result<InstallIntegrityReport, String>>,
+    modify_notice: Option<String>,
     license_accepted: bool,
     add_to_path: bool,
     create_start_menu: bool,
     create_desktop_shortcut: bool,
+    remove_user_data: bool,
+    force_close_on_uninstall: bool,
     launch_after_finish: bool,
     validation_error: Option<String>,
     worker: Arc<Mutex<WorkerBridge>>,
@@ -138,6 +162,7 @@ pub struct InstallerWizardApp {
 impl InstallerWizardApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        uninstall_mode: bool,
         initial_dir: Option<PathBuf>,
         source_dir: Option<PathBuf>,
     ) -> Self {
@@ -145,7 +170,8 @@ impl InstallerWizardApp {
         let dir = initial_dir
             .or_else(detect_previous_install_dir)
             .unwrap_or_else(default_install_dir);
-        let existing_version = read_existing_receipt(&dir).map(|r| r.version);
+        let existing_receipt = read_existing_receipt(&dir);
+        let existing_version = existing_receipt.as_ref().map(|r| r.version.clone());
         let payload_info = std::env::current_exe()
             .map_err(|e| e.to_string())
             .and_then(|p| inspect_embedded_payload(&p).map_err(|e| e.to_string()));
@@ -158,17 +184,39 @@ impl InstallerWizardApp {
                 .load_texture("skydive_setup_logo", color, egui::TextureOptions::LINEAR)
         });
 
+        let add_to_path = existing_receipt
+            .as_ref()
+            .map(|r| r.added_to_path)
+            .unwrap_or(true);
+        let create_start_menu = existing_receipt
+            .as_ref()
+            .map(|r| r.start_menu_shortcut)
+            .unwrap_or(true);
+        let create_desktop_shortcut = existing_receipt
+            .as_ref()
+            .map(|r| r.desktop_shortcut)
+            .unwrap_or(false);
+
         Self {
-            step: WizardStep::Welcome,
+            step: if uninstall_mode {
+                WizardStep::Maintenance
+            } else {
+                WizardStep::Welcome
+            },
             dark_mode: true,
             payload_info,
             source_dir,
             install_dir_input: dir.to_string_lossy().to_string(),
+            existing_receipt,
             existing_version,
+            integrity_report: None,
+            modify_notice: None,
             license_accepted: false,
-            add_to_path: true,
-            create_start_menu: true,
-            create_desktop_shortcut: false,
+            add_to_path,
+            create_start_menu,
+            create_desktop_shortcut,
+            remove_user_data: false,
+            force_close_on_uninstall: true,
             launch_after_finish: true,
             validation_error: None,
             worker: Arc::new(Mutex::new(WorkerBridge::default())),
@@ -196,9 +244,56 @@ impl InstallerWizardApp {
             WizardStep::Welcome => self.payload_info.is_ok(),
             WizardStep::License => self.license_accepted,
             WizardStep::Options => validate_install_dir(Path::new(self.install_dir_input.trim())).is_ok(),
-            WizardStep::Installing => false,
-            WizardStep::Finished => true,
+            WizardStep::Installing | WizardStep::Uninstalling => false,
+            WizardStep::Finished | WizardStep::Maintenance | WizardStep::Uninstalled => true,
         }
+    }
+
+    fn start_uninstall_worker(&mut self, ctx: egui::Context) {
+        if self.worker_started {
+            return;
+        }
+        self.worker_started = true;
+        let opts = UninstallOptions {
+            install_dir: PathBuf::from(self.install_dir_input.trim()),
+            remove_user_data: self.remove_user_data,
+            unregister_os: true,
+            force_close_running: self.force_close_on_uninstall,
+        };
+        let bridge = self.worker.clone();
+        if let Ok(mut g) = bridge.lock() {
+            g.fraction = 0.05;
+            g.stage_label = "Preparing uninstall...".into();
+            g.logs.clear();
+            g.uninstall_finished = None;
+        }
+        std::thread::Builder::new()
+            .name("skydive-uninstaller-worker".into())
+            .spawn(move || {
+                let res = execute_uninstall(&opts, |ev: InstallProgressEvent| {
+                    if let Ok(mut g) = bridge.lock() {
+                        g.fraction = ev.fraction;
+                        g.stage_label = format!("{:?}", ev.stage);
+                        g.logs.push(ev.message);
+                    }
+                    ctx.request_repaint();
+                });
+                if let Ok(mut g) = bridge.lock() {
+                    match res {
+                        Ok(r) => {
+                            g.fraction = 1.0;
+                            g.stage_label = "Completed".into();
+                            g.uninstall_finished = Some(Ok(r));
+                        }
+                        Err(e) => {
+                            g.logs.push(format!("ERROR: {}", e));
+                            g.uninstall_finished = Some(Err(e.to_string()));
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            })
+            .ok();
     }
 
     fn start_install_worker(&mut self, ctx: egui::Context, force_close: bool) {
@@ -267,7 +362,11 @@ impl InstallerWizardApp {
     }
 
     fn render_stepper(&self, ui: &mut egui::Ui, p: FluentPalette) {
-        let labels = ["1. Welcome", "2. License", "3. Options", "4. Install", "5. Done"];
+        let labels: &[&str] = if self.step.is_maintenance_flow() {
+            &["1. Maintenance & Modify", "2. Uninstalling", "3. Complete"]
+        } else {
+            &["1. Welcome", "2. License", "3. Options", "4. Install", "5. Done"]
+        };
         let active_idx = self.step.index();
         ui.horizontal_wrapped(|ui| {
             for (i, lbl) in labels.iter().enumerate() {
@@ -289,15 +388,23 @@ impl eframe::App for InstallerWizardApp {
         let theme_name = if self.dark_mode { "dark" } else { "light" };
         let p = apply_fluent_theme(ctx, theme_name, false);
 
-        // Auto-transition from Installing -> Finished on success
-        let worker_done_ok = self
+        // Auto-transition from Installing -> Finished and Uninstalling -> Uninstalled on success
+        let (worker_done_ok, uninst_done_ok) = self
             .worker
             .lock()
             .ok()
-            .and_then(|g| g.finished.as_ref().map(|r| r.is_ok()))
-            .unwrap_or(false);
+            .map(|g| {
+                (
+                    g.finished.as_ref().map(|r| r.is_ok()).unwrap_or(false),
+                    g.uninstall_finished.as_ref().map(|r| r.is_ok()).unwrap_or(false),
+                )
+            })
+            .unwrap_or((false, false));
         if self.step == WizardStep::Installing && worker_done_ok {
             self.step = WizardStep::Finished;
+        }
+        if self.step == WizardStep::Uninstalling && uninst_done_ok {
+            self.step = WizardStep::Uninstalled;
         }
 
         // Top branded header
@@ -419,6 +526,28 @@ impl eframe::App for InstallerWizardApp {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
+                            WizardStep::Maintenance => {
+                                if ui.button("Close").clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
+                            WizardStep::Uninstalling => {
+                                let failed = self
+                                    .worker
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.uninstall_finished.as_ref().map(|r| r.is_err()))
+                                    .unwrap_or(false);
+                                if failed && ui.button("<- Back").clicked() {
+                                    self.worker_started = false;
+                                    self.step = WizardStep::Maintenance;
+                                }
+                            }
+                            WizardStep::Uninstalled => {
+                                if ui.button("Close").clicked() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                            }
                         }
 
                         if let Some(prev) = self.step.prev() {
@@ -443,6 +572,9 @@ impl eframe::App for InstallerWizardApp {
                 WizardStep::Options => self.render_options_step(ui, p),
                 WizardStep::Installing => self.render_installing_step(ui, p),
                 WizardStep::Finished => self.render_finished_step(ui, p),
+                WizardStep::Maintenance => self.render_maintenance_step(ui, ctx, p),
+                WizardStep::Uninstalling => self.render_uninstalling_step(ui, p),
+                WizardStep::Uninstalled => self.render_uninstalled_step(ui, p),
             });
     }
 }
@@ -507,15 +639,23 @@ impl InstallerWizardApp {
             }
         });
 
-        if let Some(prev) = &self.existing_version {
+        if let Some(prev) = self.existing_version.clone() {
             ui.add_space(8.0);
             card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    badge_ui(ui, "UPGRADE DETECTED", p.accent);
+                    let is_same = prev == self.installer_version();
+                    badge_ui(
+                        ui,
+                        if is_same { "REPAIR / REINSTALL" } else { "UPGRADE DETECTED" },
+                        p.accent,
+                    );
                     ui.label(format!(
                         "Existing Open Skydive v{} found. Your SQLite database, endpoints, workflows, and OS credentials will be preserved.",
                         prev
                     ));
+                    if ui.small_button("Manage / Uninstall Existing").clicked() {
+                        self.step = WizardStep::Maintenance;
+                    }
                 });
             });
         }
@@ -740,18 +880,277 @@ impl InstallerWizardApp {
             .color(p.text_muted),
         );
     }
+
+    fn render_maintenance_step(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: FluentPalette,
+    ) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Manage, Verify & Uninstall Open Skydive")
+                    .size(16.5)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Installed folder:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.install_dir_input)
+                            .desired_width(430.0),
+                    )
+                    .changed()
+                {
+                    self.existing_receipt =
+                        read_existing_receipt(Path::new(self.install_dir_input.trim()));
+                    self.existing_version =
+                        self.existing_receipt.as_ref().map(|r| r.version.clone());
+                }
+            });
+            ui.add_space(6.0);
+
+            // Integrity Check & Repair Card
+            card_frame(p).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new("Installation Integrity").strong().size(13.0));
+                    if let Some(ver) = &self.existing_version {
+                        badge_ui(ui, &format!("v{}", ver), p.accent);
+                    }
+                    if ui.small_button("Verify SHA-256 Now").clicked() {
+                        self.integrity_report = Some(
+                            verify_installed_files(Path::new(self.install_dir_input.trim()))
+                                .map_err(|e| e.to_string()),
+                        );
+                    }
+                    if matches!(self.payload_info, Ok(Some(_))) || self.source_dir.is_some() {
+                        if ui.small_button("Repair / Reinstall Binaries").clicked() {
+                            self.license_accepted = true;
+                            self.step = WizardStep::Options;
+                        }
+                    }
+                });
+                if let Some(rep_res) = &self.integrity_report {
+                    match rep_res {
+                        Ok(rep) if rep.intact => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Intact: {}/{} installed files match their SHA-256 receipt.",
+                                    rep.verified_ok, rep.total_files
+                                ))
+                                .color(p.success)
+                                .size(12.0),
+                            );
+                        }
+                        Ok(rep) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Issues found: {} ok, {} missing, {} corrupted.",
+                                    rep.verified_ok,
+                                    rep.missing_files.len(),
+                                    rep.corrupted_files.len()
+                                ))
+                                .color(p.danger)
+                                .size(12.0),
+                            );
+                        }
+                        Err(e) => {
+                            ui.label(egui::RichText::new(e).color(p.danger).size(12.0));
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Modify PATH & Shortcuts Card
+            card_frame(p).show(ui, |ui| {
+                ui.label(egui::RichText::new("Modify PATH & Shortcuts").strong().size(13.0));
+                ui.checkbox(&mut self.add_to_path, "Register `skydive` CLI on User PATH");
+                ui.checkbox(
+                    &mut self.create_start_menu,
+                    "Keep Start Menu / Application Launcher shortcut",
+                );
+                ui.checkbox(&mut self.create_desktop_shortcut, "Keep Desktop shortcut");
+                if ui.small_button("Apply Shortcut & PATH Changes").clicked() {
+                    match apply_modify_options(
+                        Path::new(self.install_dir_input.trim()),
+                        self.add_to_path,
+                        self.create_start_menu,
+                        self.create_desktop_shortcut,
+                    ) {
+                        Ok(updated) => {
+                            self.existing_receipt = Some(updated);
+                            self.modify_notice =
+                                Some("Updated PATH and shortcut configuration cleanly.".into());
+                        }
+                        Err(e) => {
+                            self.modify_notice = Some(format!("Modify failed: {}", e));
+                        }
+                    }
+                }
+                if let Some(msg) = &self.modify_notice {
+                    ui.label(egui::RichText::new(msg).size(11.5).color(p.accent));
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Uninstall Card
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Uninstall Open Skydive")
+                        .strong()
+                        .size(13.0)
+                        .color(p.danger),
+                );
+                let count = self
+                    .existing_receipt
+                    .as_ref()
+                    .map(|r| r.files.len())
+                    .unwrap_or(0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Removes {} managed binary/receipt file(s), shortcuts, registry entries, and PATH entry. Unrelated files are never touched.",
+                        count
+                    ))
+                    .size(11.5)
+                    .color(p.text_secondary),
+                );
+                ui.checkbox(
+                    &mut self.force_close_on_uninstall,
+                    "Close running Open Skydive processes automatically",
+                );
+                ui.checkbox(
+                    &mut self.remove_user_data,
+                    egui::RichText::new(
+                        "Also permanently delete local user data, SQLite history & downloaded local models (unchecked = keep data)",
+                    )
+                    .color(p.warning),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .button(egui::RichText::new("Uninstall Open Skydive").color(p.danger))
+                    .clicked()
+                {
+                    self.worker_started = false;
+                    self.step = WizardStep::Uninstalling;
+                    self.start_uninstall_worker(ctx.clone());
+                }
+            });
+        });
+    }
+
+    fn render_uninstalling_step(&mut self, ui: &mut egui::Ui, p: FluentPalette) {
+        let (frac, stage, logs, err_msg) = {
+            let g = self.worker.lock().unwrap();
+            let err = g
+                .uninstall_finished
+                .as_ref()
+                .and_then(|r| r.as_ref().err().cloned());
+            (g.fraction, g.stage_label.clone(), g.logs.clone(), err)
+        };
+        ui.label(
+            egui::RichText::new(if err_msg.is_some() {
+                "Uninstall Error"
+            } else {
+                "Uninstalling Open Skydive..."
+            })
+            .size(16.0)
+            .strong()
+            .color(if err_msg.is_some() {
+                p.danger
+            } else {
+                p.text_primary
+            }),
+        );
+        ui.add_space(8.0);
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .show_percentage()
+                .animate(err_msg.is_none()),
+        );
+        ui.label(
+            egui::RichText::new(format!("Stage: {}", stage))
+                .size(12.0)
+                .color(p.text_secondary),
+        );
+        ui.add_space(6.0);
+        card_frame(p).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in &logs {
+                        ui.label(egui::RichText::new(line).monospace().size(11.0));
+                    }
+                });
+        });
+    }
+
+    fn render_uninstalled_step(&mut self, ui: &mut egui::Ui, p: FluentPalette) {
+        let res = self
+            .worker
+            .lock()
+            .ok()
+            .and_then(|g| g.uninstall_finished.as_ref().and_then(|r| r.as_ref().ok().cloned()));
+
+        ui.horizontal(|ui| {
+            badge_ui(ui, "UNINSTALLED", p.success);
+            ui.label(
+                egui::RichText::new("Open Skydive has been removed.")
+                    .size(17.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
+        });
+        ui.add_space(8.0);
+        if let Some(u) = res {
+            card_frame(p).show(ui, |ui| {
+                ui.label(format!("Folder        : {}", u.install_dir));
+                ui.label(format!("Files removed : {}", u.files_removed));
+                ui.label(format!(
+                    "User PATH     : {}",
+                    if u.path_removed { "Removed" } else { "Unchanged" }
+                ));
+                ui.label(format!(
+                    "User Data     : {}",
+                    if u.user_data_removed {
+                        "Removed"
+                    } else {
+                        "Preserved safely"
+                    }
+                ));
+                if u.deferred_self_delete {
+                    ui.label(
+                        egui::RichText::new(
+                            "Note: Uninstall.exe is scheduled for automatic Windows cleanup after exit.",
+                        )
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                }
+            });
+        }
+    }
 }
 
-/// Launches the Pure-Rust Fluent `eframe`/`egui` Installer Wizard GUI.
+/// Launches the Pure-Rust Fluent `eframe`/`egui` Installer & Maintenance Wizard GUI.
 pub fn run_installer_gui(
-    _uninstall_mode: bool,
+    uninstall_mode: bool,
     initial_dir: Option<PathBuf>,
     source_dir: Option<PathBuf>,
 ) -> AppResult<()> {
     let viewport = egui::ViewportBuilder::default()
-        .with_title("Open Skydive Setup")
-        .with_inner_size([660.0, 490.0])
-        .with_min_inner_size([560.0, 420.0]);
+        .with_title(if uninstall_mode {
+            "Open Skydive — Maintenance & Uninstall"
+        } else {
+            "Open Skydive Setup"
+        })
+        .with_inner_size([680.0, 520.0])
+        .with_min_inner_size([560.0, 440.0]);
 
     let options = eframe::NativeOptions {
         viewport,
@@ -764,6 +1163,7 @@ pub fn run_installer_gui(
         Box::new(move |cc| {
             Ok(Box::new(InstallerWizardApp::new(
                 cc,
+                uninstall_mode,
                 initial_dir,
                 source_dir,
             )))

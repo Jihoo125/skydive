@@ -10,8 +10,8 @@ use crate::installer::platform::{
     unregister_os_uninstaller,
 };
 use crate::installer::{
-    InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult, InstallStage,
-    InstalledFileRecord, UninstallOptions, UninstallResult,
+    InstallIntegrityReport, InstallOptions, InstallProgressEvent, InstallReceipt, InstallResult,
+    InstallStage, InstalledFileRecord, UninstallOptions, UninstallResult,
 };
 use chrono::Utc;
 use std::fs;
@@ -83,6 +83,85 @@ pub fn validate_install_dir(dir: &Path) -> AppResult<()> {
 pub fn read_existing_receipt(install_dir: &Path) -> Option<InstallReceipt> {
     let raw = fs::read_to_string(install_dir.join(RECEIPT_FILENAME)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Verifies every installed file recorded in `install-receipt.json` against its SHA-256 hash.
+pub fn verify_installed_files(install_dir: &Path) -> AppResult<InstallIntegrityReport> {
+    validate_install_dir(install_dir)?;
+    let receipt = read_existing_receipt(install_dir).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "No Open Skydive installation receipt found in '{}'.",
+            install_dir.display()
+        ))
+    })?;
+
+    let mut verified_ok = 0usize;
+    let mut missing_files = Vec::new();
+    let mut corrupted_files = Vec::new();
+
+    for rec in &receipt.files {
+        let Ok(rel) = validate_safe_rel_path(&rec.rel_path) else {
+            corrupted_files.push(rec.rel_path.clone());
+            continue;
+        };
+        let path = install_dir.join(&rel);
+        if !path.is_file() {
+            missing_files.push(rec.rel_path.clone());
+            continue;
+        }
+        match sha256_file_hex(&path) {
+            Ok(sha) if sha == rec.sha256 => verified_ok += 1,
+            _ => corrupted_files.push(rec.rel_path.clone()),
+        }
+    }
+
+    let intact = missing_files.is_empty() && corrupted_files.is_empty();
+    Ok(InstallIntegrityReport {
+        version: receipt.version,
+        install_dir: install_dir.to_string_lossy().to_string(),
+        total_files: receipt.files.len(),
+        verified_ok,
+        missing_files,
+        corrupted_files,
+        intact,
+    })
+}
+
+/// Modifies post-install PATH and OS shortcut configuration in place and updates `install-receipt.json`.
+pub fn apply_modify_options(
+    install_dir: &Path,
+    add_to_path: bool,
+    start_menu_shortcut: bool,
+    desktop_shortcut: bool,
+) -> AppResult<InstallReceipt> {
+    validate_install_dir(install_dir)?;
+    let mut receipt = read_existing_receipt(install_dir).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "No Open Skydive installation found in '{}'.",
+            install_dir.display()
+        ))
+    })?;
+
+    let dir_str = install_dir.to_string_lossy().to_string();
+    if add_to_path {
+        let _ = install_cli_to_path(Some(&dir_str));
+    } else {
+        let _ = uninstall_cli_from_path(Some(&dir_str));
+    }
+
+    remove_os_shortcuts();
+    if start_menu_shortcut || desktop_shortcut {
+        let _ = create_os_shortcuts(install_dir, start_menu_shortcut, desktop_shortcut);
+    }
+
+    receipt.added_to_path = add_to_path;
+    receipt.start_menu_shortcut = start_menu_shortcut;
+    receipt.desktop_shortcut = desktop_shortcut;
+    fs::write(
+        install_dir.join(RECEIPT_FILENAME),
+        serde_json::to_string_pretty(&receipt)?,
+    )?;
+    Ok(receipt)
 }
 
 fn emit_step<F: FnMut(InstallProgressEvent)>(
@@ -557,5 +636,48 @@ mod tests {
         assert!(validate_install_dir(Path::new("C:\\")).is_err());
         assert!(validate_install_dir(Path::new("C:\\Users\\foo\\..\\bar")).is_err());
         assert!(validate_install_dir(Path::new("C:\\Users\\iris8\\Programs\\Open Skydive")).is_ok());
+    }
+
+    #[test]
+    fn integrity_checker_detects_intact_corrupted_and_missing_files() {
+        let tmp = tempdir().unwrap();
+        let stub = tmp.path().join("stub.exe");
+        fs::write(&stub, b"STUB").unwrap();
+        let payload = tmp.path().join("payload");
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join("open-skydive.exe"), b"GOOD-GUI-BYTES").unwrap();
+        fs::write(payload.join("skydive.exe"), b"GOOD-CLI-BYTES").unwrap();
+
+        let packed = tmp.path().join("packed.exe");
+        pack_self_extracting_installer(&stub, &payload, "0.7.14", &packed).unwrap();
+
+        let dir = tmp.path().join("Installed");
+        execute_install(
+            &InstallOptions {
+                install_dir: dir.clone(),
+                source_dir: None,
+                self_exe_override: Some(packed),
+                add_to_path: false,
+                create_start_menu_shortcut: false,
+                create_desktop_shortcut: false,
+                register_os_uninstaller: false,
+                force_close_running: false,
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        // 1. Fresh install is 100% intact
+        let r1 = verify_installed_files(&dir).unwrap();
+        assert!(r1.intact);
+        assert_eq!(r1.verified_ok, r1.total_files);
+
+        // 2. Corrupt 1 binary + delete 1 binary -> both detected
+        fs::write(dir.join("open-skydive.exe"), b"TAMPERED").unwrap();
+        fs::remove_file(dir.join("skydive.exe")).unwrap();
+        let r2 = verify_installed_files(&dir).unwrap();
+        assert!(!r2.intact);
+        assert_eq!(r2.corrupted_files, vec!["open-skydive.exe".to_string()]);
+        assert_eq!(r2.missing_files, vec!["skydive.exe".to_string()]);
     }
 }

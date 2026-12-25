@@ -112,6 +112,17 @@ impl Default for UninstallOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallIntegrityReport {
+    pub version: String,
+    pub install_dir: String,
+    pub total_files: usize,
+    pub verified_ok: usize,
+    pub missing_files: Vec<String>,
+    pub corrupted_files: Vec<String>,
+    pub intact: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UninstallResult {
     pub install_dir: String,
     pub files_removed: usize,
@@ -135,6 +146,10 @@ pub enum SetupCliAction {
     },
     Verify {
         target_exe: Option<PathBuf>,
+        as_json: bool,
+    },
+    CheckInstall {
+        install_dir: PathBuf,
         as_json: bool,
     },
     SilentInstall {
@@ -169,6 +184,7 @@ MODES:
   --install --silent [OPTIONS]   Unattended installation
   --uninstall [--silent]         Uninstall Open Skydive (preserves user data by default)
   --verify [--file <exe>]        Verify embedded self-extracting payload SHA-256 & manifest
+  --check-install [--dir <path>] Verify SHA-256 integrity of an existing installation
   --pack --payload-dir <dir> --out <exe> [--stub <exe>] [--version <ver>]
                                  Build a single-file self-extracting Pure-Rust installer
 
@@ -191,6 +207,7 @@ OPTIONS:
 pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result<SetupCliAction, String> {
     let mut pack = false;
     let mut verify = false;
+    let mut check_install = false;
     let mut install = false;
     let mut uninstall = invoked_as_uninstaller;
     let mut silent = false;
@@ -221,6 +238,10 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
             }
             "--verify" => {
                 verify = true;
+                i += 1;
+            }
+            "--check-install" => {
+                check_install = true;
                 i += 1;
             }
             "--install" => {
@@ -342,6 +363,16 @@ pub fn parse_setup_args(args: &[String], invoked_as_uninstaller: bool) -> Result
         return Ok(SetupCliAction::Verify { target_exe, as_json });
     }
 
+    if check_install {
+        let target_dir = dir
+            .or_else(platform::detect_previous_install_dir)
+            .unwrap_or_else(ops::default_install_dir);
+        return Ok(SetupCliAction::CheckInstall {
+            install_dir: target_dir,
+            as_json,
+        });
+    }
+
     if silent || install {
         let target_dir = dir.unwrap_or_else(ops::default_install_dir);
         if uninstall && !install {
@@ -450,6 +481,36 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
                     Ok(1)
                 }
             }
+        }
+        SetupCliAction::CheckInstall {
+            install_dir,
+            as_json,
+        } => {
+            let report = ops::verify_installed_files(&install_dir)?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.intact {
+                println!(
+                    "OK: Open Skydive v{} at '{}' is intact ({}/{} files SHA-256 verified).",
+                    report.version, report.install_dir, report.verified_ok, report.total_files
+                );
+            } else {
+                eprintln!(
+                    "INTEGRITY ISSUES in Open Skydive v{} at '{}': {} ok, {} missing, {} corrupted.",
+                    report.version,
+                    report.install_dir,
+                    report.verified_ok,
+                    report.missing_files.len(),
+                    report.corrupted_files.len()
+                );
+                for f in &report.missing_files {
+                    eprintln!("  MISSING   : {}", f);
+                }
+                for f in &report.corrupted_files {
+                    eprintln!("  CORRUPTED : {}", f);
+                }
+            }
+            Ok(if report.intact { 0 } else { 1 })
         }
         SetupCliAction::SilentInstall {
             install_dir,
