@@ -2,7 +2,9 @@ pub mod activity_panel;
 pub mod command_bar;
 pub mod state;
 pub mod theme;
+pub mod visualizer;
 
+use crate::agent::AgentEventSink;
 use crate::cli::{format_session_markdown_report, pilot_rank_for_completed};
 use crate::error::AppResult;
 use crate::gui::activity_panel::{
@@ -14,12 +16,15 @@ use crate::gui::command_bar::{
 };
 use crate::gui::state::{AppCore, SettingsSection, ToastKind, ToastNotice};
 use crate::gui::theme::{apply_fluent_theme, badge_ui, card_frame, FluentPalette};
+use crate::gui::visualizer::{render_desktop_visualizer, VisualizerEvent, VisualizerState};
 use crate::interaction::input_win32::write_clipboard_text;
 use crate::local_llm::LOCAL_MANAGED_PROVIDER_NAME;
 use crate::models::{
     apply_permission_profile, AppSettings, EndpointConfig, MemoryItemRecord, TaskSessionRecord,
     WorkflowRecord,
 };
+use crate::perception::capture::{list_monitors, MonitorInfo};
+use crate::perception::observe_desktop;
 use chrono::Utc;
 use eframe::egui;
 
@@ -28,10 +33,13 @@ pub struct SkydiveNativeApp {
     settings: AppSettings,
     endpoints: Vec<EndpointConfig>,
     active_endpoint_id: String,
+    #[allow(dead_code)]
     workflows: Vec<WorkflowRecord>,
     sessions: Vec<TaskSessionRecord>,
+    monitors: Vec<MonitorInfo>,
     command_bar: CommandBarState,
     activity_panel: ActivityPanelState,
+    visualizer: VisualizerState,
     settings_open: bool,
     settings_section: SettingsSection,
     quick_start_dismissed: bool,
@@ -52,6 +60,7 @@ impl SkydiveNativeApp {
             .unwrap_or_default();
         let workflows = core.db.list_workflows().unwrap_or_default();
         let sessions = core.db.list_sessions(40).unwrap_or_default();
+        let monitors = list_monitors().unwrap_or_default();
 
         apply_fluent_theme(
             &cc.egui_ctx,
@@ -66,8 +75,10 @@ impl SkydiveNativeApp {
             active_endpoint_id,
             workflows,
             sessions,
+            monitors,
             command_bar: CommandBarState::default(),
             activity_panel: ActivityPanelState::default(),
+            visualizer: VisualizerState::default(),
             settings_open: false,
             settings_section: SettingsSection::Endpoints,
             quick_start_dismissed: false,
@@ -380,7 +391,17 @@ impl eframe::App for SkydiveNativeApp {
             self.settings.appearance.compact_mode,
         );
 
-        let (refresh_eps, refresh_sess, incoming_toast, snapshot, events_copy, stream_copy) = {
+        let (
+            refresh_eps,
+            refresh_sess,
+            incoming_toast,
+            snapshot,
+            events_copy,
+            stream_copy,
+            latest_obs,
+            obs_history,
+            overlay_copy,
+        ) = {
             let mut g = self.core.live.lock().expect("live gui mutex poisoned");
             let re = std::mem::take(&mut g.needs_refresh_endpoints);
             let rs = std::mem::take(&mut g.needs_refresh_sessions);
@@ -392,6 +413,9 @@ impl eframe::App for SkydiveNativeApp {
                 g.agent_state.clone(),
                 g.events.clone(),
                 g.stream_buffer.clone(),
+                g.latest_observation.clone(),
+                g.observation_history.clone(),
+                g.overlay.clone(),
             )
         };
         if refresh_eps {
@@ -514,16 +538,81 @@ impl eframe::App for SkydiveNativeApp {
 
                 if !self.mini_mode {
                     ui.add_space(8.0);
-                    let act_events = render_activity_panel(
-                        ui,
-                        p,
-                        &mut self.activity_panel,
-                        &snapshot,
-                        &events_copy,
-                        &stream_copy,
-                        &self.sessions,
-                        self.settings.privacy.privacy_blur_mode,
-                    );
+                    let mut act_events = Vec::new();
+                    let mut vis_events = Vec::new();
+                    ui.columns(2, |cols| {
+                        act_events = render_activity_panel(
+                            &mut cols[0],
+                            p,
+                            &mut self.activity_panel,
+                            &snapshot,
+                            &events_copy,
+                            &stream_copy,
+                            &self.sessions,
+                            self.settings.privacy.privacy_blur_mode,
+                        );
+                        vis_events = render_desktop_visualizer(
+                            &mut cols[1],
+                            ctx,
+                            p,
+                            &mut self.visualizer,
+                            latest_obs.as_ref(),
+                            &obs_history,
+                            overlay_copy.as_ref(),
+                            &self.monitors,
+                            &self.settings,
+                        );
+                    });
+
+                    for vev in vis_events {
+                        match vev {
+                            VisualizerEvent::CaptureNow { include_ocr } => {
+                                self.visualizer.capturing = true;
+                                let cap_cfg = self.settings.capture.clone();
+                                let obs_cfg = self.settings.observation.clone();
+                                let sink = self.core.sink.clone();
+                                let live = self.core.live.clone();
+                                self.core.runtime.spawn(async move {
+                                    match observe_desktop(cap_cfg, obs_cfg, None, None, include_ocr).await {
+                                        Ok(obs) => {
+                                            sink.emit_observation(&obs);
+                                        }
+                                        Err(err) => {
+                                            if let Ok(mut g) = live.lock() {
+                                                g.pending_toast = Some(ToastNotice::new(
+                                                    format!("Capture failed: {}", err),
+                                                    ToastKind::Error,
+                                                ));
+                                            }
+                                            sink.wake_ui();
+                                        }
+                                    }
+                                });
+                                self.visualizer.capturing = false;
+                            }
+                            VisualizerEvent::SelectMonitor(mon_id, all) => {
+                                self.settings.capture.capture_all_monitors = all;
+                                self.settings.capture.target_monitor_id = mon_id;
+                                self.save_settings();
+                            }
+                            VisualizerEvent::InsertPromptSnippet(snippet) => {
+                                if self.command_bar.instruction.trim().is_empty() {
+                                    self.command_bar.instruction = snippet;
+                                } else {
+                                    self.command_bar.instruction.push(' ');
+                                    self.command_bar.instruction.push_str(&snippet);
+                                }
+                            }
+                            VisualizerEvent::CopyOcrText(txt) => match write_clipboard_text(&txt) {
+                                Ok(()) => self.notify("Copied OCR text to clipboard.", ToastKind::Success),
+                                Err(e) => self.notify(e.to_string(), ToastKind::Error),
+                            },
+                            VisualizerEvent::ToggleHighlightUi(v) => {
+                                self.settings.appearance.highlight_ui_elements = v;
+                                self.save_settings();
+                            }
+                        }
+                    }
                     for aev in act_events {
                         match aev {
                             ActivityPanelEvent::ResolveApproval { id, decision } => {
