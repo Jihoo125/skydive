@@ -275,7 +275,7 @@ pub fn parse_tesseract_tsv(
     (full_lines.join("\n"), lines_out)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn recognize_bgra_image(
     bgra: &[u8],
     img_width: u32,
@@ -347,11 +347,14 @@ pub fn recognize_bgra_image(
     let output = match out {
         Ok(o) if o.status.success() => o,
         _ => {
+            let hint = if cfg!(target_os = "macos") {
+                "macOS local OCR uses optional Tesseract. Install with: brew install tesseract"
+            } else {
+                "Linux OCR uses Tesseract. Install with: sudo apt install tesseract-ocr"
+            };
             return Ok(OcrOutput {
                 available: false,
-                note: Some(
-                    "Linux OCR uses Tesseract. Install with: sudo apt install tesseract-ocr".into(),
-                ),
+                note: Some(hint.into()),
                 ..Default::default()
             });
         }
@@ -376,7 +379,7 @@ pub fn recognize_bgra_image(
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn recognize_bgra_image(
     _bgra: &[u8],
     _img_width: u32,
@@ -413,7 +416,7 @@ pub fn available_ocr_languages() -> Vec<String> {
     tags
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn available_ocr_languages() -> Vec<String> {
     let Ok(out) = std::process::Command::new("tesseract")
         .arg("--list-langs")
@@ -432,7 +435,7 @@ pub fn available_ocr_languages() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn available_ocr_languages() -> Vec<String> {
     Vec::new()
 }

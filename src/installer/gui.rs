@@ -392,6 +392,8 @@ impl InstallerWizardApp {
         }
         #[cfg(windows)]
         let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        #[cfg(target_os = "macos")]
+        let _ = std::process::Command::new("/usr/bin/open").arg(&dir).spawn();
         #[cfg(target_os = "linux")]
         let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
     }

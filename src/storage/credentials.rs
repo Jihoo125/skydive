@@ -635,6 +635,169 @@ impl CredentialStore for LinuxCredentialStore {
     }
 }
 
+/// macOS OS-keyring credential store backed natively by macOS Keychain (`/usr/bin/security`).
+/// Uses `security -i` stdin piping with `-X <hex>` so secrets never appear in `ps` process arguments
+/// and special characters/newlines are preserved losslessly. Fails closed if Keychain is unavailable.
+#[cfg(target_os = "macos")]
+pub struct MacOsCredentialStore {
+    namespace: String,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOsCredentialStore {
+    pub fn new(namespace: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+        }
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            s.push_str(&format!("{:02x}", b));
+        }
+        s
+    }
+
+    fn sanitize_key(key: &str) -> AppResult<String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '"' || c == '\\') {
+            return Err(AppError::Credential(
+                "Invalid credential key name for macOS Keychain.".into(),
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CredentialStore for MacOsCredentialStore {
+    fn set_secret(&self, key: &str, secret: &str) -> AppResult<()> {
+        if secret.is_empty() {
+            return self.delete_secret(key);
+        }
+        let safe_key = Self::sanitize_key(key)?;
+        let hex_val = Self::hex_encode(secret.as_bytes());
+        let cmd_line = format!(
+            "add-generic-password -U -s \"{}\" -a \"{}\" -X {}\n",
+            self.namespace, safe_key, hex_val
+        );
+
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/security")
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed launching macOS Keychain CLI (/usr/bin/security): {}",
+                    e
+                ))
+            })?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(cmd_line.as_bytes()).map_err(|e| {
+                AppError::Credential(format!("Failed writing command to macOS Keychain: {}", e))
+            })?;
+        }
+
+        let output = child.wait_with_output().map_err(|e| {
+            AppError::Credential(format!("Failed waiting for macOS Keychain: {}", e))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(AppError::Credential(format!(
+                "macOS Keychain refused to store secret (is your login keychain unlocked?): {}",
+                if stderr.is_empty() {
+                    "unknown error".into()
+                } else {
+                    stderr
+                }
+            )));
+        }
+        Ok(())
+    }
+
+    fn get_secret(&self, key: &str) -> AppResult<Option<String>> {
+        let safe_key = Self::sanitize_key(key)?;
+        let out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &self.namespace,
+                "-a",
+                &safe_key,
+                "-w",
+            ])
+            .output()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed querying macOS Keychain (/usr/bin/security): {}",
+                    e
+                ))
+            })?;
+
+        if out.status.success() {
+            let val = String::from_utf8_lossy(&out.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            if val.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(val))
+            }
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Exit status 44 = errSecItemNotFound on macOS Keychain
+            if out.status.code() == Some(44)
+                || stderr.to_ascii_lowercase().contains("could not be found")
+            {
+                Ok(None)
+            } else {
+                Err(AppError::Credential(format!(
+                    "macOS Keychain lookup failed: {}",
+                    stderr
+                )))
+            }
+        }
+    }
+
+    fn delete_secret(&self, key: &str) -> AppResult<()> {
+        let safe_key = Self::sanitize_key(key)?;
+        let out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "delete-generic-password",
+                "-s",
+                &self.namespace,
+                "-a",
+                &safe_key,
+            ])
+            .output()
+            .map_err(|e| {
+                AppError::Credential(format!(
+                    "Failed clearing secret in macOS Keychain: {}",
+                    e
+                ))
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if out.status.code() != Some(44)
+                && !stderr.to_ascii_lowercase().contains("could not be found")
+                && !stderr.is_empty()
+            {
+                return Err(AppError::Credential(format!(
+                    "macOS Keychain delete failed: {}",
+                    stderr
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Creates the default platform credential store. Fails closed if the OS has no secure store.
 pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     #[cfg(windows)]
@@ -645,7 +808,11 @@ pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     {
         Arc::new(LinuxCredentialStore::new("OpenSkydive"))
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MacOsCredentialStore::new("OpenSkydive"))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Arc::new(UnavailableCredentialStore::new(
             "No OS-backed secure credential storage is configured for this platform.",

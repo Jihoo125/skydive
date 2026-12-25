@@ -38,7 +38,16 @@ pub fn default_install_dir() -> PathBuf {
         }
         PathBuf::from("C:\\Program Files\\Open Skydive")
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home).join("Applications").join("Open Skydive");
+            }
+        }
+        PathBuf::from("/Applications/Open Skydive")
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {

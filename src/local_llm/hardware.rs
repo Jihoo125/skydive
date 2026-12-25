@@ -7,6 +7,7 @@ use std::process::Command;
 pub enum PlatformTarget {
     WindowsX64,
     LinuxX64,
+    MacosX64,
     Unsupported { os: String, arch: String },
 }
 
@@ -19,6 +20,7 @@ impl PlatformTarget {
         match (os, arch) {
             ("windows", "x86_64") => Self::WindowsX64,
             ("linux", "x86_64") => Self::LinuxX64,
+            ("macos", "x86_64") => Self::MacosX64,
             _ => Self::Unsupported {
                 os: os.to_string(),
                 arch: arch.to_string(),
@@ -707,6 +709,63 @@ pub fn parse_vulkaninfo_summary(raw: &str) -> Vec<GpuDeviceInfo> {
     out
 }
 
+/// Parses macOS `system_profiler SPDisplaysDataType -json` GPU entries into `GpuDeviceInfo`.
+pub fn parse_macos_gpu_json(raw_json: &str) -> Vec<GpuDeviceInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(gpus) = val.get("SPDisplaysDataType").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let vram_re = regex::Regex::new(r"(?i)(\d+)\s*(GB|MB)").expect("valid macos vram regex");
+    let mut out = Vec::new();
+    for g in gpus {
+        let name = g
+            .get("sppci_model")
+            .or_else(|| g.get("_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("macOS GPU")
+            .to_string();
+        let lower = name.to_ascii_lowercase();
+        let vram_raw = g
+            .get("spdisplays_vram")
+            .or_else(|| g.get("spdisplays_vram_shared"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let is_shared = g.get("spdisplays_vram_shared").is_some()
+            || lower.contains("intel")
+            || lower.contains("uhd")
+            || lower.contains("iris");
+        let vram_mb = vram_re.captures(vram_raw).map(|c| {
+            let n: u64 = c[1].parse().unwrap_or(0);
+            if c[2].eq_ignore_ascii_case("GB") {
+                n * 1024
+            } else {
+                n
+            }
+        });
+        let vendor = if lower.contains("amd") || lower.contains("radeon") {
+            "AMD"
+        } else if lower.contains("intel") {
+            "Intel"
+        } else if lower.contains("nvidia") {
+            "NVIDIA"
+        } else {
+            "Apple/Other"
+        };
+        out.push(GpuDeviceInfo {
+            vendor: vendor.into(),
+            name,
+            dedicated_vram_mb: if is_shared { None } else { vram_mb },
+            is_integrated_or_unified: is_shared,
+            cuda_compatible: false,
+            vulkan_compatible: false,
+            driver_version: None,
+        });
+    }
+    out
+}
+
 fn detect_system_ram_mb() -> (u64, u64) {
     #[cfg(windows)]
     {
@@ -730,7 +789,16 @@ fn detect_system_ram_mb() -> (u64, u64) {
         }
         (0, 0)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let total_mb = run_probe_command("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|b| b / (1024 * 1024))
+            .unwrap_or(0);
+        let avail_mb = (total_mb * 3) / 5;
+        (total_mb, avail_mb)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         (0, 0)
     }
@@ -850,6 +918,23 @@ pub fn detect_hardware_profile() -> HardwareProfile {
         }
     }
 
+    // 3b. macOS GPU detection via system_profiler SPDisplaysDataType -json
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(json_out) =
+            run_probe_command("/usr/sbin/system_profiler", &["SPDisplaysDataType", "-json"])
+        {
+            for mac_gpu in parse_macos_gpu_json(&json_out) {
+                if !gpus
+                    .iter()
+                    .any(|g| g.name.eq_ignore_ascii_case(&mac_gpu.name))
+                {
+                    gpus.push(mac_gpu);
+                }
+            }
+        }
+    }
+
     let nvidia_driver_version = gpus
         .iter()
         .find(|g| g.vendor == "NVIDIA")
@@ -951,9 +1036,24 @@ mod tests {
             PlatformTarget::from_os_arch("linux", "x86_64"),
             PlatformTarget::LinuxX64
         );
+        assert_eq!(
+            PlatformTarget::from_os_arch("macos", "x86_64"),
+            PlatformTarget::MacosX64
+        );
+        assert!(PlatformTarget::MacosX64.is_supported());
         assert!(!PlatformTarget::from_os_arch("macos", "aarch64").is_supported());
         assert_eq!(PlatformTarget::WindowsX64.executable_name(), "llama-server.exe");
         assert_eq!(PlatformTarget::LinuxX64.executable_name(), "llama-server");
+        assert_eq!(PlatformTarget::MacosX64.executable_name(), "llama-server");
+
+        let mac_gpus = parse_macos_gpu_json(
+            r#"{"SPDisplaysDataType":[{"sppci_model":"AMD Radeon Pro 5500M","spdisplays_vram":"8 GB"},{"sppci_model":"Intel UHD Graphics 630","spdisplays_vram_shared":"1536 MB"}]}"#,
+        );
+        assert_eq!(mac_gpus.len(), 2);
+        assert_eq!(mac_gpus[0].dedicated_vram_mb, Some(8192));
+        assert!(!mac_gpus[0].is_integrated_or_unified);
+        assert_eq!(mac_gpus[1].dedicated_vram_mb, None);
+        assert!(mac_gpus[1].is_integrated_or_unified);
     }
 
     #[test]

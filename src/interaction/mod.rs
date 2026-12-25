@@ -866,7 +866,8 @@ impl InteractionBackend for Win32InteractionBackend {
                     .await
                     .map_err(|e| AppError::Interaction(e.to_string()))??;
                 if *paste_immediately {
-                    let keys = vec!["Ctrl".to_string(), "V".to_string()];
+                    let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+                    let keys = vec![mod_key.to_string(), "V".to_string()];
                     input_win32::send_hotkey(&keys, cancel).await?;
                 }
                 Ok(ActionExecutionReport {
@@ -1192,9 +1193,26 @@ impl InteractionBackend for Win32InteractionBackend {
                 let exe = executable.clone();
                 let a = args.clone();
                 tokio::task::spawn_blocking(move || {
-                    Command::new(&exe).args(&a).spawn().map_err(|e| {
-                        AppError::Interaction(format!("Failed to launch '{}': {}", exe, e))
-                    })
+                    #[cfg(target_os = "macos")]
+                    {
+                        if Command::new(&exe).args(&a).spawn().is_ok() {
+                            return Ok(());
+                        }
+                        let mut cmd = Command::new("/usr/bin/open");
+                        cmd.args(["-a", &exe]);
+                        if !a.is_empty() {
+                            cmd.arg("--args").args(&a);
+                        }
+                        cmd.spawn().map(|_| ()).map_err(|e| {
+                            AppError::Interaction(format!("Failed to launch '{}': {}", exe, e))
+                        })
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Command::new(&exe).args(&a).spawn().map(|_| ()).map_err(|e| {
+                            AppError::Interaction(format!("Failed to launch '{}': {}", exe, e))
+                        })
+                    }
                 })
                 .await
                 .map_err(|e| AppError::Interaction(e.to_string()))??;

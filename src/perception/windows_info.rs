@@ -262,7 +262,86 @@ pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
     Ok(Vec::new())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Parses tab-separated macOS System Events window output (`pid\tapp\ttitle\tx\ty\tw\th\tfront`).
+pub fn parse_macos_window_lines(output: &str) -> Vec<WindowInfo> {
+    let mut windows = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let pid: u32 = cols[0].trim().parse().unwrap_or(0);
+        let process_name = cols[1].trim().to_string();
+        let title = cols[2].trim().to_string();
+        if title.is_empty() && process_name.is_empty() {
+            continue;
+        }
+        let x: i32 = cols[3].trim().parse().unwrap_or(0);
+        let y: i32 = cols[4].trim().parse().unwrap_or(0);
+        let width: i32 = cols[5].trim().parse().unwrap_or(0);
+        let height: i32 = cols[6].trim().parse().unwrap_or(0);
+        let is_foreground = cols[7].trim().eq_ignore_ascii_case("true");
+        let idx = windows.len() as isize + 1;
+        windows.push(WindowInfo {
+            hwnd: ((pid as isize) << 16) | idx,
+            title: if title.is_empty() {
+                process_name.clone()
+            } else {
+                title
+            },
+            class_name: "macOSWindow".into(),
+            process_id: pid,
+            process_name,
+            x,
+            y,
+            width: width.max(0),
+            height: height.max(0),
+            is_foreground,
+            is_minimized: false,
+        });
+    }
+    windows
+}
+
+#[cfg(target_os = "macos")]
+fn escape_applescript_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
+    let script = r#"
+tell application "System Events"
+    set outText to ""
+    set frontApp to name of first application process whose frontmost is true
+    repeat with p in (application processes whose background only is false)
+        set pName to name of p
+        set pId to unix id of p
+        set isFront to (pName is frontApp)
+        try
+            repeat with w in windows of p
+                set wTitle to name of w
+                set wPos to position of w
+                set wSize to size of w
+                set outText to outText & pId & tab & pName & tab & wTitle & tab & (item 1 of wPos) & tab & (item 2 of wPos) & tab & (item 1 of wSize) & tab & (item 2 of wSize) & tab & isFront & linefeed
+            end repeat
+        end try
+    end repeat
+    return outText
+end tell
+"#;
+    if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+    {
+        if out.status.success() {
+            return Ok(parse_macos_window_lines(&String::from_utf8_lossy(&out.stdout)));
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
     Ok(Vec::new())
 }
@@ -324,7 +403,40 @@ pub fn get_foreground_window() -> Option<WindowInfo> {
             is_minimized: false,
         })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(wins) = list_visible_windows() {
+            if let Some(fg) = wins.into_iter().find(|w| w.is_foreground) {
+                return Some(fg);
+            }
+        }
+        let script = r#"tell application "System Events" to get name of first application process whose frontmost is true"#;
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let app = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if app.is_empty() {
+            return None;
+        }
+        Some(WindowInfo {
+            hwnd: 1,
+            title: app.clone(),
+            class_name: "macOSWindow".into(),
+            process_id: 0,
+            process_name: app,
+            x: 0,
+            y: 25,
+            width: 1440,
+            height: 875,
+            is_foreground: true,
+            is_minimized: false,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -441,7 +553,73 @@ pub fn focus_window(
     Ok(target)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn focus_window(
+    hwnd: Option<isize>,
+    title_contains: Option<&str>,
+    process_name: Option<&str>,
+) -> AppResult<WindowInfo> {
+    let windows = list_visible_windows()?;
+    let target = if let Some(h) = hwnd {
+        windows.into_iter().find(|w| w.hwnd == h)
+    } else {
+        let title_q = title_contains.map(|s| s.to_ascii_lowercase());
+        let proc_q = process_name.map(|s| s.to_ascii_lowercase());
+        windows.into_iter().find(|w| {
+            let title_ok = title_q
+                .as_ref()
+                .map(|q| w.title.to_ascii_lowercase().contains(q))
+                .unwrap_or(true);
+            let proc_ok = proc_q
+                .as_ref()
+                .map(|q| w.process_name.to_ascii_lowercase().contains(q))
+                .unwrap_or(true);
+            (title_q.is_some() || proc_q.is_some()) && title_ok && proc_ok
+        })
+    };
+
+    let (app_name, result_win) = if let Some(w) = target {
+        (w.process_name.clone(), w)
+    } else if let Some(p) = process_name.or(title_contains) {
+        (
+            p.to_string(),
+            WindowInfo {
+                hwnd: 1,
+                title: p.to_string(),
+                class_name: "macOSWindow".into(),
+                process_id: 0,
+                process_name: p.to_string(),
+                x: 0,
+                y: 25,
+                width: 1440,
+                height: 875,
+                is_foreground: true,
+                is_minimized: false,
+            },
+        )
+    } else {
+        return Err(AppError::Interaction(format!(
+            "Could not find macOS window matching hwnd={:?}, title={:?}, process={:?}",
+            hwnd, title_contains, process_name
+        )));
+    };
+
+    let script = format!("tell application \"{}\" to activate", escape_applescript_str(&app_name));
+    let ok = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return Err(AppError::Interaction(format!(
+            "Failed focusing macOS application '{}' via osascript",
+            app_name
+        )));
+    }
+    Ok(result_win)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn focus_window(
     _hwnd: Option<isize>,
     _title_contains: Option<&str>,
@@ -624,7 +802,63 @@ pub fn perform_window_action(
     Ok(target)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn perform_window_action(
+    operation: WindowOperation,
+    hwnd: Option<isize>,
+    title_contains: Option<&str>,
+    process_name: Option<&str>,
+) -> AppResult<WindowInfo> {
+    let target = if hwnd.is_none() && title_contains.is_none() && process_name.is_none() {
+        get_foreground_window().ok_or_else(|| {
+            AppError::Interaction("No active foreground macOS window detected".into())
+        })?
+    } else {
+        focus_window(hwnd, title_contains, process_name)?
+    };
+
+    let app_esc = escape_applescript_str(&target.process_name);
+    let mons = crate::perception::capture::list_monitors().unwrap_or_default();
+    let mon = mons.iter().find(|m| m.is_primary).or_else(|| mons.first());
+    let (mx, my, mw, mh) = mon
+        .map(|m| (m.work_x, m.work_y, m.work_width as i32, m.work_height as i32))
+        .unwrap_or((0, 25, 1440, 875));
+    let half = (mw / 2).max(200);
+
+    let script = match operation {
+        WindowOperation::Maximize => format!(
+            "tell application \"System Events\" to tell process \"{}\" to set {{position of window 1, size of window 1}} to {{{{{}, {}}}, {{{}, {}}}}}",
+            app_esc, mx, my, mw, mh
+        ),
+        WindowOperation::Restore => format!(
+            "tell application \"System Events\" to tell process \"{}\" to set {{position of window 1, size of window 1}} to {{{{{}, {}}}, {{{}, {}}}}}",
+            app_esc, mx + 80, my + 50, (mw - 160).max(600), (mh - 120).max(400)
+        ),
+        WindowOperation::Minimize => format!(
+            "tell application \"System Events\" to tell process \"{}\" to keystroke \"m\" using command down",
+            app_esc
+        ),
+        WindowOperation::SnapLeft => format!(
+            "tell application \"System Events\" to tell process \"{}\" to set {{position of window 1, size of window 1}} to {{{{{}, {}}}, {{{}, {}}}}}",
+            app_esc, mx, my, half, mh
+        ),
+        WindowOperation::SnapRight => format!(
+            "tell application \"System Events\" to tell process \"{}\" to set {{position of window 1, size of window 1}} to {{{{{}, {}}}, {{{}, {}}}}}",
+            app_esc, mx + half, my, mw - half, mh
+        ),
+        WindowOperation::Close => format!(
+            "tell application \"System Events\" to tell process \"{}\" to keystroke \"w\" using command down",
+            app_esc
+        ),
+    };
+
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .status();
+    Ok(target)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn perform_window_action(
     _operation: WindowOperation,
     _hwnd: Option<isize>,
@@ -639,6 +873,18 @@ pub fn perform_window_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_macos_osascript_window_lines() {
+        let sample = "412\tSafari\tOpen Skydive — GitHub\t0\t25\t1440\t875\ttrue\n509\tTerminal\tzsh\t100\t120\t800\t500\tfalse\n";
+        let wins = parse_macos_window_lines(sample);
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].process_name, "Safari");
+        assert!(wins[0].is_foreground);
+        assert_eq!((wins[0].width, wins[0].height), (1440, 875));
+        assert_eq!(wins[1].process_name, "Terminal");
+        assert!(!wins[1].is_foreground);
+    }
 
     #[test]
     fn parses_linux_wmctrl_window_list() {

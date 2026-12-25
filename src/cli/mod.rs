@@ -3949,7 +3949,7 @@ pub fn evaluate_doctor_health(
     (issues.is_empty(), issues)
 }
 
-/// Resolves Open Skydive's shared app data directory (matching Tauri 2's `app_data_dir()`).
+/// Resolves Open Skydive's shared app data directory across Windows, macOS, and Linux.
 pub fn default_app_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -3957,7 +3957,18 @@ pub fn default_app_data_dir() -> PathBuf {
             return PathBuf::from(appdata).join("org.openskydive.desktop");
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("org.openskydive.desktop");
+            }
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
@@ -3975,7 +3986,7 @@ pub fn default_app_data_dir() -> PathBuf {
 }
 
 /// Checks if any binary name in `candidates` exists on the current `PATH`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn find_first_on_path(candidates: &[&str]) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -4154,7 +4165,77 @@ pub fn probe_platform_tools() -> Vec<PlatformToolStatus> {
             },
         ]
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let has_screencapture = std::path::Path::new("/usr/sbin/screencapture").is_file()
+            || find_first_on_path(&["screencapture"]).is_some();
+        let has_osascript = std::path::Path::new("/usr/bin/osascript").is_file()
+            || find_first_on_path(&["osascript"]).is_some();
+        let has_pbcopy = std::path::Path::new("/usr/bin/pbcopy").is_file()
+            || find_first_on_path(&["pbcopy"]).is_some();
+        let has_security = std::path::Path::new("/usr/bin/security").is_file()
+            || find_first_on_path(&["security"]).is_some();
+        let cliclick = find_first_on_path(&["cliclick"]);
+        let tesseract = find_first_on_path(&["tesseract"]);
+
+        vec![
+            PlatformToolStatus {
+                name: "macOS screencapture".into(),
+                role: "Screen Capture".into(),
+                available: has_screencapture,
+                install_hint: Some("Grant Screen Recording permission in System Settings -> Privacy & Security".into()),
+            },
+            PlatformToolStatus {
+                name: "system_profiler (SPDisplaysDataType)".into(),
+                role: "Multi-Monitor".into(),
+                available: true,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: if cliclick.is_some() {
+                    "cliclick + CoreGraphics/osascript".into()
+                } else {
+                    "CoreGraphics JXA + osascript".into()
+                },
+                role: "Desktop Input".into(),
+                available: has_osascript || cliclick.is_some(),
+                install_hint: if cliclick.is_none() {
+                    Some("Grant Accessibility permission; optional faster mouse helper: brew install cliclick".into())
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: "osascript (System Events)".into(),
+                role: "Window Control".into(),
+                available: has_osascript,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "pbcopy / pbpaste".into(),
+                role: "Clipboard".into(),
+                available: has_pbcopy,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: tesseract.clone().unwrap_or_else(|| "tesseract (optional)".into()),
+                role: "Local OCR".into(),
+                available: tesseract.is_some(),
+                install_hint: if tesseract.is_none() {
+                    Some("Optional local OCR: brew install tesseract".into())
+                } else {
+                    None
+                },
+            },
+            PlatformToolStatus {
+                name: "macOS Keychain (/usr/bin/security)".into(),
+                role: "Secret Storage".into(),
+                available: has_security,
+                install_hint: None,
+            },
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }

@@ -288,13 +288,13 @@ pub fn select_llama_release_asset(
     target: &PlatformTarget,
     backend: LocalBackend,
 ) -> Option<ReleaseAssetInfo> {
-    let is_archive = |name: &str| {
+    let is_archive = |name: &str, allow_macos: bool| {
         let l = name.to_ascii_lowercase();
         (l.ends_with(".zip") || l.ends_with(".tar.gz") || l.ends_with(".tgz"))
             && !l.contains("cudart-")
             && !l.contains("xcframework")
             && !l.contains("android")
-            && !l.contains("macos")
+            && (allow_macos || !l.contains("macos"))
             && !l.contains("arm64")
             && !l.contains("aarch64")
     };
@@ -305,7 +305,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l) && l.contains("win") && l.contains("x64")
+                    is_archive(&l, false) && l.contains("win") && l.contains("x64")
                 })
                 .collect();
 
@@ -334,7 +334,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
+                    is_archive(&l, false) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
                 })
                 .collect();
 
@@ -356,6 +356,17 @@ pub fn select_llama_release_asset(
                         })
                     }),
             }
+        }
+        PlatformTarget::MacosX64 => {
+            assets
+                .iter()
+                .find(|a| {
+                    let l = a.name.to_ascii_lowercase();
+                    is_archive(&l, true)
+                        && (l.contains("macos") || l.contains("darwin"))
+                        && (l.contains("x64") || l.contains("x86_64"))
+                })
+                .cloned()
         }
         PlatformTarget::Unsupported { .. } => None,
     }
@@ -1332,6 +1343,18 @@ mod tests {
                 size: Some(80),
                 digest: None,
             },
+            ReleaseAssetInfo {
+                name: "llama-b5120-bin-macos-arm64.zip".into(),
+                browser_download_url: "https://example.com/macos-arm64.zip".into(),
+                size: Some(110),
+                digest: None,
+            },
+            ReleaseAssetInfo {
+                name: "llama-b5120-bin-macos-x64.zip".into(),
+                browser_download_url: "https://example.com/macos-x64.zip".into(),
+                size: Some(115),
+                digest: None,
+            },
         ];
 
         assert_eq!(
@@ -1363,6 +1386,12 @@ mod tests {
                 .unwrap()
                 .name,
             "llama-b5120-bin-ubuntu-x64.tar.gz"
+        );
+        assert_eq!(
+            select_llama_release_asset(&assets, &PlatformTarget::MacosX64, LocalBackend::Cpu)
+                .unwrap()
+                .name,
+            "llama-b5120-bin-macos-x64.zip"
         );
     }
 

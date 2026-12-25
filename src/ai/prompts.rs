@@ -51,9 +51,28 @@ Respond strictly with a single valid JSON object matching this schema:
 }
 All coordinates x, y must be in the coordinate space specified in the observation metadata (image pixels of the attached screenshot, or physical desktop coordinates when no image is attached)."#;
 
-/// Builds an OS-aware system prompt tailored for the target desktop platform (`"windows"` or `"linux"`).
+/// Builds an OS-aware system prompt tailored for the target desktop platform (`"windows"`, `"linux"`, or `"macos"`).
 pub fn build_agent_system_prompt_for_os(os: &str) -> String {
-    if os.eq_ignore_ascii_case("linux") {
+    if os.eq_ignore_ascii_case("macos") {
+        let mut prompt = AGENT_SYSTEM_PROMPT
+            .replace(
+                "operating on Windows 10/11.",
+                "operating on macOS (Intel x86_64).",
+            )
+            .replace("Read current Windows clipboard text", "Read current macOS clipboard text")
+            .replace("C:\\\\Users\\\\Me\\\\Documents\\\\README.md", "/Users/me/Documents/README.md")
+            .replace("C:\\\\Users\\\\Me\\\\Documents", "/Users/me/Documents")
+            .replace("C:\\\\Users\\\\Me\\\\Projects", "/Users/me/Projects")
+            .replace("C:\\\\Users\\\\Me\\\\Downloads", "/Users/me/Downloads")
+            .replace("chrome.exe", "Safari")
+            .replace("notepad.exe", "TextEdit")
+            .replace("Open Notepad", "Open TextEdit")
+            .replace("\"keys\": [\"Ctrl\", \"L\"]", "\"keys\": [\"Cmd\", \"L\"]");
+        prompt.push_str(
+            "\nMACOS PLATFORM NOTES:\n- Prefer visual coordinates (screenshot + OCR lines) when UI Automation trees are empty on macOS.\n- Use `Cmd` (Command) shortcuts on macOS (Cmd+C, Cmd+V, Cmd+L, Cmd+Q, Cmd+Tab, Cmd+Space for Spotlight).\n- Use `open_url` (powered by macOS `open`) for web pages and `launch_app` with macOS app names (e.g. \"Safari\", \"TextEdit\", \"Terminal\").\n",
+        );
+        prompt
+    } else if os.eq_ignore_ascii_case("linux") {
         let mut prompt = AGENT_SYSTEM_PROMPT
             .replace(
                 "operating on Windows 10/11.",
@@ -145,5 +164,12 @@ mod tests {
         assert!(linux.contains("/home/user/Documents"));
         assert!(linux.contains("xdg-open"));
         assert!(!linux.contains("notepad.exe"));
+
+        let mac = build_agent_system_prompt_for_os("macos");
+        assert!(mac.contains("macOS (Intel x86_64)"));
+        assert!(mac.contains("/Users/me/Documents"));
+        assert!(mac.contains("Cmd"));
+        assert!(mac.contains("TextEdit"));
+        assert!(!mac.contains("notepad.exe"));
     }
 }

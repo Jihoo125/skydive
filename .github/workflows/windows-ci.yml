@@ -1,4 +1,4 @@
-name: Pure-Rust Windows & Linux CI & Release
+name: Pure-Rust Windows, Linux & Intel macOS CI & Release
 
 on:
   push:
@@ -58,7 +58,6 @@ jobs:
           .\target\release\open-skydive-setup.exe --pack --payload-dir stage-win --set-version $ver --out $setupOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # End-to-end self-extracting installer verification (verify -> silent install -> check-install -> uninstall)
           & $setupOut --verify
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $smokeDir = Join-Path $env:RUNNER_TEMP "skydive-setup-smoke"
@@ -139,7 +138,6 @@ jobs:
           ./target/release/open-skydive-setup --pack --payload-dir stage-linux --set-version "${VER}" --out "${SETUP_BIN}"
           chmod +x "${SETUP_BIN}"
 
-          # End-to-end self-extracting installer verification
           "${SETUP_BIN}" --verify
           SMOKE_DIR="$(mktemp -d)"
           "${SETUP_BIN}" --install --silent --no-os-register --no-path --dir "${SMOKE_DIR}"
@@ -159,9 +157,80 @@ jobs:
           path: release-linux/*
           if-no-files-found: error
 
+  macos-intel:
+    name: Intel macOS x64 Test & Build (x86_64-apple-darwin)
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (Intel macOS x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Rust unit & mocked integration tests (Intel macOS)
+        run: cargo test --workspace --target x86_64-apple-darwin
+
+      - name: Build Intel macOS x64 Pure-Rust GUI, CLI & Custom Installer
+        run: cargo build --release --bins --target x86_64-apple-darwin
+
+      - name: Verify Mach-O x86_64 architecture & smoke test CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/x86_64-apple-darwin/release"
+          file "${BIN_DIR}/open-skydive"
+          file "${BIN_DIR}/skydive"
+          file "${BIN_DIR}/open-skydive-setup"
+          file "${BIN_DIR}/open-skydive" | grep -q "x86_64"
+          "${BIN_DIR}/skydive" --version
+          "${BIN_DIR}/skydive" doctor
+          "${BIN_DIR}/skydive" release-notify --dry-run > /dev/null
+
+      - name: Pack & verify Pure-Rust Intel macOS Custom Installer, .app bundle & standalone binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/x86_64-apple-darwin/release"
+          mkdir -p stage-macos release-macos
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+
+          cp "${BIN_DIR}/open-skydive" stage-macos/open-skydive
+          cp "${BIN_DIR}/skydive" stage-macos/skydive
+          cp icons/128x128.png stage-macos/open-skydive.png
+          cp LICENSE stage-macos/LICENSE
+
+          SETUP_BIN="release-macos/open-skydive-${VER}-macos-x64-setup"
+          "${BIN_DIR}/open-skydive-setup" --pack --payload-dir stage-macos --set-version "${VER}" --out "${SETUP_BIN}"
+          chmod +x "${SETUP_BIN}"
+
+          "${SETUP_BIN}" --verify
+          SMOKE_DIR="$(mktemp -d)"
+          "${SETUP_BIN}" --install --silent --no-os-register --no-path --dir "${SMOKE_DIR}"
+          "${SETUP_BIN}" --check-install --dir "${SMOKE_DIR}"
+          "${SETUP_BIN}" --uninstall --silent --no-os-register --dir "${SMOKE_DIR}"
+          rm -rf "${SMOKE_DIR}"
+
+          cp "${BIN_DIR}/open-skydive" "release-macos/open-skydive-${VER}-macos-x64"
+          cp "${BIN_DIR}/skydive" "release-macos/skydive-${VER}-macos-x64"
+          bash packaging/macos/build-app.sh "${VER}" release-macos "${BIN_DIR}"
+          ls -lh release-macos/
+
+      - name: Upload Intel macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-skydive-macos-intel
+          path: release-macos/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish Cross-Platform GitHub Release
-    needs: [windows-x64, linux-x64]
+    needs: [windows-x64, linux-x64, macos-intel]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -181,6 +250,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: open-skydive-linux-x64
+          path: release-assets
+
+      - name: Download Intel macOS Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: open-skydive-macos-intel
           path: release-assets
 
       - name: Generate combined SHA256SUMS.txt

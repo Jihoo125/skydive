@@ -454,7 +454,131 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     }])
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Parses `system_profiler SPDisplaysDataType -json` output into `MonitorInfo` entries on macOS.
+pub fn parse_macos_displays_json(raw_json: &str) -> Vec<MonitorInfo> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(gpus) = val.get("SPDisplaysDataType").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let dim_re = regex::Regex::new(r"(\d+)\s*x\s*(\d+)").expect("valid macos dim regex");
+    let mut monitors = Vec::new();
+    let mut cursor_x = 0i32;
+
+    for gpu in gpus {
+        let Some(ndrvs) = gpu.get("spdisplays_ndrvs").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for disp in ndrvs {
+            let name_raw = disp
+                .get("_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Display");
+            let is_primary = disp
+                .get("spdisplays_main")
+                .and_then(|v| v.as_str())
+                .map(|s| s.eq_ignore_ascii_case("spdisplays_yes"))
+                .unwrap_or(false);
+            let pixels_str = disp
+                .get("_spdisplays_pixels")
+                .or_else(|| disp.get("spdisplays_resolution"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let res_str = disp
+                .get("_spdisplays_resolution")
+                .or_else(|| disp.get("spdisplays_resolution"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(pixels_str);
+
+            let (phys_w, phys_h) = dim_re
+                .captures(pixels_str)
+                .map(|c| {
+                    (
+                        c[1].parse::<u32>().unwrap_or(1440),
+                        c[2].parse::<u32>().unwrap_or(900),
+                    )
+                })
+                .unwrap_or((1440, 900));
+            let (log_w, log_h) = dim_re
+                .captures(res_str)
+                .map(|c| {
+                    (
+                        c[1].parse::<u32>().unwrap_or(phys_w),
+                        c[2].parse::<u32>().unwrap_or(phys_h),
+                    )
+                })
+                .unwrap_or((phys_w, phys_h));
+
+            let is_retina = res_str.to_ascii_lowercase().contains("retina")
+                || pixels_str.to_ascii_lowercase().contains("retina");
+            let (w, h, scale) = if phys_w > log_w && log_w > 0 {
+                (log_w, log_h, (phys_w as f64 / log_w as f64).clamp(1.0, 3.0))
+            } else if is_retina && phys_w >= 2048 {
+                (phys_w / 2, phys_h / 2, 2.0)
+            } else {
+                (phys_w.max(320), phys_h.max(240), 1.0)
+            };
+
+            let idx = monitors.len() + 1;
+            let x = if is_primary { 0 } else { cursor_x };
+            monitors.push(MonitorInfo {
+                id: format!("monitor-{}", idx),
+                name: if is_primary {
+                    format!("Display {} (Primary) [{}]", idx, name_raw)
+                } else {
+                    format!("Display {} [{}]", idx, name_raw)
+                },
+                x,
+                y: 0,
+                width: w,
+                height: h,
+                work_x: x,
+                work_y: 25,
+                work_width: w,
+                work_height: h.saturating_sub(25).max(200),
+                scale_factor: scale,
+                is_primary,
+            });
+            cursor_x = cursor_x.saturating_add(w as i32);
+        }
+    }
+    if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+        monitors[0].is_primary = true;
+    }
+    monitors
+}
+
+#[cfg(target_os = "macos")]
+pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
+    if let Ok(out) = std::process::Command::new("/usr/sbin/system_profiler")
+        .args(["SPDisplaysDataType", "-json"])
+        .output()
+    {
+        if out.status.success() {
+            let parsed = parse_macos_displays_json(&String::from_utf8_lossy(&out.stdout));
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+    Ok(vec![MonitorInfo {
+        id: "monitor-1".into(),
+        name: "Primary Display [macOS]".into(),
+        x: 0,
+        y: 0,
+        width: 1440,
+        height: 900,
+        work_x: 0,
+        work_y: 25,
+        work_width: 1440,
+        work_height: 875,
+        scale_factor: 1.0,
+        is_primary: true,
+    }])
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(vec![MonitorInfo {
         id: "monitor-1".into(),
@@ -572,9 +696,9 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
     }
 }
 
-/// Creates a private (`0700`) per-user temporary file path on Linux so transient desktop
-/// screenshots and OCR buffers are never placed in world-readable `/tmp`.
-#[cfg(target_os = "linux")]
+/// Creates a private (`0700`) per-user temporary file path on Unix (Linux & macOS) so transient
+/// desktop screenshots and OCR buffers are never placed in world-readable `/tmp`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn private_linux_temp_file(prefix: &str, ext: &str) -> AppResult<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -711,7 +835,66 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
     Ok(img.to_rgba8().into_raw())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
+    use std::process::Command;
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Perception(
+            "Capture region width and height must be > 0".into(),
+        ));
+    }
+
+    let tmp_path = private_linux_temp_file("cap", "png")?;
+    let tmp_str = tmp_path.to_string_lossy().to_string();
+    let rect_arg = format!("{},{},{},{}", x, y, width, height);
+
+    let mut captured_full = false;
+    let mut ok = Command::new("/usr/sbin/screencapture")
+        .args(["-x", "-t", "png", "-R", &rect_arg, &tmp_str])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        && tmp_path.is_file();
+
+    if !ok {
+        ok = Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-t", "png", &tmp_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+            && tmp_path.is_file();
+        captured_full = ok;
+    }
+
+    if !ok {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::Perception(
+            "macOS screen capture failed. Grant Screen Recording permission to Open Skydive in System Settings -> Privacy & Security -> Screen Recording.".into(),
+        ));
+    }
+
+    let img_res = image::open(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut img = img_res.map_err(|e| {
+        AppError::Perception(format!("Failed decoding macOS screenshot PNG: {}", e))
+    })?;
+
+    if captured_full {
+        let cx = (x.max(0) as u32).min(img.width().saturating_sub(1));
+        let cy = (y.max(0) as u32).min(img.height().saturating_sub(1));
+        let cw = width.min(img.width().saturating_sub(cx)).max(1);
+        let ch = height.min(img.height().saturating_sub(cy)).max(1);
+        img = img.crop_imm(cx, cy, cw, ch);
+    }
+
+    if img.width() != width || img.height() != height {
+        img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
+    }
+    Ok(img.to_rgba8().into_raw())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn capture_desktop_region_rgba(_x: i32, _y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
     Ok(vec![24u8; (width as usize) * (height as usize) * 4])
 }
@@ -876,5 +1059,34 @@ HDMI-A-1 \"LG Electronics\"
         assert!((mons[0].scale_factor - 1.5).abs() < 0.01);
         assert!(!mons[1].is_primary);
         assert_eq!((mons[1].width, mons[1].height, mons[1].x, mons[1].y), (1920, 1080, 2560, 0));
+    }
+
+    #[test]
+    fn parses_macos_system_profiler_displays_json() {
+        let sample = r#"{
+            "SPDisplaysDataType": [
+                {
+                    "_name": "AMD Radeon Pro 5500M",
+                    "spdisplays_ndrvs": [
+                        {
+                            "_name": "Color LCD",
+                            "spdisplays_main": "spdisplays_yes",
+                            "_spdisplays_pixels": "3072 x 1920",
+                            "_spdisplays_resolution": "1536 x 960 Retina"
+                        },
+                        {
+                            "_name": "DELL U2720Q",
+                            "spdisplays_resolution": "2560 x 1440"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let mons = parse_macos_displays_json(sample);
+        assert_eq!(mons.len(), 2);
+        assert!(mons[0].is_primary);
+        assert_eq!((mons[0].width, mons[0].height), (1536, 960));
+        assert!((mons[0].scale_factor - 2.0).abs() < 0.05);
+        assert_eq!((mons[1].x, mons[1].width, mons[1].height), (1536, 2560, 1440));
     }
 }

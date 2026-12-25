@@ -7,6 +7,46 @@ pub struct RunningAppProcess {
     pub name: String,
 }
 
+/// Renders a macOS `Info.plist` for the `Open Skydive.app` Spotlight/Launchpad bundle.
+pub fn render_macos_info_plist(version: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Open Skydive</string>
+  <key>CFBundleExecutable</key>
+  <string>open-skydive</string>
+  <key>CFBundleIdentifier</key>
+  <string>org.openskydive.desktop</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Open Skydive</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{}</string>
+  <key>CFBundleVersion</key>
+  <string>{}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>Open Skydive captures your screen only while you instruct the desktop agent to observe your workspace.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Open Skydive uses System Events to focus windows and send approved keyboard or mouse actions.</string>
+</dict>
+</plist>
+"#,
+        version, version
+    )
+}
+
 /// Renders an XDG `.desktop` launcher entry for Linux desktops.
 pub fn render_linux_desktop_entry(exec_path: &Path, icon_name: &str) -> String {
     format!(
@@ -107,7 +147,31 @@ pub fn detect_running_app_processes() -> Vec<RunningAppProcess> {
         }
         out
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut out = Vec::new();
+        for name in ["open-skydive", "skydive"] {
+            if let Ok(o) = std::process::Command::new("/usr/bin/pgrep")
+                .args(["-x", name])
+                .output()
+            {
+                if o.status.success() {
+                    for line in String::from_utf8_lossy(&o.stdout).lines() {
+                        if let Ok(pid) = line.trim().parse::<u32>() {
+                            if pid != self_pid {
+                                out.push(RunningAppProcess {
+                                    pid,
+                                    name: name.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = self_pid;
         Vec::new()
@@ -136,7 +200,7 @@ pub fn terminate_running_app_processes(procs: &[RunningAppProcess]) -> usize {
             std::thread::sleep(std::time::Duration::from_millis(350));
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         for p in procs {
             if std::process::Command::new("kill")
@@ -152,7 +216,7 @@ pub fn terminate_running_app_processes(procs: &[RunningAppProcess]) -> usize {
             std::thread::sleep(std::time::Duration::from_millis(350));
         }
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = procs;
     }
@@ -336,7 +400,37 @@ pub fn create_os_shortcuts(
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        if create_start_menu {
+            if let Ok(home) = std::env::var("HOME") {
+                let app_bundle = PathBuf::from(&home).join("Applications/Open Skydive.app");
+                let macos_dir = app_bundle.join("Contents/MacOS");
+                let res_dir = app_bundle.join("Contents/Resources");
+                std::fs::create_dir_all(&macos_dir)?;
+                std::fs::create_dir_all(&res_dir)?;
+                let plist = render_macos_info_plist(env!("CARGO_PKG_VERSION"));
+                std::fs::write(app_bundle.join("Contents/Info.plist"), plist)?;
+                let launcher = macos_dir.join("open-skydive");
+                let target_bin = install_dir.join("open-skydive");
+                let script = format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", target_bin.display());
+                std::fs::write(&launcher, script)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755));
+                }
+                let icon_src = install_dir.join("open-skydive.png");
+                if icon_src.is_file() {
+                    let _ = std::fs::copy(&icon_src, res_dir.join("open-skydive.png"));
+                }
+                created.push(app_bundle.display().to_string());
+            }
+        }
+        let _ = create_desktop;
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (install_dir, create_start_menu, create_desktop);
     }
@@ -367,6 +461,13 @@ pub fn remove_os_shortcuts() {
             let _ = std::fs::remove_file(
                 home_p.join(".local/share/icons/hicolor/128x128/apps/open-skydive.png"),
             );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let app_bundle = PathBuf::from(home).join("Applications/Open Skydive.app");
+            let _ = std::fs::remove_dir_all(&app_bundle);
         }
     }
 }
@@ -633,6 +734,15 @@ mod tests {
         assert!(entry.contains("Name=Open Skydive"));
         assert!(entry.contains("Exec=\"/home/user/.local/share/open-skydive/open-skydive\""));
         assert!(entry.contains("Icon=open-skydive"));
+    }
+
+    #[test]
+    fn renders_valid_macos_info_plist() {
+        let plist = render_macos_info_plist("0.8.0");
+        assert!(plist.contains("<string>org.openskydive.desktop</string>"));
+        assert!(plist.contains("<string>0.8.0</string>"));
+        assert!(plist.contains("NSScreenCaptureUsageDescription"));
+        assert!(plist.contains("NSAppleEventsUsageDescription"));
     }
 
     #[test]

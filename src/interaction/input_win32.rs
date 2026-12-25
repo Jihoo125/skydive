@@ -183,7 +183,120 @@ pub fn get_cursor_position() -> (i32, i32) {
     (0, 0)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Maps human-readable key names to macOS Carbon/CoreGraphics hardware virtual key codes.
+pub fn to_macos_keycode(key: &str) -> Option<u16> {
+    let k = key.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "enter" | "return" => Some(36),
+        "tab" => Some(48),
+        "space" => Some(49),
+        "backspace" | "back" => Some(51),
+        "esc" | "escape" => Some(53),
+        "delete" | "del" => Some(117),
+        "home" => Some(115),
+        "end" => Some(119),
+        "pageup" | "pgup" => Some(116),
+        "pagedown" | "pgdn" => Some(121),
+        "left" => Some(123),
+        "right" => Some(124),
+        "down" => Some(125),
+        "up" => Some(126),
+        "f1" => Some(122),
+        "f2" => Some(120),
+        "f3" => Some(99),
+        "f4" => Some(118),
+        "f5" => Some(96),
+        "f6" => Some(97),
+        "f7" => Some(98),
+        "f8" => Some(100),
+        "f9" => Some(101),
+        "f10" => Some(109),
+        "f11" => Some(103),
+        "f12" => Some(111),
+        "a" => Some(0),
+        "s" => Some(1),
+        "d" => Some(2),
+        "f" => Some(3),
+        "h" => Some(4),
+        "g" => Some(5),
+        "z" => Some(6),
+        "x" => Some(7),
+        "c" => Some(8),
+        "v" => Some(9),
+        "b" => Some(11),
+        "q" => Some(12),
+        "w" => Some(13),
+        "e" => Some(14),
+        "r" => Some(15),
+        "y" => Some(16),
+        "t" => Some(17),
+        "1" => Some(18),
+        "2" => Some(19),
+        "3" => Some(20),
+        "4" => Some(21),
+        "6" => Some(22),
+        "5" => Some(23),
+        "9" => Some(25),
+        "7" => Some(26),
+        "8" => Some(28),
+        "0" => Some(29),
+        "o" => Some(31),
+        "u" => Some(32),
+        "i" => Some(34),
+        "p" => Some(35),
+        "l" => Some(37),
+        "j" => Some(38),
+        "k" => Some(40),
+        "n" => Some(45),
+        "m" => Some(46),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_jxa(script: &str) -> bool {
+    std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", script])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn escape_macos_as_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(target_os = "macos")]
+pub fn get_cursor_position() -> (i32, i32) {
+    if let Ok(out) = std::process::Command::new("cliclick").arg("p:.").output() {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some((xs, ys)) = txt.trim().split_once(',') {
+                if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                    return (x, y);
+                }
+            }
+        }
+    }
+    let jxa = "ObjC.import('CoreGraphics'); var e=$.CGEventCreate($()); var p=$.CGEventGetLocation(e); Math.round(p.x)+','+Math.round(p.y);";
+    if let Ok(out) = std::process::Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", jxa])
+        .output()
+    {
+        if out.status.success() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if let Some((xs, ys)) = txt.trim().split_once(',') {
+                if let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>()) {
+                    return (x, y);
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn get_cursor_position() -> (i32, i32) {
     (0, 0)
 }
@@ -251,7 +364,30 @@ pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
+    let coord = format!("m:{},{}", x, y);
+    if std::process::Command::new("cliclick")
+        .arg(&coord)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let jxa = format!(
+        "ObjC.import('CoreGraphics'); var e=$.CGEventCreateMouseEvent($(), $.kCGEventMouseMoved, $.CGPointMake({}, {}), $.kCGMouseButtonLeft); $.CGEventPost($.kCGHIDEventTap, e);",
+        x, y
+    );
+    if run_macos_jxa(&jxa) {
+        return Ok(());
+    }
+    Err(AppError::Interaction(
+        "macOS mouse movement failed. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility (or install cliclick).".into(),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn move_mouse_instant(_x: i32, _y: i32) -> AppResult<()> {
     Ok(())
 }
@@ -399,7 +535,61 @@ pub async fn click_mouse(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn click_mouse(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    click_count: u8,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    move_mouse(x, y, smooth, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let count = click_count.clamp(1, 3);
+    let ok = tokio::task::spawn_blocking(move || {
+        let cli_cmd = match (button, count) {
+            (MouseButton::Left, 3) => Some(format!("tc:{},{}", x, y)),
+            (MouseButton::Left, 2) => Some(format!("dc:{},{}", x, y)),
+            (MouseButton::Left, _) => Some(format!("c:{},{}", x, y)),
+            (MouseButton::Right, _) => Some(format!("rc:{},{}", x, y)),
+            (MouseButton::Middle, _) => None,
+        };
+        if let Some(cmd) = cli_cmd {
+            if std::process::Command::new("cliclick")
+                .arg(&cmd)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+
+        let (down_ev, up_ev, btn_ev) = match button {
+            MouseButton::Left => ("kCGEventLeftMouseDown", "kCGEventLeftMouseUp", "kCGMouseButtonLeft"),
+            MouseButton::Right => ("kCGEventRightMouseDown", "kCGEventRightMouseUp", "kCGMouseButtonRight"),
+            MouseButton::Middle => ("kCGEventOtherMouseDown", "kCGEventOtherMouseUp", "kCGMouseButtonCenter"),
+        };
+        let jxa = format!(
+            "ObjC.import('CoreGraphics'); var p=$.CGPointMake({x},{y}); for (var i=1;i<={count};i++) {{ var d=$.CGEventCreateMouseEvent($(), $.{down_ev}, p, $.{btn_ev}); $.CGEventSetIntegerValueField(d, $.kCGMouseEventClickState, i); $.CGEventPost($.kCGHIDEventTap, d); var u=$.CGEventCreateMouseEvent($(), $.{up_ev}, p, $.{btn_ev}); $.CGEventSetIntegerValueField(u, $.kCGMouseEventClickState, i); $.CGEventPost($.kCGHIDEventTap, u); }}"
+        );
+        run_macos_jxa(&jxa)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+
+    if !ok {
+        return Err(AppError::Interaction(
+            "macOS mouse click failed. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn click_mouse(
     _x: i32,
     _y: i32,
@@ -464,7 +654,46 @@ pub async fn drag_mouse(
     move_res
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn drag_mouse(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    button: MouseButton,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    move_mouse(from_x, from_y, smooth, cancel).await?;
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let ok = tokio::task::spawn_blocking(move || {
+        if button == MouseButton::Left
+            && std::process::Command::new("cliclick")
+                .args([&format!("dd:{},{}", from_x, from_y), &format!("du:{},{}", to_x, to_y)])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        let jxa = format!(
+            "ObjC.import('CoreGraphics'); var p1=$.CGPointMake({from_x},{from_y}); var p2=$.CGPointMake({to_x},{to_y}); $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseDown, p1, $.kCGMouseButtonLeft)); $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseDragged, p2, $.kCGMouseButtonLeft)); $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseUp, p2, $.kCGMouseButtonLeft));"
+        );
+        run_macos_jxa(&jxa)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "macOS drag action failed (grant Accessibility permission).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn drag_mouse(
     _from_x: i32,
     _from_y: i32,
@@ -529,7 +758,35 @@ pub async fn scroll_mouse(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn scroll_mouse(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_x: i32,
+    delta_y: i32,
+    smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if let (Some(px), Some(py)) = (x, y) {
+        move_mouse(px, py, smooth, cancel).await?;
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let dy = (delta_y / 40).clamp(-20, 20);
+    let dx = (delta_x / 40).clamp(-20, 20);
+    let _ = tokio::task::spawn_blocking(move || {
+        let jxa = format!(
+            "ObjC.import('CoreGraphics'); var e=$.CGEventCreateScrollWheelEvent($(), $.kCGScrollEventUnitLine, 2, {}, {}); $.CGEventPost($.kCGHIDEventTap, e);",
+            dy, dx
+        );
+        run_macos_jxa(&jxa)
+    })
+    .await;
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn scroll_mouse(
     _x: Option<i32>,
     _y: Option<i32>,
@@ -702,7 +959,43 @@ pub async fn type_text(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn type_text(
+    text: &str,
+    press_enter: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let payload = text.to_string();
+    let ok = tokio::task::spawn_blocking(move || {
+        let escaped = escape_macos_as_str(&payload);
+        let script = if press_enter {
+            format!(
+                "tell application \"System Events\" to begin\nkeystroke \"{}\"\nkey code 36\nend",
+                escaped
+            )
+        } else {
+            format!("tell application \"System Events\" to keystroke \"{}\"", escaped)
+        };
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "macOS typing via System Events failed. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn type_text(
     _text: &str,
     _press_enter: bool,
@@ -760,7 +1053,40 @@ pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let _ = parse_virtual_key(key)
+        .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
+    let key_owned = key.to_string();
+    let ok = tokio::task::spawn_blocking(move || {
+        let script = if let Some(kc) = to_macos_keycode(&key_owned) {
+            format!("tell application \"System Events\" to key code {}", kc)
+        } else {
+            format!(
+                "tell application \"System Events\" to keystroke \"{}\"",
+                escape_macos_as_str(&key_owned.to_ascii_lowercase())
+            )
+        };
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "macOS key press failed (grant Accessibility permission).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn press_key(key: &str, _cancel: &CancellationToken) -> AppResult<()> {
     let _ = parse_virtual_key(key)
         .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
@@ -834,7 +1160,64 @@ pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResu
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResult<()> {
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+
+    let mut mods = Vec::new();
+    let mut main_key: Option<String> = None;
+    for k in keys {
+        parse_virtual_key(k)
+            .ok_or_else(|| AppError::InvalidInput(format!("Unsupported hotkey token: '{}'", k)))?;
+        match k.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "win" | "meta" | "super" => mods.push("command down"),
+            "ctrl" | "control" => mods.push("control down"),
+            "alt" | "option" => mods.push("option down"),
+            "shift" => mods.push("shift down"),
+            _ => main_key = Some(k.clone()),
+        }
+    }
+    let target_key = main_key.unwrap_or_else(|| keys.last().cloned().unwrap_or_default());
+    let mod_clause = if mods.is_empty() {
+        String::new()
+    } else {
+        format!(" using {{{}}}", mods.join(", "))
+    };
+    let ok = tokio::task::spawn_blocking(move || {
+        let script = if let Some(kc) = to_macos_keycode(&target_key) {
+            format!(
+                "tell application \"System Events\" to key code {}{}",
+                kc, mod_clause
+            )
+        } else {
+            format!(
+                "tell application \"System Events\" to keystroke \"{}\"{}",
+                escape_macos_as_str(&target_key.to_ascii_lowercase()),
+                mod_clause
+            )
+        };
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", &script])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "macOS hotkey execution failed (grant Accessibility permission).".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub async fn send_hotkey(keys: &[String], _cancel: &CancellationToken) -> AppResult<()> {
     if keys.is_empty() {
         return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
@@ -924,7 +1307,32 @@ pub fn write_clipboard_text(text: &str) -> AppResult<()> {
     ))
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_text(text: &str) -> AppResult<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::Interaction(format!("Failed spawning pbcopy: {}", e)))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|e| AppError::Interaction(format!("Failed piping text to pbcopy: {}", e)))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| AppError::Interaction(format!("Failed waiting for pbcopy: {}", e)))?;
+    if !status.success() {
+        return Err(AppError::Interaction("pbcopy exited with error".into()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn write_clipboard_text(_text: &str) -> AppResult<()> {
     Ok(())
 }
@@ -990,7 +1398,19 @@ pub fn read_clipboard_text() -> AppResult<String> {
     Ok(String::new())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_text() -> AppResult<String> {
+    let out = std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .map_err(|e| AppError::Interaction(format!("Failed running pbpaste: {}", e)))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    } else {
+        Ok(String::new())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn read_clipboard_text() -> AppResult<String> {
     Ok(String::new())
 }
@@ -1062,7 +1482,17 @@ pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     Ok(safe_url)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
+    let safe_url = validate_safe_url(raw_url)?;
+    std::process::Command::new("/usr/bin/open")
+        .arg(&safe_url)
+        .spawn()
+        .map_err(|e| AppError::Interaction(format!("macOS open failed for '{}': {}", safe_url, e)))?;
+    Ok(safe_url)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     validate_safe_url(raw_url)
 }
@@ -1101,7 +1531,13 @@ pub fn is_corner_failsafe_active() -> bool {
     false
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn is_corner_failsafe_active() -> bool {
+    let (cx, cy) = get_cursor_position();
+    cx <= 2 && cy <= 2
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn is_corner_failsafe_active() -> bool {
     false
 }
@@ -1148,5 +1584,17 @@ mod tests {
         assert_eq!(to_x11_keysym("Backspace"), "BackSpace");
         assert_eq!(to_x11_keysym("f12"), "F12");
         assert_eq!(to_x11_keysym("Win"), "Super_L");
+    }
+
+    #[test]
+    fn maps_human_keys_to_macos_virtual_keycodes() {
+        assert_eq!(to_macos_keycode("Enter"), Some(36));
+        assert_eq!(to_macos_keycode("Esc"), Some(53));
+        assert_eq!(to_macos_keycode("Tab"), Some(48));
+        assert_eq!(to_macos_keycode("Backspace"), Some(51));
+        assert_eq!(to_macos_keycode("v"), Some(9));
+        assert_eq!(to_macos_keycode("l"), Some(37));
+        assert_eq!(to_macos_keycode("F12"), Some(111));
+        assert_eq!(to_macos_keycode("unknown_key"), None);
     }
 }
