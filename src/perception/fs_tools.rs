@@ -868,6 +868,97 @@ pub fn safe_find_files(
     }
 }
 
+/// Completes a move/rename into `final_dst`, replacing an existing destination file (already
+/// validated by the caller: regular file, non-symlink, `overwrite=true`) transactionally.
+///
+/// The previous destination is first staged to a unique sibling backup path, never deleted up
+/// front. Only after the real rename succeeds is the backup removed; if the rename fails (for
+/// example EXDEV when moving across filesystems/volumes) the backup is renamed back so the
+/// existing destination survives the failure. `rename_fn` is injected so tests can simulate a
+/// failing move deterministically.
+fn replace_destination_with_backup<F>(
+    canon_src: &Path,
+    final_dst: &Path,
+    rename_fn: F,
+) -> AppResult<String>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    let mut backup_path: Option<PathBuf> = None;
+    if std::fs::symlink_metadata(final_dst).is_ok() {
+        let parent = final_dst.parent().ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "Destination '{}' has no parent directory for overwrite staging",
+                final_dst.display()
+            ))
+        })?;
+        let base_name: String = final_dst
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "target".into())
+            .chars()
+            .take(64)
+            .collect();
+        let backup = parent.join(format!(
+            ".{}.skydive-move-backup-{}",
+            base_name,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::rename(final_dst, &backup).map_err(|e| {
+            AppError::Perception(format!(
+                "Failed to stage existing destination '{}' before overwrite (original left untouched): {}",
+                final_dst.display(),
+                e
+            ))
+        })?;
+        backup_path = Some(backup);
+    }
+
+    match rename_fn(canon_src, final_dst) {
+        Ok(()) => {
+            if let Some(backup) = backup_path {
+                if let Err(e) = std::fs::remove_file(&backup) {
+                    return Ok(format!(
+                        "Moved {} -> {} (warning: could not remove overwrite backup '{}': {})",
+                        canon_src.display(),
+                        final_dst.display(),
+                        backup.display(),
+                        e
+                    ));
+                }
+            }
+            Ok(format!(
+                "Moved {} -> {}",
+                canon_src.display(),
+                final_dst.display()
+            ))
+        }
+        Err(move_err) => {
+            let move_msg = format!(
+                "Failed moving '{}' to '{}': {}",
+                canon_src.display(),
+                final_dst.display(),
+                move_err
+            );
+            match backup_path {
+                Some(backup) => match std::fs::rename(&backup, final_dst) {
+                    Ok(()) => Err(AppError::Perception(format!(
+                        "{}; previous destination was restored from backup",
+                        move_msg
+                    ))),
+                    Err(rollback_err) => Err(AppError::Perception(format!(
+                        "{}; rollback also failed ({}): previous destination is preserved at backup path '{}'",
+                        move_msg,
+                        rollback_err,
+                        backup.display()
+                    ))),
+                },
+                None => Err(AppError::Perception(move_msg)),
+            }
+        }
+    }
+}
+
 /// Safely moves or renames a file or directory strictly within configured `allowed_roots`.
 /// Rejects symlinks, `..` traversal, sensitive paths, moving an allowed root itself, and overwrites unless requested.
 pub fn safe_move_or_rename_path(
@@ -1002,12 +1093,33 @@ pub fn safe_move_or_rename_path(
         return Err(AppError::PermissionDenied(reason));
     }
 
-    if let Ok(meta) = std::fs::symlink_metadata(&final_dst) {
+    let dst_meta = std::fs::symlink_metadata(&final_dst).ok();
+    if let Some(meta) = &dst_meta {
         if meta.file_type().is_symlink() {
             return Err(AppError::PermissionDenied(
                 "Overwriting a symlink destination is blocked.".into(),
             ));
         }
+    }
+
+    // Same-path guard (matching `safe_copy_file`): resolving an existing destination catches
+    // direct self-moves as well as alternative spellings and case-insensitive filesystems,
+    // where the destination canonicalizes to the source. Must run before any overwrite/delete
+    // logic so the source can never be removed out from under itself.
+    let destination_is_source = final_dst == canon_src
+        || dst_meta.as_ref().is_some_and(|meta| {
+            !meta.is_dir()
+                && std::fs::canonicalize(&final_dst)
+                    .map(|canon_dst| canon_dst == canon_src)
+                    .unwrap_or(false)
+        });
+    if destination_is_source {
+        return Err(AppError::InvalidInput(
+            "Source and destination refer to the exact same file".into(),
+        ));
+    }
+
+    if let Some(meta) = &dst_meta {
         if !overwrite {
             return Err(AppError::InvalidInput(format!(
                 "Destination '{}' already exists and overwrite=false.",
@@ -1020,23 +1132,11 @@ pub fn safe_move_or_rename_path(
                 final_dst.display()
             )));
         }
-        std::fs::remove_file(&final_dst)?;
     }
 
-    std::fs::rename(&canon_src, &final_dst).map_err(|e| {
-        AppError::Perception(format!(
-            "Failed moving '{}' to '{}': {}",
-            canon_src.display(),
-            final_dst.display(),
-            e
-        ))
-    })?;
-
-    Ok(format!(
-        "Moved {} -> {}",
-        canon_src.display(),
-        final_dst.display()
-    ))
+    replace_destination_with_backup(&canon_src, &final_dst, |from, to| {
+        std::fs::rename(from, to)
+    })
 }
 
 /// Returns read-only metadata for a file or directory (type, size, modified UTC timestamp,
@@ -2211,6 +2311,131 @@ mod tests {
         )
         .unwrap();
         assert_eq!(std::fs::read_to_string(&dst_pdf).unwrap(), "# Notes");
+    }
+
+    #[test]
+    fn move_or_rename_same_path_preserves_source_even_with_overwrite() {
+        let allowed_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+        let roots = std::slice::from_ref(&allowed_str);
+
+        let report = allowed_dir.path().join("report.txt");
+        std::fs::write(&report, "precious original content").unwrap();
+        let report_s = report.to_string_lossy().to_string();
+
+        // Self-move with overwrite=true used to delete the source before rename failed.
+        for overwrite in [true, false] {
+            let err = safe_move_or_rename_path(&report_s, &report_s, overwrite, roots)
+                .expect_err("moving a file onto itself must be rejected");
+            assert!(
+                format!("{err}").contains("exact same file"),
+                "unexpected error: {err}"
+            );
+            assert!(report.is_file(), "source file must still exist");
+            assert_eq!(
+                std::fs::read_to_string(&report).unwrap(),
+                "precious original content"
+            );
+        }
+
+        // Alternative spelling of the same path (./report.txt) must be caught too.
+        let alt = allowed_dir.path().join(".").join("report.txt");
+        assert!(safe_move_or_rename_path(
+            &alt.to_string_lossy(),
+            &report_s,
+            true,
+            roots
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(&report).unwrap(),
+            "precious original content"
+        );
+
+        // A directory moved onto itself is likewise refused and left intact.
+        let folder = allowed_dir.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("inside.txt"), "inside").unwrap();
+        let folder_s = folder.to_string_lossy().to_string();
+        assert!(safe_move_or_rename_path(&folder_s, &folder_s, true, roots).is_err());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("inside.txt")).unwrap(),
+            "inside"
+        );
+
+        // No stray staging backups were created by the rejected attempts.
+        let leftovers: Vec<String> = std::fs::read_dir(allowed_dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("skydive-move-backup"))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected backup files: {:?}", leftovers);
+    }
+
+    #[test]
+    fn failed_overwrite_move_restores_existing_destination() {
+        let allowed_dir = tempdir().unwrap();
+        let src = allowed_dir.path().join("new.txt");
+        let dst = allowed_dir.path().join("keep.txt");
+        std::fs::write(&src, "fresh content").unwrap();
+        std::fs::write(&dst, "important existing content").unwrap();
+
+        // Simulate a rename failure such as EXDEV on a cross-device/cross-volume move.
+        let err = replace_destination_with_backup(&src, &dst, |_from, _to| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "simulated cross-device rename failure",
+            ))
+        })
+        .expect_err("a failed rename must surface as an error");
+        let msg = format!("{err}");
+        assert!(msg.contains("simulated cross-device rename failure"), "{msg}");
+        assert!(msg.contains("restored"), "{msg}");
+
+        // Existing destination is intact, source untouched, and backup was rolled back.
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            "important existing content"
+        );
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), "fresh content");
+        let leftovers: Vec<String> = std::fs::read_dir(allowed_dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("skydive-move-backup"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup should be renamed back: {:?}", leftovers);
+    }
+
+    #[test]
+    fn successful_overwrite_move_replaces_destination_and_cleans_backup() {
+        let allowed_dir = tempdir().unwrap();
+        let allowed_str = allowed_dir.path().to_string_lossy().to_string();
+        let roots = std::slice::from_ref(&allowed_str);
+        let src = allowed_dir.path().join("source.txt");
+        let dst = allowed_dir.path().join("destination.txt");
+        std::fs::write(&src, "new body").unwrap();
+        std::fs::write(&dst, "old body").unwrap();
+
+        let moved = safe_move_or_rename_path(
+            &src.to_string_lossy(),
+            &dst.to_string_lossy(),
+            true,
+            roots,
+        )
+        .unwrap();
+        assert!(moved.contains("Moved"), "{moved}");
+        assert!(!src.exists(), "source must be gone after a successful move");
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "new body");
+
+        let mut names: Vec<String> = std::fs::read_dir(allowed_dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["destination.txt".to_string()]);
     }
 
     #[test]
