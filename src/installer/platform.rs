@@ -748,6 +748,44 @@ mod tests {
     }
 
     #[test]
+    fn android_packaging_manifest_and_scripts_are_valid_and_lf_normalized() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("packaging/android");
+        let manifest = std::fs::read_to_string(root.join("AndroidManifest.xml")).unwrap();
+        assert!(manifest.contains("package=\"org.openskydive.android\""));
+        assert!(manifest.contains("android:extractNativeLibs=\"true\""));
+        assert!(manifest.contains("android:allowBackup=\"false\""));
+        assert!(manifest.contains("SkydiveAccessibilityService"));
+
+        let acc = std::fs::read_to_string(root.join("res/xml/accessibility_service_config.xml"))
+            .unwrap();
+        assert!(acc.contains("android:canPerformGestures=\"true\""));
+        assert!(acc.contains("android:canRetrieveWindowContent=\"true\""));
+
+        let main_java =
+            std::fs::read_to_string(root.join("java/org/openskydive/android/MainActivity.java"))
+                .unwrap();
+        assert!(main_java.contains("OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY"));
+        assert!(main_java.contains("OPEN_SKYDIVE_DATA_DIR"));
+        assert!(main_java.contains("libskydive_engine.so"));
+
+        let acc_java = std::fs::read_to_string(
+            root.join("java/org/openskydive/android/SkydiveAccessibilityService.java"),
+        )
+        .unwrap();
+        assert!(acc_java.contains("isPassword()"));
+
+        for script in ["build-apk.sh", "build-termux.sh"] {
+            let bytes = std::fs::read(root.join(script)).unwrap();
+            assert!(
+                !bytes.contains(&b'\r'),
+                "packaging/android/{} must use Unix LF line endings (no CR bytes)",
+                script
+            );
+            assert!(bytes.starts_with(b"#!/usr/bin/env bash\n"));
+        }
+    }
+
+    #[test]
     fn running_process_detector_never_includes_current_process() {
         let self_pid = std::process::id();
         let found = detect_running_app_processes();

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Open Skydive</string>
+    <string name="accessibility_service_label">Open Skydive Touch &amp; UI Agent</string>
+    <string name="accessibility_service_description">Allows Open Skydive to inspect screen elements (password fields are automatically redacted) and perform user-authorized touch gestures.</string>
+</resources>
