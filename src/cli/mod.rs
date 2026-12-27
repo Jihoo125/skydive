@@ -348,6 +348,38 @@ pub enum CliCommand {
         silent: bool,
         install_dir: Option<String>,
     },
+    AndroidDevices {
+        as_json: bool,
+    },
+    AndroidScreenshot {
+        serial: Option<String>,
+        out_path: Option<String>,
+    },
+    AndroidUi {
+        serial: Option<String>,
+        as_json: bool,
+    },
+    AndroidTap {
+        serial: Option<String>,
+        x: i32,
+        y: i32,
+    },
+    AndroidSwipe {
+        serial: Option<String>,
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        duration_ms: u32,
+    },
+    AndroidKey {
+        serial: Option<String>,
+        key: String,
+    },
+    AndroidInstallApk {
+        serial: Option<String>,
+        apk_path: String,
+    },
     Monitors {
         as_json: bool,
     },
@@ -855,6 +887,18 @@ pub fn cli_topic_help(topic: &str) -> Option<&'static str> {
                check [--json]                                         Check GitHub Releases for a newer version\n\
                download [--out <dir>] [--json]                        Download & SHA-256 verify platform installer\n\
                apply [--silent] [--dir <path>] --yes                  Download, verify & launch platform updater",
+        ),
+        "android" | "adb" => Some(
+            "skydive android <devices|screenshot|ui|tap|swipe|key|install-apk>\n\n\
+             Inspect and control USB/wireless Android devices over ADB from Windows, Linux, or macOS.\n\n\
+             SUBCOMMANDS:\n\
+               devices [--json]                                       List connected ADB Android devices\n\
+               screenshot [--serial <id>] [--out <file.png>]          Capture device screenshot via screencap -p\n\
+               ui [--serial <id>] [--json]                            Dump & parse password-redacted UIAutomator XML\n\
+               tap <x> <y> [--serial <id>]                            Send touch tap at physical pixel coordinates\n\
+               swipe <x1> <y1> <x2> <y2> [ms] [--serial <id>]         Send touch swipe gesture\n\
+               key <Home|Back|Enter|Recents|...> [--serial <id>]      Send mapped Android KeyEvent keycode\n\
+               install-apk <path.apk> [--serial <id>]                 Install or upgrade Open Skydive APK via adb install -r",
         ),
         _ => None,
     }
@@ -2699,6 +2743,210 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 )),
             }
         }
+        "android" | "adb" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("devices");
+            match sub {
+                "devices" | "list" | "ls" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::AndroidDevices { as_json })
+                }
+                "screenshot" | "snap" | "cap" => {
+                    let mut serial = None;
+                    let mut out_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--out" | "-o" => {
+                                out_path = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--out requires a PNG file path".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                return Err(format!(
+                                    "Unknown 'android screenshot' option '{}'",
+                                    other
+                                ))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::AndroidScreenshot { serial, out_path })
+                }
+                "ui" | "tree" | "uia" => {
+                    let mut serial = None;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => return Err(format!("Unknown 'android ui' option '{}'", other)),
+                        }
+                    }
+                    Ok(CliCommand::AndroidUi { serial, as_json })
+                }
+                "tap" | "click" => {
+                    let mut serial = None;
+                    let mut pos = Vec::new();
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                pos.push(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    if pos.len() < 2 {
+                        return Err("Usage: skydive android tap <x> <y> [--serial <id>]".into());
+                    }
+                    let x = pos[0]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid x coordinate '{}'", pos[0]))?;
+                    let y = pos[1]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid y coordinate '{}'", pos[1]))?;
+                    Ok(CliCommand::AndroidTap { serial, x, y })
+                }
+                "swipe" | "drag" => {
+                    let mut serial = None;
+                    let mut pos = Vec::new();
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                pos.push(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    if pos.len() < 4 {
+                        return Err(
+                            "Usage: skydive android swipe <x1> <y1> <x2> <y2> [duration_ms] [--serial <id>]"
+                                .into(),
+                        );
+                    }
+                    let x1 = pos[0]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid x1 '{}'", pos[0]))?;
+                    let y1 = pos[1]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid y1 '{}'", pos[1]))?;
+                    let x2 = pos[2]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid x2 '{}'", pos[2]))?;
+                    let y2 = pos[3]
+                        .parse::<i32>()
+                        .map_err(|_| format!("Invalid y2 '{}'", pos[3]))?;
+                    let duration_ms = pos
+                        .get(4)
+                        .map(|d| {
+                            d.parse::<u32>()
+                                .map_err(|_| format!("Invalid duration_ms '{}'", d))
+                        })
+                        .transpose()?
+                        .unwrap_or(300)
+                        .clamp(50, 5000);
+                    Ok(CliCommand::AndroidSwipe {
+                        serial,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        duration_ms,
+                    })
+                }
+                "key" | "keyevent" => {
+                    let mut serial = None;
+                    let mut key = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                key = Some(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    let key = key
+                        .ok_or_else(|| "Usage: skydive android key <Home|Back|Enter|Recents|...> [--serial <id>]".to_string())?;
+                    Ok(CliCommand::AndroidKey { serial, key })
+                }
+                "install-apk" | "install" => {
+                    let mut serial = None;
+                    let mut apk_path = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--serial" | "-s" => {
+                                serial = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--serial requires a device ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                apk_path = Some(other.to_string());
+                                i += 1;
+                            }
+                        }
+                    }
+                    let apk_path = apk_path.ok_or_else(|| {
+                        "Usage: skydive android install-apk <path.apk> [--serial <id>]".to_string()
+                    })?;
+                    Ok(CliCommand::AndroidInstallApk { serial, apk_path })
+                }
+                other => Err(format!(
+                    "Unknown 'android' subcommand '{}'. Use devices, screenshot, ui, tap, swipe, key, or install-apk.",
+                    other
+                )),
+            }
+        }
         "monitors" | "displays" => {
             let as_json = args[1..].iter().any(|a| a == "--json");
             Ok(CliCommand::Monitors { as_json })
@@ -3552,8 +3800,8 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit local update stats snap fortune roll coin completions update-check path help version";
-    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --backend --port --mirror --release --binary-only --model-only --binaries --models --all --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit local update android stats snap fortune roll coin completions update-check path help version";
+    let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --backend --port --mirror --release --binary-only --model-only --binaries --models --all --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --serial --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
             r#"_skydive_completions() {{
@@ -3614,13 +3862,16 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "get set --redact" -- "$cur") )
             ;;
         help)
-            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard local update" -- "$cur") )
+            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard local update android" -- "$cur") )
             ;;
         local)
             COMPREPLY=( $(compgen -W "status quickstart install start use stop health uninstall --model --backend --port --mirror --release --binary-only --model-only --binaries --models --endpoint --all --yes --json" -- "$cur") )
             ;;
         update)
             COMPREPLY=( $(compgen -W "check download apply --out --dir --silent --yes --json" -- "$cur") )
+            ;;
+        android)
+            COMPREPLY=( $(compgen -W "devices screenshot ui tap swipe key install-apk --serial --out --json" -- "$cur") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
@@ -3674,6 +3925,7 @@ complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore di
 complete -c skydive -n "__fish_seen_subcommand_from audit" -a "export"
 complete -c skydive -n "__fish_seen_subcommand_from local" -a "status quickstart install start use stop health uninstall"
 complete -c skydive -n "__fish_seen_subcommand_from update" -a "check download apply"
+complete -c skydive -n "__fish_seen_subcommand_from android" -a "devices screenshot ui tap swipe key install-apk"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -5579,6 +5831,130 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
                 dir_path.as_deref(),
             )?;
             println!("{}", msg);
+            return Ok(0);
+        }
+        CliCommand::AndroidDevices { as_json } => {
+            let out = run_adb_command(None, &["devices", "-l"])?;
+            let devices = parse_adb_devices_output(&String::from_utf8_lossy(&out));
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&devices)?);
+            } else if devices.is_empty() {
+                println!("No Android devices connected via ADB. Enable USB/Wireless Debugging and run 'adb devices'.");
+            } else {
+                println!("Connected Android Devices ({}):", devices.len());
+                for d in &devices {
+                    println!(
+                        "  {} | state={} | model={}",
+                        d.serial,
+                        d.state,
+                        d.model.as_deref().unwrap_or("unknown")
+                    );
+                }
+            }
+            return Ok(0);
+        }
+        CliCommand::AndroidScreenshot { serial, out_path } => {
+            let png_bytes = run_adb_command(serial.as_deref(), &["exec-out", "screencap", "-p"])?;
+            if png_bytes.len() < 8 || &png_bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+                return Err(AppError::Perception(
+                    "ADB screencap did not return valid PNG image bytes.".into(),
+                ));
+            }
+            let target = out_path.unwrap_or_else(|| {
+                format!(
+                    "android-screenshot-{}.png",
+                    Utc::now().format("%Y%m%d-%H%M%S")
+                )
+            });
+            std::fs::write(&target, &png_bytes)?;
+            println!(
+                "Saved Android screenshot ({} bytes) to {}",
+                png_bytes.len(),
+                target
+            );
+            return Ok(0);
+        }
+        CliCommand::AndroidUi { serial, as_json } => {
+            let _ = run_adb_command(
+                serial.as_deref(),
+                &["shell", "uiautomator", "dump", "/data/local/tmp/skydive_ui.xml"],
+            )?;
+            let xml_bytes = run_adb_command(
+                serial.as_deref(),
+                &["exec-out", "cat", "/data/local/tmp/skydive_ui.xml"],
+            )?;
+            let _ = run_adb_command(
+                serial.as_deref(),
+                &["shell", "rm", "-f", "/data/local/tmp/skydive_ui.xml"],
+            );
+            let xml = String::from_utf8_lossy(&xml_bytes);
+            let nodes = crate::perception::uia::parse_android_uiautomator_xml(&xml, 120, true);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
+            } else {
+                println!("Parsed {} UI elements from Android screen:", nodes.len());
+                for el in &nodes {
+                    println!(
+                        "  [{}] {} \"{}\" ({},{} {}x{})",
+                        el.id, el.control_type, el.name, el.x, el.y, el.width, el.height
+                    );
+                }
+            }
+            return Ok(0);
+        }
+        CliCommand::AndroidTap { serial, x, y } => {
+            let xs = x.max(0).to_string();
+            let ys = y.max(0).to_string();
+            let _ = run_adb_command(serial.as_deref(), &["shell", "input", "tap", &xs, &ys])?;
+            println!("Tapped Android device at ({}, {}).", x.max(0), y.max(0));
+            return Ok(0);
+        }
+        CliCommand::AndroidSwipe {
+            serial,
+            x1,
+            y1,
+            x2,
+            y2,
+            duration_ms,
+        } => {
+            let a1 = x1.max(0).to_string();
+            let a2 = y1.max(0).to_string();
+            let a3 = x2.max(0).to_string();
+            let a4 = y2.max(0).to_string();
+            let dur = duration_ms.to_string();
+            let _ = run_adb_command(
+                serial.as_deref(),
+                &["shell", "input", "swipe", &a1, &a2, &a3, &a4, &dur],
+            )?;
+            println!(
+                "Swiped Android device from ({}, {}) to ({}, {}) in {}ms.",
+                x1.max(0),
+                y1.max(0),
+                x2.max(0),
+                y2.max(0),
+                duration_ms
+            );
+            return Ok(0);
+        }
+        CliCommand::AndroidKey { serial, key } => {
+            let kc = crate::interaction::input_win32::to_android_keycode(&key).ok_or_else(|| {
+                AppError::InvalidInput(format!("Unsupported Android key name '{}'", key))
+            })?;
+            let kcs = kc.to_string();
+            let _ = run_adb_command(serial.as_deref(), &["shell", "input", "keyevent", &kcs])?;
+            println!("Sent Android key '{}' (keycode {}).", key, kc);
+            return Ok(0);
+        }
+        CliCommand::AndroidInstallApk { serial, apk_path } => {
+            let p = Path::new(&apk_path);
+            if !p.is_file() {
+                return Err(AppError::InvalidInput(format!(
+                    "APK file not found: '{}'",
+                    apk_path
+                )));
+            }
+            let out = run_adb_command(serial.as_deref(), &["install", "-r", &apk_path])?;
+            println!("{}", String::from_utf8_lossy(&out).trim());
             return Ok(0);
         }
         CliCommand::ReleaseNotify { dry_run, tag, repo } => {
@@ -7907,6 +8283,78 @@ fn read_line_prompt_stderr(prompt: &str) -> String {
     line.trim().to_string()
 }
 
+/// Connected Android device entry parsed from `adb devices -l`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbDeviceInfo {
+    pub serial: String,
+    pub state: String,
+    pub model: Option<String>,
+    pub device: Option<String>,
+}
+
+/// Parses standard `adb devices -l` stdout lines into structured `AdbDeviceInfo` records.
+pub fn parse_adb_devices_output(raw: &str) -> Vec<AdbDeviceInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("List of devices")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let serial = parts[0].to_string();
+        let state = parts[1].to_string();
+        let mut model = None;
+        let mut device = None;
+        for token in parts.iter().skip(2) {
+            if let Some(m) = token.strip_prefix("model:") {
+                model = Some(m.replace('_', " "));
+            } else if let Some(d) = token.strip_prefix("device:") {
+                device = Some(d.to_string());
+            }
+        }
+        out.push(AdbDeviceInfo {
+            serial,
+            state,
+            model,
+            device,
+        });
+    }
+    out
+}
+
+fn run_adb_command(serial: Option<&str>, args: &[&str]) -> AppResult<Vec<u8>> {
+    let mut cmd = std::process::Command::new("adb");
+    if let Some(s) = serial.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["-s", s]);
+    }
+    cmd.args(args);
+    let out = cmd.output().map_err(|e| {
+        AppError::Interaction(format!(
+            "Failed running 'adb' ({}). Install Android Platform Tools and ensure 'adb' is on PATH.",
+            e
+        ))
+    })?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AppError::Interaction(format!(
+            "adb {:?} failed: {}",
+            args,
+            if err.is_empty() {
+                format!("exit code {:?}", out.status.code())
+            } else {
+                err
+            }
+        )));
+    }
+    Ok(out.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9476,6 +9924,94 @@ mod tests {
         assert!(cli_topic_help("update").is_some());
         for shell in ["bash", "zsh", "fish", "powershell"] {
             assert!(generate_shell_completions(shell).unwrap().contains("update"));
+        }
+    }
+
+    #[test]
+    fn parses_v0810_android_adb_cli_commands_and_device_list() {
+        assert_eq!(
+            parse_cli_args(&["android".into(), "devices".into(), "--json".into()]),
+            Ok(CliCommand::AndroidDevices { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "android".into(),
+                "screenshot".into(),
+                "--serial".into(),
+                "emulator-5554".into(),
+                "--out".into(),
+                "phone.png".into()
+            ]),
+            Ok(CliCommand::AndroidScreenshot {
+                serial: Some("emulator-5554".into()),
+                out_path: Some("phone.png".into()),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["android".into(), "ui".into(), "--json".into()]),
+            Ok(CliCommand::AndroidUi {
+                serial: None,
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["android".into(), "tap".into(), "540".into(), "1200".into()]),
+            Ok(CliCommand::AndroidTap {
+                serial: None,
+                x: 540,
+                y: 1200,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "android".into(),
+                "swipe".into(),
+                "500".into(),
+                "1600".into(),
+                "500".into(),
+                "400".into(),
+                "250".into()
+            ]),
+            Ok(CliCommand::AndroidSwipe {
+                serial: None,
+                x1: 500,
+                y1: 1600,
+                x2: 500,
+                y2: 400,
+                duration_ms: 250,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["android".into(), "key".into(), "Home".into()]),
+            Ok(CliCommand::AndroidKey {
+                serial: None,
+                key: "Home".into(),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "android".into(),
+                "install-apk".into(),
+                "Open-Skydive_0.8.10_android.apk".into()
+            ]),
+            Ok(CliCommand::AndroidInstallApk {
+                serial: None,
+                apk_path: "Open-Skydive_0.8.10_android.apk".into(),
+            })
+        );
+
+        let adb_out = "List of devices attached\nR5CT123456A            device usb:1-1 product:dm1q model:SM_S911U device:dm1q\nemulator-5554          offline\n";
+        let devices = parse_adb_devices_output(adb_out);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].serial, "R5CT123456A");
+        assert_eq!(devices[0].state, "device");
+        assert_eq!(devices[0].model.as_deref(), Some("SM S911U"));
+        assert_eq!(devices[1].serial, "emulator-5554");
+        assert_eq!(devices[1].state, "offline");
+
+        assert!(cli_topic_help("android").is_some());
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            assert!(generate_shell_completions(shell).unwrap().contains("android"));
         }
     }
 }

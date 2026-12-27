@@ -1,9 +1,9 @@
 # Open Skydive
 
-**An independent, open-source 100% Pure-Rust AI desktop agent for Windows 10/11, Linux x64 & macOS 14–27 (Apple Silicon & Intel — native `eframe`/`egui` GUI + `skydive` CLI) — zero Node.js, zero Electron/WebView, and native OS desktop APIs.**
+**An independent, open-source 100% Pure-Rust AI desktop & mobile agent for Windows 10/11, Linux x64, macOS 14–27 (Apple Silicon & Intel) & Android (ARM64 & x86_64 APK + Termux CLI) — zero Node.js, zero Electron/WebView, and native OS APIs.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows, Linux & macOS](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%2014%2B-0078D6.svg)](#installation)
+[![Platform: Windows, Linux, macOS & Android](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS%2014%2B%20%7C%20Android-0078D6.svg)](#installation)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/HvtgTzGvCg)
 
 Open Skydive lets you observe, understand, and control your Windows desktop using natural-language text or voice instructions, powered by **any compatible AI model and custom API endpoint you choose** — cloud or 100% local — with zero vendor lock-in.
@@ -169,6 +169,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
   - **Android Hardware Detection, Local `llama.cpp` ARM64/x86_64 & Self-Updater Targets (v0.8.7)**: Added `PlatformTarget::AndroidArm64` and `PlatformTarget::AndroidX64`, Android `/proc/meminfo` & unified-memory Vulkan detection, Android `llama.cpp` release asset matching and `/proc` managed child lifecycle, plus SHA-256 self-updater asset matching for Android APKs and Termux packages.
   - **Native Android App Project & Zero-Gradle APK + Termux Packagers (v0.8.8)**: Added `packaging/android/` with a pure Android SDK `MainActivity` (hardware-backed Android Keystore AES-256-GCM master-key bridge, native dark command bar, emergency Stop, endpoint editor, live streaming output console), `SkydiveAccessibilityService` (password-redacted XML tree & gesture dispatch), zero-Gradle `build-apk.sh` (`aapt2`/`javac`/`d8`/`zipalign`/`apksigner`), and `build-termux.sh` packager.
   - **Android NDK/APK Cross-Compilation CI Job, Termux OCR & Discord Release Notifications (v0.8.9)**: Added the `android-build` GitHub Actions job cross-compiling `aarch64-linux-android` and `x86_64-linux-android` pure-Rust binaries via Android NDK LLVM, building & signing `Open-Skydive_<ver>_android.apk` + `open-skydive-<ver>-android-arm64-termux.tar.gz`, attaching Android assets to GitHub Releases & `SHA256SUMS.txt`, enabling optional Android `tesseract` OCR, and updating `skydive release-notify` Discord embeds with Android downloads.
+  - **Android ADB Bridge CLI (`skydive android`), Complete Android Guide & Full Suite Audit (v0.8.10)**: Added `skydive android devices|screenshot|ui|tap|swipe|key|install-apk` (with `--serial`, `--json`, password-redacted `uiautomator` XML parsing, and synced Bash/Zsh/Fish/PowerShell completions), authored [docs/ANDROID.md](docs/ANDROID.md), refreshed Windows/Linux/macOS/Android docs to `v0.8.10`, and verified the full workspace unit & mocked integration test suite.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -202,27 +203,27 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 
 ## Quick Start
 
-### Installation (Windows x64, Linux x64 & macOS 14–27 — Apple Silicon & Intel)
+### Installation (Windows x64, Linux x64, macOS 14–27 & Android ARM64/x86_64)
 
 #### Windows 10/11 x64 (Pure-Rust Custom Installer, GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.8.3_x64-setup.exe` (our 100% Pure-Rust Fluent self-extracting installer bundling GUI + CLI + SHA-256 verification + built-in Uninstaller/Repair + optional PATH setup), `open-skydive-0.8.3-windows-x64.exe` (portable GUI), or `skydive-0.8.3-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
-2. Run `Open-Skydive_0.8.3_x64-setup.exe` (or deploy silently with `--install --silent --add-to-path --log install.log`) — no administrator/UAC elevation required. Toggle PATH anytime inside **Settings → Logs & Diagnostics**, via `Uninstall.exe`, or via `skydive path install` / `skydive path uninstall`.
+1. Download `Open-Skydive_0.8.10_x64-setup.exe` (our 100% Pure-Rust Fluent self-extracting installer bundling GUI + CLI + SHA-256 verification + built-in Uninstaller/Repair + optional PATH setup), `open-skydive-0.8.10-windows-x64.exe` (portable GUI), or `skydive-0.8.10-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Run `Open-Skydive_0.8.10_x64-setup.exe` (or deploy silently with `--install --silent --add-to-path --log install.log`) — no administrator/UAC elevation required. Toggle PATH anytime inside **Settings → Logs & Diagnostics**, via `Uninstall.exe`, or via `skydive path install` / `skydive path uninstall`.
 3. Open a new terminal and verify with `skydive doctor`, check/install future updates with `skydive update check` / `skydive update apply --yes`, or launch **Open Skydive** and configure **Settings → AI Endpoints** (or choose the optional **1-Click Local Model** setup in Quick Start).
 
 #### macOS 14 Sonoma / 15 Sequoia / 26 Tahoe / 27 (Apple Silicon `arm64`) & macOS 14–26 (Intel `x64`)
 1. Download for your Mac from [GitHub Releases](https://github.com/Jihoo125/skydive/releases):
-   - **Apple Silicon (M1–M4+, macOS 14/15/26/27)**: `Open-Skydive_0.8.3_macos-arm64-installer.tar.gz` (signed `Open Skydive Installer.app` with Pure-Rust Fluent GUI + CLI + PATH setup), `Open-Skydive_0.8.3_macos-arm64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.3-macos-arm64`.
-   - **Intel Mac (`x86_64`, macOS 14/15/26)**: `Open-Skydive_0.8.3_macos-x64-installer.tar.gz` (signed `Open Skydive Installer.app`), `Open-Skydive_0.8.3_macos-x64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.3-macos-x64`.
+   - **Apple Silicon (M1–M4+, macOS 14/15/26/27)**: `Open-Skydive_0.8.10_macos-arm64-installer.tar.gz` (signed `Open Skydive Installer.app` with Pure-Rust Fluent GUI + CLI + PATH setup), `Open-Skydive_0.8.10_macos-arm64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.10-macos-arm64`.
+   - **Intel Mac (`x86_64`, macOS 14/15/26)**: `Open-Skydive_0.8.10_macos-x64-installer.tar.gz` (signed `Open Skydive Installer.app`), `Open-Skydive_0.8.10_macos-x64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.10-macos-x64`.
 2. Extract and run the signed installer (e.g. Apple Silicon):
    ```bash
-   tar -xzf Open-Skydive_0.8.3_macos-arm64-installer.tar.gz
+   tar -xzf Open-Skydive_0.8.10_macos-arm64-installer.tar.gz
    open "Open Skydive Installer.app"
    ```
    *(Optional Homebrew helpers for faster mouse clicks & local OCR: `brew install cliclick tesseract`.)*
 3. Grant **Screen Recording** and **Accessibility** permissions in **System Settings → Privacy & Security** when prompted, then run `skydive doctor` or launch **Open Skydive** from `~/Applications`!
 
 #### Linux x64 (Pure-Rust Custom Installer, `.deb` & Standalone GUI + `skydive` CLI)
-1. Download `open-skydive-0.8.3-linux-x64-setup` (pure-Rust Fluent self-extracting installer), `open-skydive_0.8.3_amd64.deb`, `open-skydive-0.8.3-linux-x64`, or `skydive-0.8.3-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive-0.8.10-linux-x64-setup` (pure-Rust Fluent self-extracting installer), `open-skydive_0.8.10_amd64.deb`, `open-skydive-0.8.10-linux-x64`, or `skydive-0.8.10-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -231,7 +232,16 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Run `chmod +x open-skydive-0.8.3-linux-x64-setup && ./open-skydive-0.8.3-linux-x64-setup` (user-local install with XDG `.desktop` + PATH) or install the `.deb` package (`sudo apt install ./open-skydive_0.8.3_amd64.deb`), then run `skydive doctor` or `open-skydive`!
+3. Run `chmod +x open-skydive-0.8.10-linux-x64-setup && ./open-skydive-0.8.10-linux-x64-setup` (user-local install with XDG `.desktop` + PATH) or install the `.deb` package (`sudo apt install ./open-skydive_0.8.10_amd64.deb`), then run `skydive doctor` or `open-skydive`!
+
+#### Android 8–16 (Universal Signed APK — ARM64 & x86_64 — & Termux CLI)
+1. Download `Open-Skydive_0.8.10_android.apk` (universal ARM64 + x86_64 APK with native dark UI, Accessibility Service, and hardware Android Keystore encryption), `open-skydive-0.8.10-android-arm64-termux.tar.gz` (Termux CLI installer), or standalone `skydive-0.8.10-android-arm64` / `skydive-0.8.10-android-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Install directly on your Android device or push over USB/ADB from desktop:
+   ```bash
+   skydive android install-apk Open-Skydive_0.8.10_android.apk
+   skydive android devices
+   ```
+3. See [docs/ANDROID.md](docs/ANDROID.md) for Accessibility Service setup, Termux installation, ADB companion commands, and building APKs from source.
 
 ### Example Custom Endpoint Configuration
 
@@ -283,6 +293,7 @@ Join the Open Skydive Discord server for release updates, setup help, and featur
 ## Documentation
 
 - [Architecture Overview](docs/ARCHITECTURE.md)
+- [Android Installation & Build Guide](docs/ANDROID.md)
 - [AI Providers & Custom Endpoints Guide](docs/API_PROVIDERS.md)
 - [Building & Packaging Guide](docs/BUILDING.md)
 - [Troubleshooting Guide](docs/TROUBLESHOOTING.md)

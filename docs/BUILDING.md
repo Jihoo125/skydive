@@ -1,6 +1,6 @@
 # Building & Packaging Open Skydive (100% Pure Rust)
 
-This guide provides a reproducible process for building, testing, and packaging Open Skydive on **Windows 10/11 x64** and **Linux x64** with **zero Node.js, zero npm, and zero WebView dependencies**.
+This guide provides a reproducible process for building, testing, and packaging Open Skydive on **Windows 10/11 x64**, **Linux x64**, **macOS 14–27 (Apple Silicon & Intel)**, and **Android (ARM64 & x86_64)** with **zero Node.js, zero npm, zero Gradle, and zero WebView dependencies**.
 
 ## Windows 10/11 x64 Prerequisites
 
@@ -92,8 +92,35 @@ bash packaging/macos/build-app.sh 0.8.3 release-macos target/aarch64-apple-darwi
 # Intel Mac (x86_64, macOS 14/15/26):
 cargo test --workspace --target x86_64-apple-darwin
 cargo build --release --bins --target x86_64-apple-darwin
-bash packaging/macos/build-app.sh 0.8.3 release-macos target/x86_64-apple-darwin/release macos-x64
+bash packaging/macos/build-app.sh 0.8.10 release-macos target/x86_64-apple-darwin/release macos-x64
 ```
+
+---
+
+## Building for Android (ARM64 & x86_64 — Signed APK & Termux)
+
+Prerequisites: Rust stable (`aarch64-linux-android` & `x86_64-linux-android` targets), Android NDK (`$ANDROID_NDK_HOME`), Android SDK (`$ANDROID_SDK_ROOT` `build-tools` + `platforms`), and JDK 11–21 (`javac`, `keytool`). No Gradle or Node.js required!
+
+```bash
+TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
+export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android28-clang"
+export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android28-clang"
+export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android28-clang"
+export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+
+cargo build --release --bin skydive --target aarch64-linux-android
+cargo build --release --bin skydive --target x86_64-linux-android
+
+bash packaging/android/build-apk.sh 0.8.10 release-android \
+  target/aarch64-linux-android/release/skydive \
+  target/x86_64-linux-android/release/skydive
+bash packaging/android/build-termux.sh 0.8.10 release-android \
+  target/aarch64-linux-android/release/skydive
+```
+
+See [docs/ANDROID.md](ANDROID.md) for APK installation, Accessibility Service setup, Termux CLI usage, and `skydive android` ADB control.
 
 ---
 
