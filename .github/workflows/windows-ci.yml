@@ -1,4 +1,4 @@
-name: Pure-Rust Windows, Linux & macOS CI & Release
+name: Pure-Rust Windows, Linux, macOS & Android CI & Release
 
 on:
   push:
@@ -360,9 +360,108 @@ jobs:
             exit "$RC"
           fi
 
+  android-build:
+    name: Android ARM64 & x86_64 Build (Pure-Rust Engine + Signed APK + Termux)
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (Android ARM64 & x86_64 targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Android NDK LLVM cross-compilation toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "${NDK_ROOT}" ] || [ ! -d "${NDK_ROOT}" ]; then
+            NDK_ROOT="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          fi
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android SDK: ${SDK_ROOT}"
+          echo "Using Android NDK: ${NDK_ROOT}"
+          echo "Using LLVM bin:    ${TOOLCHAIN}"
+
+          pick_clang() {
+            local prefix="$1"
+            if [ -x "${TOOLCHAIN}/${prefix}28-clang" ]; then
+              echo "${TOOLCHAIN}/${prefix}28-clang"
+            else
+              find "${TOOLCHAIN}" -maxdepth 1 -name "${prefix}[0-9]*-clang" | sort -V | tail -n 1
+            fi
+          }
+
+          ARM64_CLANG="$(pick_clang aarch64-linux-android)"
+          X64_CLANG="$(pick_clang x86_64-linux-android)"
+          echo "ARM64 clang: ${ARM64_CLANG}"
+          echo "x86_64 clang: ${X64_CLANG}"
+
+          test -x "${ARM64_CLANG}"
+          test -x "${X64_CLANG}"
+
+          echo "${TOOLCHAIN}" >> "$GITHUB_PATH"
+          {
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}"
+            echo "ANDROID_NDK_HOME=${NDK_ROOT}"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${ARM64_CLANG}"
+            echo "CC_aarch64_linux_android=${ARM64_CLANG}"
+            echo "CXX_aarch64_linux_android=${ARM64_CLANG}++"
+            echo "AR_aarch64_linux_android=${TOOLCHAIN}/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=${TOOLCHAIN}/llvm-ranlib"
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=${X64_CLANG}"
+            echo "CC_x86_64_linux_android=${X64_CLANG}"
+            echo "CXX_x86_64_linux_android=${X64_CLANG}++"
+            echo "AR_x86_64_linux_android=${TOOLCHAIN}/llvm-ar"
+            echo "RANLIB_x86_64_linux_android=${TOOLCHAIN}/llvm-ranlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Cross-compile Pure-Rust Android ARM64 & x86_64 engine binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --bin skydive --target aarch64-linux-android
+          cargo build --release --bin skydive --target x86_64-linux-android
+
+          ARM64_BIN="target/aarch64-linux-android/release/skydive"
+          X64_BIN="target/x86_64-linux-android/release/skydive"
+          file "${ARM64_BIN}"
+          file "${X64_BIN}"
+          file "${ARM64_BIN}" | grep -qi "aarch64"
+          file "${X64_BIN}" | grep -qi "x86-64"
+
+      - name: Package signed Android APK, Termux bundle & standalone Android CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-android
+          VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          ARM64_BIN="target/aarch64-linux-android/release/skydive"
+          X64_BIN="target/x86_64-linux-android/release/skydive"
+
+          bash packaging/android/build-apk.sh "${VER}" release-android "${ARM64_BIN}" "${X64_BIN}"
+          bash packaging/android/build-termux.sh "${VER}" release-android "${ARM64_BIN}"
+          cp "${ARM64_BIN}" "release-android/skydive-${VER}-android-arm64"
+          cp "${X64_BIN}" "release-android/skydive-${VER}-android-x64"
+          ls -lh release-android/
+
+      - name: Upload Android Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: open-skydive-android
+          path: release-android/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish Cross-Platform GitHub Release
-    needs: [windows-x64, linux-x64, macos-27-arm64, macos-intel, macos-26-verify]
+    needs: [windows-x64, linux-x64, macos-27-arm64, macos-intel, macos-26-verify, android-build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
 
@@ -394,6 +493,12 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: open-skydive-macos-intel
+          path: release-assets
+
+      - name: Download Android Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: open-skydive-android
           path: release-assets
 
       - name: Generate combined SHA256SUMS.txt

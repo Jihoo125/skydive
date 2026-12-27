@@ -190,6 +190,13 @@ pub fn build_discord_release_payload(
     ]
     .join("\n");
 
+    let android_links = [
+        format!("• [Universal Signed APK (ARM64 + x86_64)]({}/Open-Skydive_{}_android.apk)", dl_base, ver),
+        format!("• [Termux ARM64 Bundle (.tar.gz)]({}/open-skydive-{}-android-arm64-termux.tar.gz)", dl_base, ver),
+        format!("• [CLI arm64]({}/skydive-{}-android-arm64) • [CLI x64]({}/skydive-{}-android-x64)", dl_base, ver, dl_base, ver),
+    ]
+    .join("\n");
+
     json!({
         "username": "Open Skydive Releases",
         "content": format!("@everyone 🚀 **Open Skydive {} is now available!**", tag),
@@ -203,6 +210,7 @@ pub fn build_discord_release_payload(
                 { "name": "🪟 Windows x64 (GUI + skydive CLI)", "value": win_links, "inline": true },
                 { "name": "🐧 Linux x64 (GUI + skydive CLI)", "value": linux_links, "inline": true },
                 { "name": "🍎 macOS 14–27 (Apple Silicon & Intel)", "value": macos_links, "inline": true },
+                { "name": "🤖 Android (ARM64 & x86_64 APK + CLI)", "value": android_links, "inline": true },
                 {
                     "name": "🔗 Release & Verification",
                     "value": format!("[Full GitHub Release Page]({}) • [SHA256SUMS.txt]({}/SHA256SUMS.txt)", release_url, dl_base),
@@ -508,6 +516,7 @@ mod tests {
         let win = payload["embeds"][0]["fields"][0]["value"].as_str().unwrap();
         let linux = payload["embeds"][0]["fields"][1]["value"].as_str().unwrap();
         let macos = payload["embeds"][0]["fields"][2]["value"].as_str().unwrap();
+        let android = payload["embeds"][0]["fields"][3]["value"].as_str().unwrap();
         assert!(win.contains("Open-Skydive_0.7.8_x64-setup.exe"));
         assert!(win.contains("skydive-0.7.8-windows-x64.exe"));
         assert!(linux.contains("open-skydive-0.7.8-linux-x64-setup"));
@@ -519,6 +528,10 @@ mod tests {
         assert!(macos.contains("Open-Skydive_0.7.8_macos-x64-installer.tar.gz"));
         assert!(macos.contains("skydive-0.7.8-macos-arm64"));
         assert!(macos.contains("skydive-0.7.8-macos-x64"));
+        assert!(android.contains("Open-Skydive_0.7.8_android.apk"));
+        assert!(android.contains("open-skydive-0.7.8-android-arm64-termux.tar.gz"));
+        assert!(android.contains("skydive-0.7.8-android-arm64"));
+        assert!(android.contains("skydive-0.7.8-android-x64"));
     }
 
     #[test]

@@ -275,7 +275,7 @@ pub fn parse_tesseract_tsv(
     (full_lines.join("\n"), lines_out)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 pub fn recognize_bgra_image(
     bgra: &[u8],
     img_width: u32,
@@ -379,7 +379,7 @@ pub fn recognize_bgra_image(
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn recognize_bgra_image(
     _bgra: &[u8],
     _img_width: u32,
@@ -416,7 +416,7 @@ pub fn available_ocr_languages() -> Vec<String> {
     tags
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 pub fn available_ocr_languages() -> Vec<String> {
     let Ok(out) = std::process::Command::new("tesseract")
         .arg("--list-langs")
@@ -435,7 +435,7 @@ pub fn available_ocr_languages() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn available_ocr_languages() -> Vec<String> {
     Vec::new()
 }
