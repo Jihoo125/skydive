@@ -288,12 +288,12 @@ pub fn select_llama_release_asset(
     target: &PlatformTarget,
     backend: LocalBackend,
 ) -> Option<ReleaseAssetInfo> {
-    let is_archive = |name: &str, allow_macos: bool, allow_arm64: bool| {
+    let is_archive = |name: &str, allow_macos: bool, allow_arm64: bool, allow_android: bool| {
         let l = name.to_ascii_lowercase();
         (l.ends_with(".zip") || l.ends_with(".tar.gz") || l.ends_with(".tgz"))
             && !l.contains("cudart-")
             && !l.contains("xcframework")
-            && !l.contains("android")
+            && (allow_android || !l.contains("android"))
             && (allow_macos || !l.contains("macos"))
             && (allow_arm64 || (!l.contains("arm64") && !l.contains("aarch64")))
     };
@@ -304,7 +304,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, false, false) && l.contains("win") && l.contains("x64")
+                    is_archive(&l, false, false, false) && l.contains("win") && l.contains("x64")
                 })
                 .collect();
 
@@ -333,7 +333,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .filter(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, false, false) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
+                    is_archive(&l, false, false, false) && (l.contains("ubuntu") || l.contains("linux")) && l.contains("x64")
                 })
                 .collect();
 
@@ -361,7 +361,7 @@ pub fn select_llama_release_asset(
                 .iter()
                 .find(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, true, true)
+                    is_archive(&l, true, true, false)
                         && (l.contains("macos") || l.contains("darwin"))
                         && (l.contains("arm64") || l.contains("aarch64"))
                 })
@@ -372,11 +372,59 @@ pub fn select_llama_release_asset(
                 .iter()
                 .find(|a| {
                     let l = a.name.to_ascii_lowercase();
-                    is_archive(&l, true, false)
+                    is_archive(&l, true, false, false)
                         && (l.contains("macos") || l.contains("darwin"))
                         && (l.contains("x64") || l.contains("x86_64"))
                 })
                 .cloned()
+        }
+        PlatformTarget::AndroidArm64 => {
+            let candidates: Vec<&ReleaseAssetInfo> = assets
+                .iter()
+                .filter(|a| {
+                    let l = a.name.to_ascii_lowercase();
+                    is_archive(&l, false, true, true)
+                        && l.contains("android")
+                        && (l.contains("arm64") || l.contains("aarch64"))
+                })
+                .collect();
+            let match_backend = |pred: &dyn Fn(&str) -> bool| {
+                candidates
+                    .iter()
+                    .find(|a| pred(&a.name.to_ascii_lowercase()))
+                    .cloned()
+                    .cloned()
+            };
+            match backend {
+                LocalBackend::Vulkan => match_backend(&|l| l.contains("vulkan"))
+                    .or_else(|| candidates.first().cloned().cloned()),
+                _ => match_backend(&|l| !l.contains("vulkan"))
+                    .or_else(|| candidates.first().cloned().cloned()),
+            }
+        }
+        PlatformTarget::AndroidX64 => {
+            let candidates: Vec<&ReleaseAssetInfo> = assets
+                .iter()
+                .filter(|a| {
+                    let l = a.name.to_ascii_lowercase();
+                    is_archive(&l, false, false, true)
+                        && l.contains("android")
+                        && (l.contains("x64") || l.contains("x86_64"))
+                })
+                .collect();
+            let match_backend = |pred: &dyn Fn(&str) -> bool| {
+                candidates
+                    .iter()
+                    .find(|a| pred(&a.name.to_ascii_lowercase()))
+                    .cloned()
+                    .cloned()
+            };
+            match backend {
+                LocalBackend::Vulkan => match_backend(&|l| l.contains("vulkan"))
+                    .or_else(|| candidates.first().cloned().cloned()),
+                _ => match_backend(&|l| !l.contains("vulkan"))
+                    .or_else(|| candidates.first().cloned().cloned()),
+            }
         }
         PlatformTarget::Unsupported { .. } => None,
     }
@@ -1365,6 +1413,24 @@ mod tests {
                 size: Some(115),
                 digest: None,
             },
+            ReleaseAssetInfo {
+                name: "llama-b5120-bin-android-arm64.tar.gz".into(),
+                browser_download_url: "https://example.com/android-arm64.tar.gz".into(),
+                size: Some(95),
+                digest: None,
+            },
+            ReleaseAssetInfo {
+                name: "llama-b5120-bin-android-vulkan-arm64.tar.gz".into(),
+                browser_download_url: "https://example.com/android-vk-arm64.tar.gz".into(),
+                size: Some(105),
+                digest: None,
+            },
+            ReleaseAssetInfo {
+                name: "llama-b5120-bin-android-x64.tar.gz".into(),
+                browser_download_url: "https://example.com/android-x64.tar.gz".into(),
+                size: Some(98),
+                digest: None,
+            },
         ];
 
         assert_eq!(
@@ -1408,6 +1474,24 @@ mod tests {
                 .unwrap()
                 .name,
             "llama-b5120-bin-macos-x64.zip"
+        );
+        assert_eq!(
+            select_llama_release_asset(&assets, &PlatformTarget::AndroidArm64, LocalBackend::Vulkan)
+                .unwrap()
+                .name,
+            "llama-b5120-bin-android-vulkan-arm64.tar.gz"
+        );
+        assert_eq!(
+            select_llama_release_asset(&assets, &PlatformTarget::AndroidArm64, LocalBackend::Cpu)
+                .unwrap()
+                .name,
+            "llama-b5120-bin-android-arm64.tar.gz"
+        );
+        assert_eq!(
+            select_llama_release_asset(&assets, &PlatformTarget::AndroidX64, LocalBackend::Cpu)
+                .unwrap()
+                .name,
+            "llama-b5120-bin-android-x64.tar.gz"
         );
     }
 

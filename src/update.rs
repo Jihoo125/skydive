@@ -105,6 +105,11 @@ pub fn select_release_asset_for_platform(
         ("macos", "x86_64") => find_first(&|n| n.ends_with("macos-x64-installer.tar.gz"))
             .or_else(|| find_first(&|n| n.ends_with("macos-x64.tar.gz")))
             .or_else(|| find_first(&|n| n.ends_with("macos-x64-setup"))),
+        ("android", "aarch64") => find_first(&|n| n.ends_with("_android.apk") || n.ends_with(".apk"))
+            .or_else(|| find_first(&|n| n.ends_with("android-arm64-termux.tar.gz")))
+            .or_else(|| find_first(&|n| n.ends_with("android-arm64"))),
+        ("android", "x86_64") => find_first(&|n| n.ends_with("_android.apk") || n.ends_with(".apk"))
+            .or_else(|| find_first(&|n| n.ends_with("android-x64"))),
         _ => None,
     }
 }
@@ -646,7 +651,23 @@ pub fn launch_downloaded_update(
         ))
     }
 
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (silent, install_dir);
+        if name.ends_with(".apk") {
+            return Ok(format!(
+                "Verified Android APK downloaded to '{}'. Open it in Android Files or run: adb install -r \"{}\"",
+                downloaded_path.display(),
+                downloaded_path.display()
+            ));
+        }
+        return Ok(format!(
+            "Verified Android update downloaded to '{}'. Extract or copy into your Termux $PREFIX/bin directory.",
+            downloaded_path.display()
+        ));
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         let _ = (silent, install_dir, name);
         Ok(format!(
@@ -692,6 +713,16 @@ mod tests {
                 download_url: "https://example.com/mac-x64.tar.gz".into(),
                 size: 11_500_000,
             },
+            ReleaseAssetMeta {
+                name: "Open-Skydive_0.8.7_android.apk".into(),
+                download_url: "https://example.com/android.apk".into(),
+                size: 8_200_000,
+            },
+            ReleaseAssetMeta {
+                name: "open-skydive-0.8.7-android-arm64-termux.tar.gz".into(),
+                download_url: "https://example.com/android-termux.tar.gz".into(),
+                size: 6_400_000,
+            },
         ];
 
         assert_eq!(
@@ -717,6 +748,18 @@ mod tests {
                 .unwrap()
                 .name,
             "Open-Skydive_0.8.3_macos-x64-installer.tar.gz"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&assets, "android", "aarch64")
+                .unwrap()
+                .name,
+            "Open-Skydive_0.8.7_android.apk"
+        );
+        assert_eq!(
+            select_release_asset_for_platform(&assets, "android", "x86_64")
+                .unwrap()
+                .name,
+            "Open-Skydive_0.8.7_android.apk"
         );
         assert!(select_release_asset_for_platform(&assets, "freebsd", "x86_64").is_none());
     }

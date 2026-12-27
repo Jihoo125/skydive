@@ -9,6 +9,8 @@ pub enum PlatformTarget {
     LinuxX64,
     MacosArm64,
     MacosX64,
+    AndroidArm64,
+    AndroidX64,
     Unsupported { os: String, arch: String },
 }
 
@@ -23,6 +25,8 @@ impl PlatformTarget {
             ("linux", "x86_64") => Self::LinuxX64,
             ("macos", "aarch64") => Self::MacosArm64,
             ("macos", "x86_64") => Self::MacosX64,
+            ("android", "aarch64") => Self::AndroidArm64,
+            ("android", "x86_64") => Self::AndroidX64,
             _ => Self::Unsupported {
                 os: os.to_string(),
                 arch: arch.to_string(),
@@ -784,7 +788,7 @@ fn detect_system_ram_mb() -> (u64, u64) {
         }
         (0, 0)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
             return parse_proc_meminfo(&raw);
@@ -800,7 +804,7 @@ fn detect_system_ram_mb() -> (u64, u64) {
         let avail_mb = (total_mb * 3) / 5;
         (total_mb, avail_mb)
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         (0, 0)
     }
@@ -842,7 +846,17 @@ fn detect_vulkan_runtime_present() -> bool {
         .iter()
         .any(|p| std::path::Path::new(p).exists())
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        [
+            "/system/lib64/libvulkan.so",
+            "/vendor/lib64/libvulkan.so",
+            "/system/lib/libvulkan.so",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
     {
         false
     }
@@ -934,6 +948,26 @@ pub fn detect_hardware_profile() -> HardwareProfile {
                     gpus.push(mac_gpu);
                 }
             }
+        }
+    }
+
+    // 3c. Android SoC Vulkan detection (mobile unified memory is never treated as dedicated VRAM)
+    #[cfg(target_os = "android")]
+    {
+        if gpus.is_empty() && vulkan_lib_present {
+            gpus.push(GpuDeviceInfo {
+                vendor: "Mobile SoC".into(),
+                name: "Android Vulkan GPU (Unified Memory)".into(),
+                dedicated_vram_mb: None,
+                is_integrated_or_unified: true,
+                cuda_compatible: false,
+                vulkan_compatible: true,
+                driver_version: None,
+            });
+            notes.push(
+                "Android mobile SoC shares system RAM with the GPU; unified memory is not counted as dedicated discrete VRAM."
+                    .into(),
+            );
         }
     }
 
@@ -1046,13 +1080,25 @@ mod tests {
             PlatformTarget::from_os_arch("macos", "x86_64"),
             PlatformTarget::MacosX64
         );
+        assert_eq!(
+            PlatformTarget::from_os_arch("android", "aarch64"),
+            PlatformTarget::AndroidArm64
+        );
+        assert_eq!(
+            PlatformTarget::from_os_arch("android", "x86_64"),
+            PlatformTarget::AndroidX64
+        );
         assert!(PlatformTarget::MacosArm64.is_supported());
         assert!(PlatformTarget::MacosX64.is_supported());
+        assert!(PlatformTarget::AndroidArm64.is_supported());
+        assert!(PlatformTarget::AndroidX64.is_supported());
         assert!(!PlatformTarget::from_os_arch("freebsd", "x86_64").is_supported());
         assert_eq!(PlatformTarget::WindowsX64.executable_name(), "llama-server.exe");
         assert_eq!(PlatformTarget::LinuxX64.executable_name(), "llama-server");
         assert_eq!(PlatformTarget::MacosArm64.executable_name(), "llama-server");
         assert_eq!(PlatformTarget::MacosX64.executable_name(), "llama-server");
+        assert_eq!(PlatformTarget::AndroidArm64.executable_name(), "llama-server");
+        assert_eq!(PlatformTarget::AndroidX64.executable_name(), "llama-server");
 
         let mac_gpus = parse_macos_gpu_json(
             r#"{"SPDisplaysDataType":[{"sppci_model":"AMD Radeon Pro 5500M","spdisplays_vram":"8 GB"},{"sppci_model":"Intel UHD Graphics 630","spdisplays_vram_shared":"1536 MB"}]}"#,

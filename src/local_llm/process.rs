@@ -168,7 +168,7 @@ pub fn is_managed_process_alive(pid: u32, expected_exe_name: &str) -> bool {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let proc_dir = PathBuf::from(format!("/proc/{}", pid));
         if !proc_dir.is_dir() {
@@ -225,7 +225,7 @@ pub fn is_managed_process_alive(pid: u32, expected_exe_name: &str) -> bool {
         }
     }
 
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         let _ = expected_stem;
         false
@@ -261,7 +261,7 @@ pub fn terminate_verified_pid(pid: u32, expected_exe_name: &str) -> AppResult<bo
         Ok(true)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
     {
         let pid_str = pid.to_string();
         let _ = std::process::Command::new("kill")
@@ -282,7 +282,7 @@ pub fn terminate_verified_pid(pid: u32, expected_exe_name: &str) -> AppResult<bo
         Ok(true)
     }
 
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         Ok(false)
     }
@@ -714,7 +714,7 @@ impl LlamaProcessController {
         let mut stopped_any = false;
 
         if let Some(mut child) = maybe_child {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             if let Some(pid) = maybe_pid {
                 let _ = std::process::Command::new("kill")
                     .args(["-TERM", &pid.to_string()])
