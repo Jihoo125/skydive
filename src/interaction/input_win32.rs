@@ -296,7 +296,128 @@ pub fn get_cursor_position() -> (i32, i32) {
     (0, 0)
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Maps human-readable key names to Android `KeyEvent.KEYCODE_*` numeric codes.
+pub fn to_android_keycode(key: &str) -> Option<u32> {
+    let k = key.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "home" => Some(3),
+        "android_back" | "esc" | "escape" => Some(4),
+        "back" => Some(4),
+        "call" => Some(5),
+        "endcall" => Some(6),
+        "up" | "arrowup" => Some(19),
+        "down" | "arrowdown" => Some(20),
+        "left" | "arrowleft" => Some(21),
+        "right" | "arrowright" => Some(22),
+        "volumeup" | "volume_up" => Some(24),
+        "volumedown" | "volume_down" => Some(25),
+        "power" => Some(26),
+        "camera" => Some(27),
+        "," => Some(55),
+        "." => Some(56),
+        "alt" | "lalt" | "option" => Some(57),
+        "ralt" => Some(58),
+        "shift" | "lshift" => Some(59),
+        "rshift" => Some(60),
+        "tab" => Some(61),
+        "space" | "spacebar" | " " => Some(62),
+        "enter" | "return" => Some(66),
+        "backspace" => Some(67),
+        "`" => Some(68),
+        "-" | "minus" => Some(69),
+        "=" | "equal" | "plus" => Some(70),
+        "[" => Some(71),
+        "]" => Some(72),
+        "\\" => Some(73),
+        ";" => Some(74),
+        "'" => Some(75),
+        "/" => Some(76),
+        "menu" => Some(82),
+        "search" => Some(84),
+        "pageup" | "pgup" | "page_up" => Some(92),
+        "pagedown" | "pgdn" | "page_down" => Some(93),
+        "delete" | "del" => Some(112),
+        "ctrl" | "control" | "lctrl" => Some(113),
+        "rctrl" => Some(114),
+        "capslock" => Some(115),
+        "win" | "lwin" | "super" | "meta" | "windows" | "cmd" | "command" => Some(117),
+        "rwin" => Some(118),
+        "printscreen" | "prtsc" => Some(120),
+        "end" => Some(123),
+        "insert" | "ins" => Some(124),
+        "f1" => Some(131),
+        "f2" => Some(132),
+        "f3" => Some(133),
+        "f4" => Some(134),
+        "f5" => Some(135),
+        "f6" => Some(136),
+        "f7" => Some(137),
+        "f8" => Some(138),
+        "f9" => Some(139),
+        "f10" => Some(140),
+        "f11" => Some(141),
+        "f12" => Some(142),
+        "recents" | "app_switch" | "overview" => Some(187),
+        s if s.len() == 1 => {
+            let ch = s.chars().next()?;
+            if ch.is_ascii_digit() {
+                Some(7 + (ch as u32 - b'0' as u32))
+            } else if ch.is_ascii_lowercase() {
+                Some(29 + (ch as u32 - b'a' as u32))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Encodes plain text for `/system/bin/input text <arg>` (spaces -> `%s`, strips control chars).
+pub fn escape_android_input_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if ch == ' ' {
+            out.push_str("%s");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Computes touch swipe coordinates `(from_x, from_y, to_x, to_y, duration_ms)` for Android scrolling.
+pub fn android_scroll_swipe_coords(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_x: i32,
+    delta_y: i32,
+) -> (i32, i32, i32, i32, u32) {
+    let cx = x.unwrap_or(540).max(40);
+    let cy = y.unwrap_or(1200).max(80);
+    let dy_px = if delta_y == 0 {
+        0
+    } else {
+        let mag = (delta_y.abs() * 2).clamp(160, 720);
+        // Positive delta_y scrolls UP (content moves down -> finger swipes downward)
+        if delta_y > 0 { mag } else { -mag }
+    };
+    let dx_px = if delta_x == 0 {
+        0
+    } else {
+        let mag = (delta_x.abs() * 2).clamp(120, 560);
+        if delta_x > 0 { -mag } else { mag }
+    };
+    let to_x = (cx + dx_px).max(20);
+    let to_y = (cy + dy_px).max(40);
+    (cx, cy, to_x, to_y, 280)
+}
+
+#[cfg(target_os = "android")]
+pub fn get_cursor_position() -> (i32, i32) {
+    (0, 0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn get_cursor_position() -> (i32, i32) {
     (0, 0)
 }
@@ -387,7 +508,13 @@ pub fn move_mouse_instant(x: i32, y: i32) -> AppResult<()> {
     ))
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn move_mouse_instant(_x: i32, _y: i32) -> AppResult<()> {
+    // Android touchscreens do not maintain a hover cursor between taps.
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn move_mouse_instant(_x: i32, _y: i32) -> AppResult<()> {
     Ok(())
 }
@@ -589,7 +716,57 @@ pub async fn click_mouse(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn click_mouse(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    click_count: u8,
+    _smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let count = click_count.clamp(1, 3);
+    for i in 0..count {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let ok = tokio::task::spawn_blocking(move || {
+            let xs = x.max(0).to_string();
+            let ys = y.max(0).to_string();
+            if button == MouseButton::Right {
+                // Long-press on Android touchscreen (~650ms stationary swipe)
+                std::process::Command::new("/system/bin/input")
+                    .args(["swipe", &xs, &ys, &xs, &ys, "650"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            } else {
+                std::process::Command::new("/system/bin/input")
+                    .args(["tap", &xs, &ys])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+        })
+        .await
+        .map_err(|e| AppError::Interaction(e.to_string()))?;
+
+        if !ok {
+            return Err(AppError::Interaction(
+                "Android touch input via /system/bin/input failed. Run with ADB shell, Shizuku/root, or enable the Open Skydive Accessibility Service.".into(),
+            ));
+        }
+        if i + 1 < count {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(AppError::Cancelled),
+                _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn click_mouse(
     _x: i32,
     _y: i32,
@@ -693,7 +870,44 @@ pub async fn drag_mouse(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn drag_mouse(
+    from_x: i32,
+    from_y: i32,
+    to_x: i32,
+    to_y: i32,
+    _button: MouseButton,
+    _smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/system/bin/input")
+            .args([
+                "swipe",
+                &from_x.max(0).to_string(),
+                &from_y.max(0).to_string(),
+                &to_x.max(0).to_string(),
+                &to_y.max(0).to_string(),
+                "300",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Android swipe/drag via /system/bin/input failed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn drag_mouse(
     _from_x: i32,
     _from_y: i32,
@@ -786,7 +1000,47 @@ pub async fn scroll_mouse(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn scroll_mouse(
+    x: Option<i32>,
+    y: Option<i32>,
+    delta_x: i32,
+    delta_y: i32,
+    _smooth: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    if delta_x == 0 && delta_y == 0 {
+        return Ok(());
+    }
+    let (fx, fy, tx, ty, dur) = android_scroll_swipe_coords(x, y, delta_x, delta_y);
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/system/bin/input")
+            .args([
+                "swipe",
+                &fx.to_string(),
+                &fy.to_string(),
+                &tx.to_string(),
+                &ty.to_string(),
+                &dur.to_string(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Android scroll swipe via /system/bin/input failed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn scroll_mouse(
     _x: Option<i32>,
     _y: Option<i32>,
@@ -995,7 +1249,58 @@ pub async fn type_text(
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn type_text(
+    text: &str,
+    press_enter: bool,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    let lines: Vec<String> = text.split('\n').map(|s| s.to_string()).collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let escaped = escape_android_input_text(line);
+        if !escaped.is_empty() {
+            let ok = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("/system/bin/input")
+                    .args(["text", &escaped])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            })
+            .await
+            .map_err(|e| AppError::Interaction(e.to_string()))?;
+            if !ok {
+                return Err(AppError::Interaction(
+                    "Android text input via /system/bin/input text failed.".into(),
+                ));
+            }
+        }
+        if idx + 1 < lines.len() {
+            let _ = tokio::task::spawn_blocking(|| {
+                std::process::Command::new("/system/bin/input")
+                    .args(["keyevent", "66"])
+                    .status()
+            })
+            .await;
+        }
+    }
+    if press_enter {
+        if cancel.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let _ = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("/system/bin/input")
+                .args(["keyevent", "66"])
+                .status()
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn type_text(
     _text: &str,
     _press_enter: bool,
@@ -1086,7 +1391,32 @@ pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn press_key(key: &str, cancel: &CancellationToken) -> AppResult<()> {
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let kc = to_android_keycode(key)
+        .ok_or_else(|| AppError::InvalidInput(format!("Unsupported Android key name: '{}'", key)))?;
+    let kc_str = kc.to_string();
+    let ok = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/system/bin/input")
+            .args(["keyevent", &kc_str])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Android keyevent injection via /system/bin/input failed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn press_key(key: &str, _cancel: &CancellationToken) -> AppResult<()> {
     let _ = parse_virtual_key(key)
         .ok_or_else(|| AppError::InvalidInput(format!("Unsupported key name: '{}'", key)))?;
@@ -1217,7 +1547,57 @@ pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResu
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub async fn send_hotkey(keys: &[String], cancel: &CancellationToken) -> AppResult<()> {
+    if keys.is_empty() {
+        return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
+    }
+    if cancel.is_cancelled() {
+        return Err(AppError::Cancelled);
+    }
+    let mut codes = Vec::with_capacity(keys.len());
+    for k in keys {
+        let kc = to_android_keycode(k).ok_or_else(|| {
+            AppError::InvalidInput(format!("Unsupported Android hotkey token: '{}'", k))
+        })?;
+        codes.push(kc.to_string());
+    }
+    let ok = tokio::task::spawn_blocking(move || {
+        // Android 12+ supports `input keycombination <code> <code> ...`
+        if codes.len() > 1 {
+            let mut args = Vec::with_capacity(codes.len() + 1);
+            args.push("keycombination".to_string());
+            args.extend(codes.iter().cloned());
+            if std::process::Command::new("/system/bin/input")
+                .args(&args)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        // Fallback: dispatch final keycode directly
+        if let Some(last) = codes.last() {
+            return std::process::Command::new("/system/bin/input")
+                .args(["keyevent", last])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        }
+        false
+    })
+    .await
+    .map_err(|e| AppError::Interaction(e.to_string()))?;
+    if !ok {
+        return Err(AppError::Interaction(
+            "Android hotkey injection via /system/bin/input failed.".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub async fn send_hotkey(keys: &[String], _cancel: &CancellationToken) -> AppResult<()> {
     if keys.is_empty() {
         return Err(AppError::InvalidInput("Hotkey requires at least one key".into()));
@@ -1332,7 +1712,32 @@ pub fn write_clipboard_text(text: &str) -> AppResult<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn write_clipboard_text(text: &str) -> AppResult<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if let Ok(mut child) = Command::new("termux-clipboard-set")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    Err(AppError::Interaction(
+        "Android clipboard write requires Termux:API ('termux-clipboard-set') or the Open Skydive APK clipboard bridge.".into(),
+    ))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn write_clipboard_text(_text: &str) -> AppResult<()> {
     Ok(())
 }
@@ -1410,7 +1815,17 @@ pub fn read_clipboard_text() -> AppResult<String> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn read_clipboard_text() -> AppResult<String> {
+    if let Ok(out) = std::process::Command::new("termux-clipboard-get").output() {
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+    }
+    Ok(String::new())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn read_clipboard_text() -> AppResult<String> {
     Ok(String::new())
 }
@@ -1492,7 +1907,35 @@ pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     Ok(safe_url)
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
+    let safe_url = validate_safe_url(raw_url)?;
+    let launched = std::process::Command::new("/system/bin/am")
+        .args([
+            "start",
+            "-a",
+            "android.intent.action.VIEW",
+            "-d",
+            &safe_url,
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || std::process::Command::new("termux-open-url")
+            .arg(&safe_url)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    if !launched {
+        return Err(AppError::Interaction(format!(
+            "Failed to open URL '{}' via Android Activity Manager (/system/bin/am)",
+            safe_url
+        )));
+    }
+    Ok(safe_url)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn open_url_in_browser(raw_url: &str) -> AppResult<String> {
     validate_safe_url(raw_url)
 }
@@ -1537,7 +1980,12 @@ pub fn is_corner_failsafe_active() -> bool {
     cx <= 2 && cy <= 2
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn is_corner_failsafe_active() -> bool {
+    false
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn is_corner_failsafe_active() -> bool {
     false
 }
@@ -1598,5 +2046,28 @@ mod tests {
         assert_eq!(to_macos_keycode("l"), Some(37));
         assert_eq!(to_macos_keycode("F12"), Some(111));
         assert_eq!(to_macos_keycode("unknown_key"), None);
+    }
+
+    #[test]
+    fn maps_human_keys_to_android_keycodes_and_escapes_text() {
+        assert_eq!(to_android_keycode("Home"), Some(3));
+        assert_eq!(to_android_keycode("Back"), Some(4));
+        assert_eq!(to_android_keycode("Esc"), Some(4));
+        assert_eq!(to_android_keycode("Enter"), Some(66));
+        assert_eq!(to_android_keycode("Backspace"), Some(67));
+        assert_eq!(to_android_keycode("Delete"), Some(112));
+        assert_eq!(to_android_keycode("Recents"), Some(187));
+        assert_eq!(to_android_keycode("VolumeUp"), Some(24));
+        assert_eq!(to_android_keycode("a"), Some(29));
+        assert_eq!(to_android_keycode("0"), Some(7));
+        assert_eq!(to_android_keycode("unknown_xyz"), None);
+
+        assert_eq!(escape_android_input_text("hello world\r\n"), "hello%sworld");
+
+        let (fx, fy, tx, ty, dur) = android_scroll_swipe_coords(Some(500), Some(1200), 0, -240);
+        assert_eq!((fx, fy, tx, dur), (500, 1200, 500, 280));
+        assert!(ty < fy, "negative delta_y should swipe finger upward to scroll down");
+        let (_, fy2, _, ty2, _) = android_scroll_swipe_coords(Some(500), Some(1200), 0, 240);
+        assert!(ty2 > fy2, "positive delta_y should swipe finger downward to scroll up");
     }
 }

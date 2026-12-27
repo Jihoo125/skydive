@@ -568,7 +568,9 @@ pub fn resolve_proposed_action(
             })
         }
         ProposedAction::KeyPress { key, .. } => {
-            if input_win32::parse_virtual_key(key).is_none() {
+            if input_win32::parse_virtual_key(key).is_none()
+                && !(cfg!(target_os = "android") && input_win32::to_android_keycode(key).is_some())
+            {
                 return Err(AppError::InvalidInput(format!("Unsupported key '{}'", key)));
             }
             Ok(ResolvedAction::KeyPress {
@@ -581,7 +583,9 @@ pub fn resolve_proposed_action(
                 return Err(AppError::InvalidInput("Hotkey cannot be empty".into()));
             }
             for k in keys {
-                if input_win32::parse_virtual_key(k).is_none() {
+                if input_win32::parse_virtual_key(k).is_none()
+                    && !(cfg!(target_os = "android") && input_win32::to_android_keycode(k).is_some())
+                {
                     return Err(AppError::InvalidInput(format!(
                         "Unsupported hotkey key '{}'",
                         k
@@ -1207,7 +1211,36 @@ impl InteractionBackend for Win32InteractionBackend {
                             AppError::Interaction(format!("Failed to launch '{}': {}", exe, e))
                         })
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(target_os = "android")]
+                    {
+                        let trimmed = exe.trim();
+                        // Component format e.g. `com.android.settings/.Settings`
+                        if trimmed.contains('/') && !trimmed.contains(' ') {
+                            if Command::new("/system/bin/am")
+                                .args(["start", "-n", trimmed])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {
+                                return Ok(());
+                            }
+                        }
+                        // Package name format e.g. `com.android.chrome`
+                        if trimmed.contains('.') && !trimmed.contains('/') && !trimmed.contains(' ') {
+                            if Command::new("/system/bin/monkey")
+                                .args(["-p", trimmed, "-c", "android.intent.category.LAUNCHER", "1"])
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {
+                                return Ok(());
+                            }
+                        }
+                        Command::new(&exe).args(&a).spawn().map(|_| ()).map_err(|e| {
+                            AppError::Interaction(format!("Failed to launch Android app '{}': {}", exe, e))
+                        })
+                    }
+                    #[cfg(not(any(target_os = "macos", target_os = "android")))]
                     {
                         Command::new(&exe).args(&a).spawn().map(|_| ()).map_err(|e| {
                             AppError::Interaction(format!("Failed to launch '{}': {}", exe, e))
