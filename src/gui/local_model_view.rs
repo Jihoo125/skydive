@@ -16,6 +16,7 @@ pub struct LocalModelViewState {
     pub release_tag: String,
     pub context_size: u32,
     pub confirm_install_open: bool,
+    pub confirm_auto_start: bool,
     pub remove_binaries: bool,
     pub remove_models: bool,
     pub remove_endpoint: bool,
@@ -34,6 +35,7 @@ impl Default for LocalModelViewState {
             release_tag: "latest".into(),
             context_size: 8192,
             confirm_install_open: false,
+            confirm_auto_start: true,
             remove_binaries: true,
             remove_models: true,
             remove_endpoint: true,
@@ -97,11 +99,12 @@ pub fn render_local_model_view(
         }
     }
 
-    let live_progress = core
+    let (live_progress, live_health) = core
         .live
         .lock()
         .ok()
-        .and_then(|g| g.local_llm_progress.clone());
+        .map(|g| (g.local_llm_progress.clone(), g.local_health.clone()))
+        .unwrap_or((None, None));
     let is_downloading = live_progress.as_ref().map(|pr| pr.active).unwrap_or(false);
 
     let Some(snap) = view.status.clone() else {
@@ -209,12 +212,28 @@ pub fn render_local_model_view(
                 }
 
                 ui.horizontal_wrapped(|ui| {
-                    if !is_running {
+                    if !binary_installed || !selected_installed {
                         if ui
                             .add_enabled(
-                                !view.busy && !is_downloading && binary_installed && selected_installed,
+                                !view.busy && !is_downloading,
                                 egui::Button::new(
-                                    egui::RichText::new("Start Local Server")
+                                    egui::RichText::new("⚡ 1-Click Setup & Start (Recommended)")
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(p.accent),
+                            )
+                            .clicked()
+                        {
+                            view.confirm_auto_start = true;
+                            view.confirm_install_open = true;
+                        }
+                    } else if !is_running {
+                        if ui
+                            .add_enabled(
+                                !view.busy && !is_downloading,
+                                egui::Button::new(
+                                    egui::RichText::new("▶ 1-Click Start & Use")
                                         .strong()
                                         .color(egui::Color32::WHITE),
                                 )
@@ -226,14 +245,15 @@ pub fn render_local_model_view(
                             let mgr = core.local_llm.clone();
                             let live = core.live.clone();
                             let sink = core.sink.clone();
+                            let target_model = view.selected_model_id.clone();
                             core.runtime.spawn(async move {
-                                match mgr.start_server(false).await {
+                                match mgr.one_click_switch_and_start_model(&target_model, false).await {
                                     Ok(_) => {
                                         if let Ok(mut g) = live.lock() {
                                             g.needs_refresh_local_llm = true;
                                             g.needs_refresh_endpoints = true;
                                             g.pending_toast = Some(ToastNotice::new(
-                                                "Managed localhost llama-server started and registered.",
+                                                format!("Started '{}' on 127.0.0.1 and set as default endpoint.", target_model),
                                                 ToastKind::Success,
                                             ));
                                         }
@@ -249,34 +269,93 @@ pub fn render_local_model_view(
                                 sink.wake_ui();
                             });
                         }
-                    } else if ui
-                        .add_enabled(
-                            !view.busy,
-                            egui::Button::new(
-                                egui::RichText::new("Stop Server")
-                                    .strong()
-                                    .color(egui::Color32::WHITE),
+                    } else {
+                        if ui
+                            .add_enabled(
+                                !view.busy,
+                                egui::Button::new(
+                                    egui::RichText::new("⏹ Stop Server")
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(p.danger),
                             )
-                            .fill(p.danger),
-                        )
-                        .clicked()
-                    {
-                        view.busy = true;
+                            .clicked()
+                        {
+                            view.busy = true;
+                            let mgr = core.local_llm.clone();
+                            let live = core.live.clone();
+                            let sink = core.sink.clone();
+                            core.runtime.spawn(async move {
+                                let _ = mgr.stop_server().await;
+                                if let Ok(mut g) = live.lock() {
+                                    g.needs_refresh_local_llm = true;
+                                    g.pending_toast = Some(ToastNotice::new(
+                                        "Managed local llama-server stopped.",
+                                        ToastKind::Info,
+                                    ));
+                                }
+                                sink.wake_ui();
+                            });
+                        }
+                        if ui
+                            .add_enabled(!view.busy, egui::Button::new("🔄 Restart"))
+                            .clicked()
+                        {
+                            view.busy = true;
+                            let mgr = core.local_llm.clone();
+                            let live = core.live.clone();
+                            let sink = core.sink.clone();
+                            let target_model = view.selected_model_id.clone();
+                            core.runtime.spawn(async move {
+                                match mgr.one_click_switch_and_start_model(&target_model, false).await {
+                                    Ok(_) => {
+                                        if let Ok(mut g) = live.lock() {
+                                            g.needs_refresh_local_llm = true;
+                                            g.needs_refresh_endpoints = true;
+                                            g.pending_toast = Some(ToastNotice::new(
+                                                format!("Restarted local server ({}).", target_model),
+                                                ToastKind::Success,
+                                            ));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut g) = live.lock() {
+                                            g.needs_refresh_local_llm = true;
+                                            g.pending_toast =
+                                                Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                                        }
+                                    }
+                                }
+                                sink.wake_ui();
+                            });
+                        }
+                    }
+
+                    if ui.add_enabled(!view.busy, egui::Button::new("🩺 Health Check")).clicked() {
                         let mgr = core.local_llm.clone();
                         let live = core.live.clone();
                         let sink = core.sink.clone();
                         core.runtime.spawn(async move {
-                            let _ = mgr.stop_server().await;
-                            if let Ok(mut g) = live.lock() {
-                                g.needs_refresh_local_llm = true;
-                                g.pending_toast = Some(ToastNotice::new(
-                                    "Managed local llama-server stopped.",
-                                    ToastKind::Info,
-                                ));
+                            match mgr.one_click_health_check().await {
+                                Ok(rep) => {
+                                    let kind = if rep.ok { ToastKind::Success } else { ToastKind::Info };
+                                    let msg = rep.summary.clone();
+                                    if let Ok(mut g) = live.lock() {
+                                        g.local_health = Some(rep);
+                                        g.pending_toast = Some(ToastNotice::new(msg, kind));
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut g) = live.lock() {
+                                        g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                                    }
+                                }
                             }
                             sink.wake_ui();
                         });
                     }
+
                     if ui
                         .button(if view.show_logs {
                             "Hide Logs"
@@ -288,6 +367,21 @@ pub fn render_local_model_view(
                         view.show_logs = !view.show_logs;
                     }
                 });
+
+                if let Some(health) = &live_health {
+                    ui.horizontal_wrapped(|ui| {
+                        badge_ui(
+                            ui,
+                            if health.ok { "HEALTH OK" } else { "CHECK ISSUES" },
+                            if health.ok { p.success } else { p.warning },
+                        );
+                        ui.label(
+                            egui::RichText::new(&health.summary)
+                                .size(11.0)
+                                .color(if health.ok { p.success } else { p.warning }),
+                        );
+                    });
+                }
 
                 if view.show_logs {
                     ui.code(if snap.server.logs.is_empty() {
@@ -465,6 +559,59 @@ pub fn render_local_model_view(
                                     .size(11.0)
                                     .color(p.text_muted),
                                 );
+
+                                // Per-model 1-Click Switch / Download & Start action button
+                                let is_active_running = is_running
+                                    && snap.server.model_id.as_deref() == Some(rec.model.id.as_str());
+                                if is_active_running {
+                                    badge_ui(ui, "Active Now", p.success);
+                                } else if is_dl && binary_installed {
+                                    if ui
+                                        .add_enabled(
+                                            !view.busy && !is_downloading,
+                                            egui::Button::new("⚡ 1-Click Switch & Start").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        view.busy = true;
+                                        view.selected_model_id = rec.model.id.clone();
+                                        let mgr = core.local_llm.clone();
+                                        let live = core.live.clone();
+                                        let sink = core.sink.clone();
+                                        let mid = rec.model.id.clone();
+                                        core.runtime.spawn(async move {
+                                            match mgr.one_click_switch_and_start_model(&mid, false).await {
+                                                Ok(_) => {
+                                                    if let Ok(mut g) = live.lock() {
+                                                        g.needs_refresh_local_llm = true;
+                                                        g.needs_refresh_endpoints = true;
+                                                        g.pending_toast = Some(ToastNotice::new(
+                                                            format!("Switched & started local model '{}'.", mid),
+                                                            ToastKind::Success,
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    if let Ok(mut g) = live.lock() {
+                                                        g.needs_refresh_local_llm = true;
+                                                        g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                                                    }
+                                                }
+                                            }
+                                            sink.wake_ui();
+                                        });
+                                    }
+                                } else if ui
+                                    .add_enabled(
+                                        !view.busy && !is_downloading,
+                                        egui::Button::new("⬇ Download & Start").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    view.selected_model_id = rec.model.id.clone();
+                                    view.confirm_auto_start = true;
+                                    view.confirm_install_open = true;
+                                }
                             });
                             ui.label(
                                 egui::RichText::new(format!("{} — {}", rec.model.tier_label, rec.rationale))
@@ -554,9 +701,19 @@ pub fn render_local_model_view(
                                 .strong()
                                 .color(p.warning),
                             );
+                            ui.checkbox(
+                                &mut view.confirm_auto_start,
+                                "Automatically start llama-server & set as default endpoint when finished",
+                            );
                             ui.horizontal(|ui| {
-                                if ui.button("Confirm & Start Download").clicked() {
+                                let btn_txt = if view.confirm_auto_start {
+                                    "Confirm, Download & Start"
+                                } else {
+                                    "Confirm & Download Only"
+                                };
+                                if ui.button(btn_txt).clicked() {
                                     view.confirm_install_open = false;
+                                    let auto_start = view.confirm_auto_start;
                                     let req = LocalLlmInstallRequest {
                                         confirmed: true,
                                         model_id: Some(view.selected_model_id.clone()),
@@ -579,12 +736,22 @@ pub fn render_local_model_view(
                                         sink_p.wake_ui();
                                     });
                                     core.runtime.spawn(async move {
-                                        match mgr.install(req, Some(cb)).await {
+                                        let outcome = if auto_start {
+                                            mgr.one_click_setup_and_start(req, false, Some(cb)).await
+                                        } else {
+                                            mgr.install(req, Some(cb)).await
+                                        };
+                                        match outcome {
                                             Ok(_) => {
                                                 if let Ok(mut g) = live.lock() {
                                                     g.needs_refresh_local_llm = true;
+                                                    g.needs_refresh_endpoints = true;
                                                     g.pending_toast = Some(ToastNotice::new(
-                                                        "Downloaded llama.cpp & vision model + mmproj.",
+                                                        if auto_start {
+                                                            "1-Click Local Model ready! llama-server started and selected as default."
+                                                        } else {
+                                                            "Downloaded llama.cpp & vision model + mmproj."
+                                                        },
                                                         ToastKind::Success,
                                                     ));
                                                 }

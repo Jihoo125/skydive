@@ -4,6 +4,7 @@ pub mod ocr;
 pub mod privacy_blur;
 pub mod som;
 pub mod uia;
+pub mod video_stream;
 pub mod windows_info;
 
 use crate::error::AppResult;

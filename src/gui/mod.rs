@@ -219,6 +219,51 @@ impl SkydiveNativeApp {
                 self.settings.agent.step_by_step_mode = !self.settings.agent.step_by_step_mode;
                 self.save_settings();
             }
+            ModalAction::ToggleVideoStream => {
+                self.settings.capture.video_stream_enabled =
+                    !self.settings.capture.video_stream_enabled;
+                self.save_settings();
+                self.notify(
+                    if self.settings.capture.video_stream_enabled {
+                        format!(
+                            "Video Streaming Model mode ON ({:.1} fps, up to {} frames/turn).",
+                            self.settings.capture.video_stream_fps,
+                            self.settings.capture.video_stream_max_frames
+                        )
+                    } else {
+                        "Video Streaming Model mode OFF (single screenshot per turn).".into()
+                    },
+                    ToastKind::Info,
+                );
+            }
+            ModalAction::CheckForUpdates => {
+                self.trigger_update_check();
+                self.settings_section = SettingsSection::Diagnostics;
+                self.settings_open = true;
+            }
+            ModalAction::LocalOneClickHealthCheck => {
+                let mgr = self.core.local_llm.clone();
+                let live = self.core.live.clone();
+                let sink = self.core.sink.clone();
+                self.core.runtime.spawn(async move {
+                    match mgr.one_click_health_check().await {
+                        Ok(rep) => {
+                            let kind = if rep.ok { ToastKind::Success } else { ToastKind::Info };
+                            let msg = rep.summary.clone();
+                            if let Ok(mut g) = live.lock() {
+                                g.local_health = Some(rep);
+                                g.pending_toast = Some(ToastNotice::new(msg, kind));
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = live.lock() {
+                                g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                            }
+                        }
+                    }
+                    sink.wake_ui();
+                });
+            }
             ModalAction::StartLocalServer => {
                 let mgr = self.core.local_llm.clone();
                 let live = self.core.live.clone();
@@ -277,6 +322,36 @@ impl SkydiveNativeApp {
         }
     }
 
+    fn trigger_update_check(&self) {
+        let logger = self.core.logger.clone();
+        let live = self.core.live.clone();
+        let sink = self.core.sink.clone();
+        self.core.runtime.spawn(async move {
+            match crate::update::check_github_latest_release(&logger).await {
+                Ok(res) => {
+                    let msg = if res.update_available {
+                        format!(
+                            "Update v{} available! Open Settings -> Diagnostics to download & verify.",
+                            res.latest_version
+                        )
+                    } else {
+                        format!("Open Skydive v{} is up to date.", res.current_version)
+                    };
+                    if let Ok(mut g) = live.lock() {
+                        g.update_check = Some(res);
+                        g.pending_toast = Some(ToastNotice::new(msg, ToastKind::Success));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = live.lock() {
+                        g.pending_toast = Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                    }
+                }
+            }
+            sink.wake_ui();
+        });
+    }
+
     fn selected_endpoint_opt(&self) -> Option<String> {
         if self.active_endpoint_id.is_empty() {
             None
@@ -321,6 +396,12 @@ impl SkydiveNativeApp {
                 }
                 Ok(SlashAction::ToggleMiniMode) => {
                     self.mini_mode = !self.mini_mode;
+                }
+                Ok(SlashAction::ToggleVideoStream) => {
+                    self.apply_modal_action(ModalAction::ToggleVideoStream);
+                }
+                Ok(SlashAction::CheckUpdates) => {
+                    self.apply_modal_action(ModalAction::CheckForUpdates);
                 }
                 Ok(SlashAction::EnqueueTask(task)) => {
                     let _g = self.core.runtime.enter();
@@ -399,7 +480,7 @@ impl SkydiveNativeApp {
                 }
                 Ok(SlashAction::ShowHelp) => {
                     self.notify(
-                        "Slash commands: /dry /step /blur /mini /queue <task> /clearqueue /memory <fact> /profile <strict|balanced|power> /cost /stats /clear",
+                        "Slash commands: /dry /step /blur /mini /stream /update /queue <task> /clearqueue /memory <fact> /profile <strict|balanced|power> /cost /stats /clear",
                         ToastKind::Info,
                     );
                 }
@@ -478,6 +559,64 @@ impl SkydiveNativeApp {
                         if ui.button("Palette (Ctrl+P)").clicked() {
                             self.palette.open = !self.palette.open;
                             self.palette.just_opened = self.palette.open;
+                        }
+
+                        // Built-in Updater header pill
+                        let avail_ver = self
+                            .core
+                            .live
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.update_check
+                                    .as_ref()
+                                    .filter(|u| u.update_available)
+                                    .map(|u| u.latest_version.clone())
+                            });
+                        if let Some(ver) = avail_ver {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(format!("Update v{}", ver))
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(p.success),
+                                )
+                                .clicked()
+                            {
+                                self.settings_section = SettingsSection::Diagnostics;
+                                self.settings_open = true;
+                            }
+                        } else if ui.button("Updates").clicked() {
+                            self.trigger_update_check();
+                            self.settings_section = SettingsSection::Diagnostics;
+                            self.settings_open = true;
+                        }
+
+                        // 1-Click Local Model header shortcut
+                        if ui.button("Local AI").clicked() {
+                            self.settings_section = SettingsSection::LocalModel;
+                            self.settings_open = true;
+                        }
+
+                        // Video Streaming Model live toggle pill
+                        let stream_on = self.settings.capture.video_stream_enabled;
+                        let stream_btn = if stream_on {
+                            egui::Button::new(
+                                egui::RichText::new(format!(
+                                    "Stream: {:.1}fps",
+                                    self.settings.capture.video_stream_fps
+                                ))
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                            )
+                            .fill(p.accent)
+                        } else {
+                            egui::Button::new("Video Stream")
+                        };
+                        if ui.add(stream_btn).clicked() {
+                            self.apply_modal_action(ModalAction::ToggleVideoStream);
                         }
 
                         let next_theme = if self.settings.appearance.theme.eq_ignore_ascii_case("light") {

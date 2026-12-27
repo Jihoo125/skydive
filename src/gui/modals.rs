@@ -22,8 +22,11 @@ pub enum ModalAction {
     ToggleMiniMode,
     ToggleDryRun,
     ToggleStepByStep,
+    ToggleVideoStream,
+    CheckForUpdates,
     StartLocalServer,
     StopLocalServer,
+    LocalOneClickHealthCheck,
     WorkflowsChanged,
 }
 
@@ -177,6 +180,24 @@ pub fn filter_palette_entries(
             title: "Local Model: Stop Managed Server".into(),
             subtitle: "Gracefully stop managed llama-server process".into(),
             action: ModalAction::StopLocalServer,
+        },
+        PaletteEntry {
+            group: "Local LLM",
+            title: "Local Model: 1-Click Health Check".into(),
+            subtitle: "Verify binary, GGUF + mmproj files, and localhost /health".into(),
+            action: ModalAction::LocalOneClickHealthCheck,
+        },
+        PaletteEntry {
+            group: "Action",
+            title: "Toggle Video Streaming Model Mode".into(),
+            subtitle: "Stream chronological motion-filtered keyframes to vision models".into(),
+            action: ModalAction::ToggleVideoStream,
+        },
+        PaletteEntry {
+            group: "Action",
+            title: "Check for Open Skydive Updates".into(),
+            subtitle: "Query GitHub Releases & download SHA-256 verified updates".into(),
+            action: ModalAction::CheckForUpdates,
         },
         PaletteEntry {
             group: "Action",

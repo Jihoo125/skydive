@@ -77,6 +77,14 @@ impl AiMessage {
         }
     }
 
+    pub fn user_with_images(text: impl Into<String>, images: Vec<AiImage>) -> Self {
+        Self {
+            role: AiRole::User,
+            text: text.into(),
+            images,
+        }
+    }
+
     pub fn assistant(text: impl Into<String>) -> Self {
         Self {
             role: AiRole::Assistant,

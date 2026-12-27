@@ -355,6 +355,9 @@ pub fn render_endpoints_view(
                                 if ep.capabilities.supports_vision {
                                     badge_ui(ui, "Vision", p.purple);
                                 }
+                                if ep.capabilities.supports_vision && ep.capabilities.supports_video_stream {
+                                    badge_ui(ui, "Video Stream", p.accent);
+                                }
                             });
                             ui.label(
                                 egui::RichText::new(format!(
@@ -481,10 +484,20 @@ pub fn render_endpoints_view(
 
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut state.draft.capabilities.supports_vision, "Vision");
+                    ui.checkbox(&mut state.draft.capabilities.supports_video_stream, "Video Stream");
                     ui.checkbox(&mut state.draft.capabilities.supports_streaming, "Streaming");
                     ui.checkbox(&mut state.draft.capabilities.supports_structured_json, "JSON");
                     ui.checkbox(&mut state.draft.capabilities.supports_tool_calling, "Tools");
                 });
+                if state.draft.capabilities.supports_vision && state.draft.capabilities.supports_video_stream {
+                    let mut max_vf = state.draft.capabilities.max_video_frames_per_turn.unwrap_or(4);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Max video frames/turn:").size(11.5));
+                        if ui.add(egui::DragValue::new(&mut max_vf).range(1..=8)).changed() {
+                            state.draft.capabilities.max_video_frames_per_turn = Some(max_vf);
+                        }
+                    });
+                }
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut state.use_temperature, "Temperature:");

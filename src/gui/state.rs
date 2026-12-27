@@ -3,13 +3,14 @@ use crate::ai::EndpointManager;
 use crate::cli::default_app_data_dir;
 use crate::error::AppResult;
 use crate::local_llm::installer::LocalLlmProgressEvent;
-use crate::local_llm::LocalLlmManager;
+use crate::local_llm::{LocalHealthReport, LocalLlmManager};
 use crate::logging::DiagnosticLogger;
 use crate::models::{AppSettings, TaskEventRecord};
 use crate::overlay::OverlayUpdatePayload;
 use crate::perception::DesktopObservation;
 use crate::storage::credentials::default_credential_store;
 use crate::storage::Database;
+use crate::update::{UpdateCheckResult, UpdateDownloadProgress, UpdateDownloadResult};
 use crate::vault::CredentialVault;
 use crate::voice::VoiceService;
 use eframe::egui;
@@ -17,6 +18,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 const MAX_LIVE_EVENTS: usize = 300;
 const MAX_OBSERVATION_HISTORY: usize = 10;
@@ -73,6 +75,11 @@ pub struct LiveGuiState {
     pub observation_history: VecDeque<DesktopObservation>,
     pub overlay: Option<OverlayUpdatePayload>,
     pub local_llm_progress: Option<LocalLlmProgressEvent>,
+    pub local_health: Option<LocalHealthReport>,
+    pub update_check: Option<UpdateCheckResult>,
+    pub update_progress: Option<UpdateDownloadProgress>,
+    pub update_downloaded: Option<UpdateDownloadResult>,
+    pub update_cancel: Option<CancellationToken>,
     pub pending_toast: Option<ToastNotice>,
     pub needs_refresh_endpoints: bool,
     pub needs_refresh_sessions: bool,

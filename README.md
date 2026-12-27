@@ -157,6 +157,12 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
     - **macOS 27 Apple Silicon (`xcode-27` / `aarch64-apple-darwin`)**: Added full native build, runtime test verification, and release packaging on **macOS 27 Apple Silicon** (building universal `MACOSX_DEPLOYMENT_TARGET=14.0` arm64 binaries spanning macOS 14 Sonoma, 15 Sequoia, 26 Tahoe, and 27) alongside macOS 26 Tahoe runtime verification and macOS 14–26 Intel x64 support.
     - **Apple Silicon AMFI-Compliant Signed Installer Bundles (`Open Skydive Installer.app`)**: Introduced standalone SHA-256-verified `.skydinst` payload containers (`--pack-payload` → `Contents/Resources/installer-payload.skydinst`) and automatic ad-hoc `codesign --force --deep --sign -` signing for both `Open Skydive.app` and `Open Skydive Installer.app`, preventing Apple Silicon Mach-O signature invalidation (`SIGKILL`) on macOS 14–27.
     - **CI Test & Process Lifecycle Fixes**: Fixed the mocked `llama.cpp` release integration test to serve `macos-arm64` and `macos-x64` archives, eliminated Unix zombie-process race conditions in `is_managed_process_alive` / `stop_sync` (`process.rs`), and added structured CI error annotations across all 5 runners.
+  - **Built-in SHA-256 Verified Updater, Video Streaming Model Support, 1-Click Local Model Management & Transactional Move Safety (v0.8.3)**:
+    - **Built-in Cross-Platform Self-Updater (`src/update.rs`, GUI & `skydive update`)**: Automatically detects the right official release package for Windows x64, Linux x64, macOS Apple Silicon (`arm64`), or macOS Intel (`x64`), streams downloads with progress & cancel controls, strictly verifies `SHA256SUMS.txt` and embedded `SKYDINST` payload integrity (failing closed on mismatch), and launches the verified installer directly from the GUI header/Diagnostics panel or via `skydive update check|download|apply`.
+    - **Video Streaming Model Engine (`src/perception/video_stream.rs`)**: Adds opt-in continuous motion-filtered temporal desktop streaming (`0.25–4.0 fps`, dHash motion gating to skip static frames, Privacy Blur & blocked-window shielded) with dual packaging modes — **Temporal Multi-Frame Stream** (ordered chronological frames across OpenAI, Responses, Anthropic, Gemini, and local Qwen3.5-VL/Qwen4-VL) and **Storyboard Contact Sheet** (single stitched JPEG grid for 1-image models) — controllable via the header `Video Stream` toggle, `/stream`, Settings → Capture, Endpoints capability flags, and `skydive config set video_stream_*`.
+    - **1-Click Local Model Management (`llama.cpp`)**: Adds **1-Click Setup & Start** (confirmed auto-select of hardware top pick + binary/model/mmproj download + localhost server start + default endpoint activation), per-model **1-Click Switch & Start**, **Restart**, and **1-Click Health Check** in both the GUI (`Local AI` header button, Local Model Console, `Ctrl+P` Command Palette) and CLI (`skydive local quickstart --yes`, `skydive local use <model>`, `skydive local health`).
+    - **Transactional Move/Rename Overwrite Protection (PR #8)**: Prevents data loss in `safe_move_or_rename_path` (`src/perception/fs_tools.rs`) by rejecting canonicalized same-path self-moves before any overwrite and staging overwritten destinations to a sibling rollback backup until `rename` succeeds.
+    - **Complete Windows Release Staging Fix**: Fixed PowerShell GUI-subsystem synchronous invocation (`Start-Process -Wait -PassThru`) in Windows CI so portable `open-skydive-*-windows-x64.exe` and `skydive-*-windows-x64.exe` binaries always ship alongside `Open-Skydive_*_x64-setup.exe`.
 
 - **Native Windows Desktop Perception & Interaction**
   - High-DPI per-monitor-v2 aware screen capture with multi-monitor support and configurable resolution/JPEG/PNG quality.
@@ -193,24 +199,24 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
 ### Installation (Windows x64, Linux x64 & macOS 14–27 — Apple Silicon & Intel)
 
 #### Windows 10/11 x64 (Pure-Rust Custom Installer, GUI + `skydive` CLI)
-1. Download `Open-Skydive_0.8.2_x64-setup.exe` (our 100% Pure-Rust Fluent self-extracting installer bundling GUI + CLI + SHA-256 verification + built-in Uninstaller/Repair + optional PATH setup), `open-skydive-0.8.2-windows-x64.exe` (portable GUI), or `skydive-0.8.2-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
-2. Run `Open-Skydive_0.8.2_x64-setup.exe` (or deploy silently with `--install --silent --add-to-path --log install.log`) — no administrator/UAC elevation required. Toggle PATH anytime inside **Settings → Logs & Diagnostics**, via `Uninstall.exe`, or via `skydive path install` / `skydive path uninstall`.
-3. Open a new terminal and verify with `skydive doctor`, or launch **Open Skydive** and configure **Settings → AI Endpoints** (or choose the optional **Use Local Model (auto-install llama.cpp)** setup in Quick Start).
+1. Download `Open-Skydive_0.8.3_x64-setup.exe` (our 100% Pure-Rust Fluent self-extracting installer bundling GUI + CLI + SHA-256 verification + built-in Uninstaller/Repair + optional PATH setup), `open-skydive-0.8.3-windows-x64.exe` (portable GUI), or `skydive-0.8.3-windows-x64.exe` (standalone CLI) from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+2. Run `Open-Skydive_0.8.3_x64-setup.exe` (or deploy silently with `--install --silent --add-to-path --log install.log`) — no administrator/UAC elevation required. Toggle PATH anytime inside **Settings → Logs & Diagnostics**, via `Uninstall.exe`, or via `skydive path install` / `skydive path uninstall`.
+3. Open a new terminal and verify with `skydive doctor`, check/install future updates with `skydive update check` / `skydive update apply --yes`, or launch **Open Skydive** and configure **Settings → AI Endpoints** (or choose the optional **1-Click Local Model** setup in Quick Start).
 
 #### macOS 14 Sonoma / 15 Sequoia / 26 Tahoe / 27 (Apple Silicon `arm64`) & macOS 14–26 (Intel `x64`)
 1. Download for your Mac from [GitHub Releases](https://github.com/Jihoo125/skydive/releases):
-   - **Apple Silicon (M1–M4+, macOS 14/15/26/27)**: `Open-Skydive_0.8.2_macos-arm64-installer.tar.gz` (signed `Open Skydive Installer.app` with Pure-Rust Fluent GUI + CLI + PATH setup), `Open-Skydive_0.8.2_macos-arm64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.2-macos-arm64`.
-   - **Intel Mac (`x86_64`, macOS 14/15/26)**: `Open-Skydive_0.8.2_macos-x64-installer.tar.gz` (signed `Open Skydive Installer.app`), `Open-Skydive_0.8.2_macos-x64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.2-macos-x64`.
+   - **Apple Silicon (M1–M4+, macOS 14/15/26/27)**: `Open-Skydive_0.8.3_macos-arm64-installer.tar.gz` (signed `Open Skydive Installer.app` with Pure-Rust Fluent GUI + CLI + PATH setup), `Open-Skydive_0.8.3_macos-arm64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.3-macos-arm64`.
+   - **Intel Mac (`x86_64`, macOS 14/15/26)**: `Open-Skydive_0.8.3_macos-x64-installer.tar.gz` (signed `Open Skydive Installer.app`), `Open-Skydive_0.8.3_macos-x64.tar.gz` (standalone signed `Open Skydive.app`), or standalone `skydive-0.8.3-macos-x64`.
 2. Extract and run the signed installer (e.g. Apple Silicon):
    ```bash
-   tar -xzf Open-Skydive_0.8.2_macos-arm64-installer.tar.gz
+   tar -xzf Open-Skydive_0.8.3_macos-arm64-installer.tar.gz
    open "Open Skydive Installer.app"
    ```
    *(Optional Homebrew helpers for faster mouse clicks & local OCR: `brew install cliclick tesseract`.)*
 3. Grant **Screen Recording** and **Accessibility** permissions in **System Settings → Privacy & Security** when prompted, then run `skydive doctor` or launch **Open Skydive** from `~/Applications`!
 
 #### Linux x64 (Pure-Rust Custom Installer, `.deb` & Standalone GUI + `skydive` CLI)
-1. Download `open-skydive-0.8.2-linux-x64-setup` (pure-Rust Fluent self-extracting installer), `open-skydive_0.8.2_amd64.deb`, `open-skydive-0.8.2-linux-x64`, or `skydive-0.8.2-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
+1. Download `open-skydive-0.8.3-linux-x64-setup` (pure-Rust Fluent self-extracting installer), `open-skydive_0.8.3_amd64.deb`, `open-skydive-0.8.3-linux-x64`, or `skydive-0.8.3-linux-x64` from [GitHub Releases](https://github.com/Jihoo125/skydive/releases).
 2. Install desktop helper packages for full screen capture, input, OCR, and keyring support:
    ```bash
    # X11 (Ubuntu / Debian)
@@ -219,7 +225,7 @@ Prompt: *"open a terminal and install and run neofetch"* — running on Windows 
    # Wayland (Ubuntu / Debian)
    sudo apt install grim wl-clipboard wtype ydotool wlr-randr tesseract-ocr libsecret-tools gnome-keyring
    ```
-3. Run `chmod +x open-skydive-0.8.2-linux-x64-setup && ./open-skydive-0.8.2-linux-x64-setup` (user-local install with XDG `.desktop` + PATH) or install the `.deb` package (`sudo apt install ./open-skydive_0.8.2_amd64.deb`), then run `skydive doctor` or `open-skydive`!
+3. Run `chmod +x open-skydive-0.8.3-linux-x64-setup && ./open-skydive-0.8.3-linux-x64-setup` (user-local install with XDG `.desktop` + PATH) or install the `.deb` package (`sudo apt install ./open-skydive_0.8.3_amd64.deb`), then run `skydive doctor` or `open-skydive`!
 
 ### Example Custom Endpoint Configuration
 

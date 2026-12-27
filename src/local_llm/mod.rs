@@ -16,9 +16,10 @@ use crate::local_llm::installer::{
     InstalledModelManifest, LocalLlmPaths, LocalLlmProgressEvent, ProgressCallback,
 };
 use crate::local_llm::process::{
-    allocate_localhost_port, read_runtime_file, remove_runtime_file, spawn_detached_cli_server,
-    terminate_verified_pid, write_runtime_file, LlamaProcessController, LlamaServerLaunchConfig,
-    ProcessStatusView, LOCALHOST_BIND_ADDR,
+    allocate_localhost_port, is_managed_process_alive, probe_local_server_health,
+    read_runtime_file, remove_runtime_file, spawn_detached_cli_server, terminate_verified_pid,
+    write_runtime_file, LlamaProcessController, LlamaServerLaunchConfig, ProcessStatusView,
+    LOCALHOST_BIND_ADDR,
 };
 pub use crate::local_llm::process::LocalServerState;
 use crate::logging::DiagnosticLogger;
@@ -71,6 +72,20 @@ pub struct LocalLlmUninstallRequest {
     pub remove_binaries: bool,
     pub remove_models: bool,
     pub remove_endpoint: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalHealthReport {
+    pub ok: bool,
+    pub binary_ok: bool,
+    pub model_ok: bool,
+    pub server_running: bool,
+    pub endpoint_registered: bool,
+    pub health_probe_ok: bool,
+    pub active_model_id: String,
+    pub endpoint_url: Option<String>,
+    pub summary: String,
+    pub issues: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,6 +500,8 @@ impl LocalLlmManager {
         cfg.output_cost_per_1m_usd = Some(0.0);
         cfg.capabilities = ModelCapabilities {
             supports_vision: true,
+            supports_video_stream: true,
+            max_video_frames_per_turn: Some(4),
             image_max_dimension: Some(1280),
             image_max_bytes: Some(2 * 1024 * 1024),
             supports_structured_json: true,
@@ -616,6 +633,220 @@ impl LocalLlmManager {
 
     pub fn stop_server_sync(&self) {
         self.inner.process.stop_sync();
+    }
+
+    /// 1-Click Local Model Setup & Start:
+    /// Auto-selects the hardware top-recommended model (if none specified), installs `llama.cpp`
+    /// + matching GGUF/mmproj vision pair when not yet installed, starts `llama-server` on
+    /// `127.0.0.1`, registers it via the OpenAI-compatible adapter, and sets it as default endpoint.
+    /// Still strictly requires explicit `req.confirmed == true` before downloading.
+    pub async fn one_click_setup_and_start(
+        &self,
+        mut req: LocalLlmInstallRequest,
+        detached_for_cli: bool,
+        external_progress: Option<ProgressCallback>,
+    ) -> AppResult<LocalLlmStatusSnapshot> {
+        if !req.confirmed {
+            return Err(AppError::InvalidInput(
+                "Explicit confirmation is required before running 1-click local model setup."
+                    .into(),
+            ));
+        }
+
+        // Resolve hardware top-pick model automatically if caller didn't specify one
+        let snap = self.get_status()?;
+        let target_model_id = req
+            .model_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                snap.recommendations
+                    .iter()
+                    .find(|r| r.is_top_pick)
+                    .map(|r| r.model.id.clone())
+            })
+            .unwrap_or_else(|| snap.settings.selected_model_id.clone());
+
+        let need_binary = snap.installed_binary.is_none() || req.force_reinstall_binary;
+        let need_model = !snap
+            .installed_models
+            .iter()
+            .any(|m| m.model_id == target_model_id);
+
+        if need_binary || need_model {
+            req.model_id = Some(target_model_id.clone());
+            req.install_binary = need_binary;
+            req.install_model = need_model;
+            self.install(req, external_progress).await?;
+        } else {
+            let mut full = self.inner.db.load_settings()?;
+            full.local_llm.selected_model_id = target_model_id.clone();
+            self.inner.db.save_settings(&full)?;
+        }
+
+        // If another model is already running, restart cleanly onto target_model_id
+        let cur = self.inner.process.status_snapshot();
+        if matches!(cur.status, LocalServerState::Running | LocalServerState::Starting) {
+            if cur.model_id.as_deref() != Some(target_model_id.as_str()) {
+                let _ = self.stop_server().await;
+            } else {
+                // Already running the requested model: make sure endpoint is default and return!
+                if let Some(ep_id) = self.inner.db.load_settings()?.local_llm.managed_endpoint_id {
+                    let _ = self.inner.endpoints.set_default_endpoint(&ep_id);
+                }
+                return self.get_status();
+            }
+        }
+
+        let started = self.start_server(detached_for_cli).await?;
+        if let Some(ep_id) = &started.settings.managed_endpoint_id {
+            let _ = self.inner.endpoints.set_default_endpoint(ep_id);
+        }
+        self.get_status()
+    }
+
+    /// 1-Click Switch & Start: switches to an already-installed local vision model,
+    /// cleanly restarts `llama-server` on `127.0.0.1`, updates the registered endpoint, and makes it default.
+    pub async fn one_click_switch_and_start_model(
+        &self,
+        model_id: &str,
+        detached_for_cli: bool,
+    ) -> AppResult<LocalLlmStatusSnapshot> {
+        let target = model_id.trim();
+        if target.is_empty() {
+            return Err(AppError::InvalidInput("Model ID cannot be empty.".into()));
+        }
+        let manifest = load_installed_model_manifest(&self.inner.paths, target).ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "Model '{}' is not installed yet. Download it first before switching.",
+                target
+            ))
+        })?;
+        validate_installed_model_files(&self.inner.paths, &manifest)?;
+
+        let cur = self.inner.process.status_snapshot();
+        if matches!(cur.status, LocalServerState::Running | LocalServerState::Starting) {
+            let _ = self.stop_server().await;
+        }
+
+        let mut full = self.inner.db.load_settings()?;
+        full.local_llm.selected_model_id = target.to_string();
+        full.local_llm.enabled = true;
+        self.inner.db.save_settings(&full)?;
+
+        let started = self.start_server(detached_for_cli).await?;
+        if let Some(ep_id) = &started.settings.managed_endpoint_id {
+            let _ = self.inner.endpoints.set_default_endpoint(ep_id);
+        }
+        self.get_status()
+    }
+
+    /// 1-Click Health Check: verifies installed binary, model + mmproj files on disk,
+    /// live localhost `/health` responsiveness, and OpenAI-compatible endpoint registration.
+    pub async fn one_click_health_check(&self) -> AppResult<LocalHealthReport> {
+        let snap = self.get_status()?;
+        let mut issues = Vec::new();
+
+        let binary_ok = match &snap.installed_binary {
+            Some(b) => {
+                if Path::new(&b.executable_path).is_file() {
+                    true
+                } else {
+                    issues.push(format!(
+                        "Installed llama-server binary missing at '{}'.",
+                        b.executable_path
+                    ));
+                    false
+                }
+            }
+            None => {
+                issues.push("llama.cpp binary is not installed yet.".into());
+                false
+            }
+        };
+
+        let active_model_id = snap.settings.selected_model_id.clone();
+        let model_ok = match load_installed_model_manifest(&self.inner.paths, &active_model_id) {
+            Some(m) => match validate_installed_model_files(&self.inner.paths, &m) {
+                Ok(()) => true,
+                Err(e) => {
+                    issues.push(e.to_string());
+                    false
+                }
+            },
+            None => {
+                issues.push(format!(
+                    "Selected model '{}' (GGUF + mmproj) is not downloaded yet.",
+                    active_model_id
+                ));
+                false
+            }
+        };
+
+        let server_running = matches!(snap.server.status, LocalServerState::Running)
+            && snap
+                .server
+                .pid
+                .zip(snap.installed_binary.as_ref())
+                .map(|(pid, b)| {
+                    let exe = Path::new(&b.executable_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("llama-server");
+                    is_managed_process_alive(pid, exe)
+                })
+                .unwrap_or(true);
+
+        let health_probe_ok = if let Some(port) = snap.server.port {
+            if server_running {
+                let live_ok = probe_local_server_health(port).await;
+                if !live_ok {
+                    issues.push(format!(
+                        "llama-server process is running on port {}, but http://127.0.0.1:{}/health did not respond.",
+                        port, port
+                    ));
+                }
+                live_ok
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let endpoint_registered = snap.managed_endpoint_exists;
+        if server_running && !endpoint_registered {
+            issues.push("Managed local endpoint is missing from SQLite endpoints list.".into());
+        }
+
+        let ok = binary_ok && model_ok && (!server_running || (health_probe_ok && endpoint_registered));
+        let summary = if ok && server_running {
+            format!(
+                "Healthy: {} running & responding on {} (binary + GGUF + mmproj verified).",
+                active_model_id,
+                snap.server.endpoint_url.as_deref().unwrap_or("127.0.0.1")
+            )
+        } else if ok {
+            format!(
+                "Ready to start: {} binary & GGUF + mmproj files verified (server currently stopped).",
+                active_model_id
+            )
+        } else {
+            format!("Local LLM check found {} issue(s): {}", issues.len(), issues.join(" | "))
+        };
+
+        Ok(LocalHealthReport {
+            ok,
+            binary_ok,
+            model_ok,
+            server_running,
+            endpoint_registered,
+            health_probe_ok,
+            active_model_id,
+            endpoint_url: snap.server.endpoint_url,
+            summary,
+            issues,
+        })
     }
 
     /// Selective, confirmation-gated uninstall strictly confined to `app_data_dir/local_llm/`.

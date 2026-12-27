@@ -19,6 +19,9 @@ use crate::perception::fs_tools::{
     safe_move_or_rename_path, safe_read_text_file, safe_search_in_files, safe_write_text_file,
 };
 use crate::perception::privacy_blur::is_sensitive_question;
+use crate::perception::video_stream::{
+    spawn_background_video_sampler, VideoStreamBuffer, VideoStreamMode,
+};
 use crate::perception::{format_observation_for_model, observe_desktop, DesktopObservation};
 use crate::safety::{
     assess_action_full, detect_prompt_injection, ApprovalDecision, ApprovalGate,
@@ -145,12 +148,21 @@ pub trait PerceptionProvider: Send + Sync {
         previous_hash: Option<String>,
         include_ocr: bool,
     ) -> AppResult<DesktopObservation>;
+
+    /// Returns true for live OS perception providers where background video-stream frame sampling is safe.
+    fn supports_background_video_sampling(&self) -> bool {
+        false
+    }
 }
 
 pub struct WindowsPerceptionProvider;
 
 #[async_trait]
 impl PerceptionProvider for WindowsPerceptionProvider {
+    fn supports_background_video_sampling(&self) -> bool {
+        true
+    }
+
     async fn observe(
         &self,
         capture_settings: CaptureSettings,
@@ -760,6 +772,31 @@ impl TaskOrchestrator {
         let mut unchanged_streak = 0u32;
         let mut active_endpoint_id = endpoint_id.clone();
 
+        // Video Streaming Model temporal frame ring buffer (motion-filtered keyframes)
+        let init_settings = self.db.load_settings().unwrap_or_default();
+        let init_capture = init_settings.capture.clone();
+        let video_mode = VideoStreamMode::parse_loose(&init_capture.video_stream_mode);
+        let video_buffer = VideoStreamBuffer::new(
+            init_capture.video_stream_max_frames.clamp(2, 8).max(4),
+            init_capture.video_stream_motion_threshold,
+            video_mode,
+            init_capture.video_stream_fps,
+        );
+        let sampler_cancel = cancel.child_token();
+        let _video_sampler_handle = if init_capture.video_stream_enabled
+            && init_settings.observation.allow_screen_capture
+            && self.perception.supports_background_video_sampling()
+        {
+            Some(spawn_background_video_sampler(
+                video_buffer.clone(),
+                init_capture.clone(),
+                init_settings.observation.clone(),
+                sampler_cancel.clone(),
+            ))
+        } else {
+            None
+        };
+
         let loop_result: AppResult<String> = async {
             for step in 1..=max_steps {
                 pause.wait_if_paused(&cancel).await?;
@@ -944,6 +981,33 @@ impl TaskOrchestrator {
 
                 // 2. Format observation and scan for prompt injection
                 let (mut obs_text, coord_note) = format_observation_for_model(&obs, using_vision);
+
+                // Video Streaming Model packaging: attach chronological motion-filtered keyframes
+                let use_video_stream = using_vision
+                    && settings.capture.video_stream_enabled
+                    && endpoint.capabilities.supports_video_stream;
+                let video_attachments = if use_video_stream {
+                    if let Some(shot) = &obs.screenshot {
+                        let ep_cap = endpoint
+                            .capabilities
+                            .max_video_frames_per_turn
+                            .unwrap_or(8) as usize;
+                        let max_f = settings
+                            .capture
+                            .video_stream_max_frames
+                            .clamp(1, ep_cap.clamp(1, 8));
+                        let mode = VideoStreamMode::parse_loose(&settings.capture.video_stream_mode);
+                        let (imgs, legend) =
+                            video_buffer.build_model_attachments(shot, max_f, mode);
+                        video_buffer.push_if_changed(shot);
+                        obs_text.push_str(&format!("\n{}\n", legend));
+                        Some(imgs)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 if unchanged_streak >= 3 {
                     let stuck_msg = format!(
                         "Desktop screen remained visually unchanged for {} consecutive steps; nudging model to adapt strategy.",
@@ -1036,7 +1100,9 @@ impl TaskOrchestrator {
                     });
                 }
 
-                let user_msg = if using_vision {
+                let user_msg = if let Some(stream_imgs) = video_attachments {
+                    AiMessage::user_with_images(user_prompt, stream_imgs)
+                } else if using_vision {
                     if let Some(shot) = &obs.screenshot {
                         AiMessage::user_with_image(
                             user_prompt,

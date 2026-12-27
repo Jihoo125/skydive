@@ -18,11 +18,19 @@ impl Default for ApiProtocol {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Capability profile for an endpoint's configured model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelCapabilities {
     pub supports_vision: bool,
+    #[serde(default = "default_true")]
+    pub supports_video_stream: bool,
+    #[serde(default)]
+    pub max_video_frames_per_turn: Option<u32>,
     pub image_max_dimension: Option<u32>,
     pub image_max_bytes: Option<u64>,
     pub supports_structured_json: bool,
@@ -36,6 +44,8 @@ impl Default for ModelCapabilities {
     fn default() -> Self {
         Self {
             supports_vision: true,
+            supports_video_stream: true,
+            max_video_frames_per_turn: Some(4),
             image_max_dimension: Some(1536),
             image_max_bytes: Some(2 * 1024 * 1024),
             supports_structured_json: true,
@@ -307,6 +317,40 @@ pub struct CaptureSettings {
     pub uia_max_depth: usize,
     pub ocr_language: Option<String>,
     pub annotate_screenshots_with_som: bool,
+    /// Enables continuous motion-filtered temporal video-frame streaming to vision/video models.
+    #[serde(default)]
+    pub video_stream_enabled: bool,
+    /// Target background keyframe sampling rate (0.25–4.0 FPS) while video stream mode is active.
+    #[serde(default = "default_video_stream_fps")]
+    pub video_stream_fps: f32,
+    /// Maximum chronological frames packaged per model turn (2–8).
+    #[serde(default = "default_video_stream_max_frames")]
+    pub video_stream_max_frames: usize,
+    /// Max width/height (px) for intermediate video-stream frames (saves tokens & bandwidth).
+    #[serde(default = "default_video_stream_max_dim")]
+    pub video_stream_max_dimension: u32,
+    /// Packaging mode: `"temporal_frames"` (multi-image sequence) or `"contact_sheet"` (1 stitched storyboard).
+    #[serde(default = "default_video_stream_mode")]
+    pub video_stream_mode: String,
+    /// Minimum dHash Hamming distance to accept a new motion keyframe (0 = accept all, 2 = skip static).
+    #[serde(default = "default_video_stream_motion_threshold")]
+    pub video_stream_motion_threshold: u32,
+}
+
+fn default_video_stream_fps() -> f32 {
+    1.0
+}
+fn default_video_stream_max_frames() -> usize {
+    4
+}
+fn default_video_stream_max_dim() -> u32 {
+    768
+}
+fn default_video_stream_mode() -> String {
+    "temporal_frames".to_string()
+}
+fn default_video_stream_motion_threshold() -> u32 {
+    2
 }
 
 impl Default for CaptureSettings {
@@ -322,6 +366,12 @@ impl Default for CaptureSettings {
             uia_max_depth: 10,
             ocr_language: None,
             annotate_screenshots_with_som: true,
+            video_stream_enabled: false,
+            video_stream_fps: 1.0,
+            video_stream_max_frames: 4,
+            video_stream_max_dimension: 768,
+            video_stream_mode: "temporal_frames".to_string(),
+            video_stream_motion_threshold: 2,
         }
     }
 }

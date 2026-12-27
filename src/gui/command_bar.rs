@@ -18,6 +18,8 @@ pub enum SlashAction {
     ToggleStepByStep,
     TogglePrivacyBlur,
     ToggleMiniMode,
+    ToggleVideoStream,
+    CheckUpdates,
     EnqueueTask(String),
     ClearQueue,
     SaveMemory(String),
@@ -43,6 +45,8 @@ pub fn parse_slash_command(raw: &str) -> Option<Result<SlashAction, String>> {
         "/step" => Some(Ok(SlashAction::ToggleStepByStep)),
         "/blur" => Some(Ok(SlashAction::TogglePrivacyBlur)),
         "/mini" => Some(Ok(SlashAction::ToggleMiniMode)),
+        "/stream" | "/video" => Some(Ok(SlashAction::ToggleVideoStream)),
+        "/update" | "/updates" => Some(Ok(SlashAction::CheckUpdates)),
         "/clearqueue" => Some(Ok(SlashAction::ClearQueue)),
         "/cost" => Some(Ok(SlashAction::ShowCost)),
         "/stats" => Some(Ok(SlashAction::ShowStats)),
@@ -67,7 +71,7 @@ pub fn parse_slash_command(raw: &str) -> Option<Result<SlashAction, String>> {
             None => Some(Err("Usage: /profile <strict|balanced|power>".into())),
         },
         other => Some(Err(format!(
-            "Unknown slash command '{}'. Try /dry, /step, /blur, /mini, /queue, /clearqueue, /memory, /profile, /cost, /stats, /clear, /help.",
+            "Unknown slash command '{}'. Try /dry, /step, /blur, /mini, /stream, /update, /queue, /clearqueue, /memory, /profile, /cost, /stats, /clear, /help.",
             other
         ))),
     }

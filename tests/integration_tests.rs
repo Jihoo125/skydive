@@ -3487,6 +3487,457 @@ async fn test_v070_local_health_openai_vision_endpoint_registration_and_cli_comp
     assert!(open_skydive_lib::cli::parse_cli_args(&["local".into(), "stop".into()]).is_ok());
 }
 
+#[tokio::test]
+async fn test_v083_self_updater_check_sha256_verify_and_tamper_rejection() {
+    use open_skydive_lib::installer::payload::pack_self_extracting_installer;
+    use open_skydive_lib::update::{
+        check_github_latest_release_from, download_and_verify_update,
+    };
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Build a real SKYDINST self-extracting installer binary for Windows/Linux AND a valid tar.gz for macOS
+    let stub = tmp.path().join("stub-setup");
+    std::fs::write(&stub, b"MOCK-UPDATER-STUB-BINARY-0123456789").unwrap();
+    let payload_dir = tmp.path().join("stage");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("open-skydive"), b"NEW-GUI-v0.9.0").unwrap();
+    std::fs::write(payload_dir.join("skydive"), b"NEW-CLI-v0.9.0").unwrap();
+
+    let packed_setup = tmp.path().join("packed-setup");
+    pack_self_extracting_installer(&stub, &payload_dir, "0.9.0", &packed_setup).unwrap();
+    let setup_bytes = std::fs::read(&packed_setup).unwrap();
+    let setup_sha = format!("{:x}", Sha256::digest(&setup_bytes));
+
+    let mac_tar_bytes = b"MOCK-MACOS-INSTALLER-TAR-GZ-0.9.0".to_vec();
+    let mac_tar_sha = format!("{:x}", Sha256::digest(&mac_tar_bytes));
+
+    let sums_good = format!(
+        "{}  Open-Skydive_0.9.0_x64-setup.exe\n{}  open-skydive-0.9.0-linux-x64-setup\n{}  Open-Skydive_0.9.0_macos-arm64-installer.tar.gz\n{}  Open-Skydive_0.9.0_macos-x64-installer.tar.gz\n",
+        setup_sha, setup_sha, mac_tar_sha, mac_tar_sha
+    );
+    let bad_sha = "f".repeat(64);
+    let sums_bad = format!(
+        "{}  Open-Skydive_0.9.0_x64-setup.exe\n{}  open-skydive-0.9.0-linux-x64-setup\n{}  Open-Skydive_0.9.0_macos-arm64-installer.tar.gz\n{}  Open-Skydive_0.9.0_macos-x64-installer.tar.gz\n",
+        bad_sha, bad_sha, bad_sha, bad_sha
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{}", addr);
+    let base_srv = base_url.clone();
+    let setup_arc = Arc::new(setup_bytes);
+    let mac_arc = Arc::new(mac_tar_bytes);
+    let sums_good_arc = Arc::new(sums_good);
+    let sums_bad_arc = Arc::new(sums_bad);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let base = base_srv.clone();
+            let sb = setup_arc.clone();
+            let mb = mac_arc.clone();
+            let sg = sums_good_arc.clone();
+            let sbad = sums_bad_arc.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+
+                let (status, ctype, body): (&str, &str, Vec<u8>) = match path {
+                    "/releases/latest" => {
+                        let json = serde_json::json!({
+                            "tag_name": "v0.9.0",
+                            "html_url": format!("{}/releases/tag/v0.9.0", base),
+                            "body": "Updater test release notes.",
+                            "assets": [
+                                {
+                                    "name": "Open-Skydive_0.9.0_x64-setup.exe",
+                                    "browser_download_url": format!("{}/assets/setup.bin", base),
+                                    "size": sb.len()
+                                },
+                                {
+                                    "name": "open-skydive-0.9.0-linux-x64-setup",
+                                    "browser_download_url": format!("{}/assets/setup.bin", base),
+                                    "size": sb.len()
+                                },
+                                {
+                                    "name": "Open-Skydive_0.9.0_macos-arm64-installer.tar.gz",
+                                    "browser_download_url": format!("{}/assets/mac.tar.gz", base),
+                                    "size": mb.len()
+                                },
+                                {
+                                    "name": "Open-Skydive_0.9.0_macos-x64-installer.tar.gz",
+                                    "browser_download_url": format!("{}/assets/mac.tar.gz", base),
+                                    "size": mb.len()
+                                },
+                                {
+                                    "name": "SHA256SUMS.txt",
+                                    "browser_download_url": format!("{}/assets/SHA256SUMS.txt", base),
+                                    "size": sg.len()
+                                }
+                            ]
+                        })
+                        .to_string();
+                        ("200 OK", "application/json", json.into_bytes())
+                    }
+                    "/assets/setup.bin" => ("200 OK", "application/octet-stream", (*sb).clone()),
+                    "/assets/mac.tar.gz" => ("200 OK", "application/gzip", (*mb).clone()),
+                    "/assets/SHA256SUMS.txt" => ("200 OK", "text/plain", sg.as_bytes().to_vec()),
+                    "/assets/SHA256SUMS-bad.txt" => {
+                        ("200 OK", "text/plain", sbad.as_bytes().to_vec())
+                    }
+                    _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
+                };
+
+                let hdr = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    status,
+                    ctype,
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+
+    let logger = DiagnosticLogger::new(None);
+    let check = check_github_latest_release_from(
+        &format!("{}/releases/latest", base_url),
+        "0.8.3",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &logger,
+    )
+    .await
+    .unwrap();
+    assert!(check.update_available);
+    assert_eq!(check.latest_version, "0.9.0");
+    assert!(check.recommended_asset_name.is_some());
+    assert!(check.checksums_url.is_some());
+
+    // 1. Verified download succeeds and validates SHA-256 (+ SKYDINST payload on Windows/Linux)
+    let dl_dir = tmp.path().join("updates");
+    let dl = download_and_verify_update(&check, &dl_dir, &CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert!(dl.checksum_verified);
+    assert!(std::path::Path::new(&dl.file_path).is_file());
+    if cfg!(any(windows, target_os = "linux")) {
+        assert!(dl.payload_verified);
+    }
+
+    // 2. Tampered checksum fails closed and leaves no corrupted file behind
+    let mut tampered_check = check.clone();
+    tampered_check.checksums_url = Some(format!("{}/assets/SHA256SUMS-bad.txt", base_url));
+    let bad_dir = tmp.path().join("updates-bad");
+    let err = download_and_verify_update(&tampered_check, &bad_dir, &CancellationToken::new(), None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("SHA-256"));
+    let expected_bad_file = bad_dir
+        .join("v0.9.0")
+        .join(check.recommended_asset_name.unwrap());
+    assert!(!expected_bad_file.exists());
+}
+
+#[tokio::test]
+async fn test_v083_video_streaming_model_temporal_frames_and_contact_sheet_in_agent_loop() {
+    use base64::Engine;
+    use open_skydive_lib::perception::capture::CapturedFrame;
+    use open_skydive_lib::perception::DesktopObservation;
+    use std::io::Cursor;
+
+    fn solid_jpeg_b64(rgb: [u8; 3]) -> String {
+        let img = image::ImageBuffer::from_pixel(160, 90, image::Rgb(rgb));
+        let mut cur = Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, 75);
+        enc.encode_image(&img).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(cur.into_inner())
+    }
+
+    struct ChangingFramesPerception {
+        turn: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl PerceptionProvider for ChangingFramesPerception {
+        async fn observe(
+            &self,
+            _cap: CaptureSettings,
+            _perms: ObservationPermissions,
+            _max_dim: Option<u32>,
+            _prev_hash: Option<String>,
+            _include_ocr: bool,
+        ) -> open_skydive_lib::error::AppResult<DesktopObservation> {
+            let idx = self.turn.fetch_add(1, Ordering::SeqCst);
+            let (hash, rgb) = match idx % 3 {
+                0 => ("0000000000000000", [30, 40, 50]),
+                1 => ("00000000ffffffff", [100, 150, 200]),
+                _ => ("ffffffffffffffff", [220, 100, 60]),
+            };
+            let b64 = solid_jpeg_b64(rgb);
+            let mut obs = mock_observation(vec![], "Video Demo");
+            obs.screenshot = Some(CapturedFrame {
+                monitor_id: "monitor-1".into(),
+                origin_x: 0,
+                origin_y: 0,
+                physical_width: 160,
+                physical_height: 90,
+                encoded_width: 160,
+                encoded_height: 90,
+                mime_type: "image/jpeg".into(),
+                byte_size: b64.len(),
+                base64_data: b64,
+                perceptual_hash: hash.into(),
+                captured_at: Utc::now(),
+            });
+            obs.changed_since_previous = true;
+            Ok(obs)
+        }
+    }
+
+    let (base_url, recorded) = spawn_mock_server(|_req, idx| {
+        if idx % 2 == 0 {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Waiting briefly to observe animated UI transition",
+                "plan_steps": ["Wait", "Finish"],
+                "goal_status": "in_progress",
+                "actions": [{ "type": "wait", "ms": 20, "description": "Short wait" }]
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "video-stream-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        } else {
+            let plan = serde_json::json!({
+                "reasoning_summary": "Observed full video motion sequence",
+                "plan_steps": ["Done"],
+                "goal_status": "completed",
+                "user_message": "Video stream task completed.",
+                "actions": []
+            });
+            MockHttpReply::json(
+                200,
+                serde_json::json!({
+                    "model": "video-stream-mock",
+                    "choices": [{"message": {"role": "assistant", "content": plan.to_string()}}]
+                }),
+            )
+        }
+    })
+    .await;
+
+    let (db, _creds, mgr) = make_endpoint_manager();
+    let mut ep = EndpointConfig::default();
+    ep.display_name = "Video Stream Mock".into();
+    ep.base_url = base_url;
+    ep.api_path = "/chat/completions".into();
+    ep.model_id = "video-stream-mock".into();
+    ep.capabilities.supports_vision = true;
+    ep.capabilities.supports_video_stream = true;
+    ep.capabilities.max_video_frames_per_turn = Some(4);
+    ep.capabilities.supports_streaming = false;
+    let ep = mgr
+        .upsert_endpoint(EndpointUpsertRequest {
+            config: ep,
+            api_key: None,
+        })
+        .unwrap();
+
+    // 1. Temporal Multi-Frame streaming mode sends multiple ordered image_url parts on Step 2
+    let mut settings = AppSettings::default();
+    settings.capture.video_stream_enabled = true;
+    settings.capture.video_stream_mode = "temporal_frames".into();
+    settings.capture.video_stream_max_frames = 4;
+    settings.agent.action_settle_delay_ms = 20;
+    db.save_settings(&settings).unwrap();
+
+    let perc = Arc::new(ChangingFramesPerception {
+        turn: AtomicUsize::new(0),
+    });
+    let inter = Arc::new(MockInteractionBackend::new());
+    let orch = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr.clone(),
+        perc,
+        inter,
+        DiagnosticLogger::new(None),
+    );
+    orch.start_task("Watch transition and finish".into(), Some(ep.id.clone()))
+        .unwrap();
+
+    for _ in 0..80 {
+        if orch.current_state().status == AgentStatus::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(orch.current_state().status, AgentStatus::Completed);
+
+    {
+        let reqs = recorded.lock().unwrap();
+        assert!(reqs.len() >= 2);
+        let step2_body = &reqs[1].body;
+        assert!(step2_body.contains("VIDEO STREAM CONTEXT (Temporal Multi-Frame"));
+        assert!(
+            step2_body.matches("data:image/jpeg;base64,").count() >= 2,
+            "expected >= 2 chronological image frames in Step 2 request"
+        );
+    }
+
+    // 2. Contact Sheet storyboard mode packages chronological frames into 1 stitched JPEG
+    settings.capture.video_stream_mode = "contact_sheet".into();
+    db.save_settings(&settings).unwrap();
+
+    let perc2 = Arc::new(ChangingFramesPerception {
+        turn: AtomicUsize::new(0),
+    });
+    let orch2 = TaskOrchestrator::with_backends(
+        db.clone(),
+        mgr,
+        perc2,
+        Arc::new(MockInteractionBackend::new()),
+        DiagnosticLogger::new(None),
+    );
+    orch2
+        .start_task("Watch storyboard and finish".into(), Some(ep.id))
+        .unwrap();
+    for _ in 0..80 {
+        if orch2.current_state().status == AgentStatus::Completed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(orch2.current_state().status, AgentStatus::Completed);
+
+    let reqs = recorded.lock().unwrap();
+    assert!(reqs.len() >= 4);
+    let sheet_body = &reqs[3].body;
+    assert!(sheet_body.contains("Storyboard Contact Sheet"));
+    assert_eq!(
+        sheet_body.matches("data:image/jpeg;base64,").count(),
+        1,
+        "contact sheet mode must send exactly 1 stitched image"
+    );
+}
+
+#[tokio::test]
+async fn test_v083_local_model_one_click_health_and_guards() {
+    use open_skydive_lib::local_llm::hardware::LocalBackend;
+    use open_skydive_lib::local_llm::installer::{InstalledBinaryManifest, InstalledModelManifest};
+    use open_skydive_lib::local_llm::{LocalLlmInstallRequest, LocalLlmManager};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (db, _creds, ep_mgr) = make_endpoint_manager();
+    let mgr = LocalLlmManager::new(tmp.path(), db, ep_mgr, DiagnosticLogger::new(None));
+
+    // 1. Fresh state health check reports missing binary & model cleanly
+    let h0 = mgr.one_click_health_check().await.unwrap();
+    assert!(!h0.ok);
+    assert!(!h0.binary_ok);
+    assert!(!h0.model_ok);
+    assert!(!h0.issues.is_empty());
+
+    // 2. Unconfirmed 1-click setup is strictly rejected (fail-closed opt-in)
+    let unconfirmed = mgr
+        .one_click_setup_and_start(
+            LocalLlmInstallRequest {
+                confirmed: false,
+                model_id: None,
+                backend_override: None,
+                hf_mirror_base_url: None,
+                release_tag: None,
+                install_binary: true,
+                install_model: true,
+                force_reinstall_binary: false,
+            },
+            false,
+            None,
+        )
+        .await;
+    assert!(unconfirmed.is_err());
+
+    // 3. Switching to an uninstalled model returns an actionable error
+    let bad_switch = mgr
+        .one_click_switch_and_start_model("qwen3.5-27b-q4", false)
+        .await;
+    assert!(bad_switch.is_err());
+
+    // 4. With valid binary + paired GGUF/mmproj manifests on disk, 1-click health reports Ready (ok=true)
+    mgr.paths().ensure_dirs().unwrap();
+    let fake_bin = mgr.paths().bin_root.join("llama-server");
+    std::fs::write(&fake_bin, b"MOCK-BIN").unwrap();
+    let bin_manifest = InstalledBinaryManifest {
+        release_tag: "b5120".into(),
+        build_number: Some(5120),
+        backend: LocalBackend::Cpu,
+        platform: "test".into(),
+        executable_path: fake_bin.to_string_lossy().to_string(),
+        bin_dir: mgr.paths().bin_root.to_string_lossy().to_string(),
+        archive_name: "mock.tar.gz".into(),
+        archive_sha256: None,
+        installed_at: Utc::now(),
+    };
+    std::fs::write(
+        mgr.paths().binary_manifest_path(),
+        serde_json::to_string_pretty(&bin_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let model_dir = mgr.paths().model_dir("qwen3.5-4b-q4").unwrap();
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let gguf = model_dir.join("Qwen3.5-4B-Q4_K_M.gguf");
+    let mmproj = model_dir.join("mmproj-F16.gguf");
+    std::fs::write(&gguf, b"MOCK-GGUF").unwrap();
+    std::fs::write(&mmproj, b"MOCK-MMPROJ").unwrap();
+    let model_manifest = InstalledModelManifest {
+        model_id: "qwen3.5-4b-q4".into(),
+        display_name: "Qwen3.5-4B Vision".into(),
+        architecture: "qwen3vl".into(),
+        supports_vision: true,
+        repo_id: "unsloth/Qwen3.5-4B-GGUF".into(),
+        revision: "main".into(),
+        gguf_filename: "Qwen3.5-4B-Q4_K_M.gguf".into(),
+        mmproj_filename: "mmproj-F16.gguf".into(),
+        gguf_path: gguf.to_string_lossy().to_string(),
+        mmproj_path: mmproj.to_string_lossy().to_string(),
+        gguf_bytes: 9,
+        mmproj_bytes: 11,
+        gguf_sha256: "a".repeat(64),
+        mmproj_sha256: "b".repeat(64),
+        installed_at: Utc::now(),
+    };
+    std::fs::write(
+        mgr.paths().model_manifest_path("qwen3.5-4b-q4").unwrap(),
+        serde_json::to_string_pretty(&model_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let h1 = mgr.one_click_health_check().await.unwrap();
+    assert!(h1.ok, "expected healthy ready-to-start report: {:?}", h1.issues);
+    assert!(h1.binary_ok);
+    assert!(h1.model_ok);
+    assert!(!h1.server_running);
+}
+
 
 
 

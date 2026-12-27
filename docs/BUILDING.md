@@ -87,12 +87,12 @@ export MACOSX_DEPLOYMENT_TARGET=14.0
 # Apple Silicon (M1–M4+, macOS 14/15/26/27):
 cargo test --workspace --target aarch64-apple-darwin
 cargo build --release --bins --target aarch64-apple-darwin
-bash packaging/macos/build-app.sh 0.8.2 release-macos target/aarch64-apple-darwin/release macos-arm64
+bash packaging/macos/build-app.sh 0.8.3 release-macos target/aarch64-apple-darwin/release macos-arm64
 
 # Intel Mac (x86_64, macOS 14/15/26):
 cargo test --workspace --target x86_64-apple-darwin
 cargo build --release --bins --target x86_64-apple-darwin
-bash packaging/macos/build-app.sh 0.8.2 release-macos target/x86_64-apple-darwin/release macos-x64
+bash packaging/macos/build-app.sh 0.8.3 release-macos target/x86_64-apple-darwin/release macos-x64
 ```
 
 ---

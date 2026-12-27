@@ -68,19 +68,22 @@ jobs:
           Copy-Item "icons\icon.ico" "stage-win\icon.ico"
           Copy-Item "LICENSE" "stage-win\LICENSE"
 
-          $setupOut = "release-win\Open-Skydive_${ver}_x64-setup.exe"
-          .\target\release\open-skydive-setup.exe --pack --payload-dir stage-win --set-version $ver --out $setupOut
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-Setup([string]$Exe, [string[]]$SetupArgs) {
+            $p = Start-Process -FilePath $Exe -ArgumentList $SetupArgs -Wait -NoNewWindow -PassThru
+            if ($p.ExitCode -ne 0) {
+              Write-Error "$Exe $($SetupArgs -join ' ') failed with exit code $($p.ExitCode)"
+              exit $p.ExitCode
+            }
+          }
 
-          & $setupOut --verify
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupOut = "release-win\Open-Skydive_${ver}_x64-setup.exe"
+          Invoke-Setup ".\target\release\open-skydive-setup.exe" @("--pack", "--payload-dir", "stage-win", "--set-version", $ver, "--out", $setupOut)
+          Invoke-Setup $setupOut @("--verify")
+
           $smokeDir = Join-Path $env:RUNNER_TEMP "skydive-setup-smoke"
-          & $setupOut --install --silent --no-os-register --no-path --dir $smokeDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $setupOut --check-install --dir $smokeDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $setupOut --uninstall --silent --no-os-register --dir $smokeDir
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Invoke-Setup $setupOut @("--install", "--silent", "--no-os-register", "--no-path", "--dir", $smokeDir)
+          Invoke-Setup $setupOut @("--check-install", "--dir", $smokeDir)
+          Invoke-Setup $setupOut @("--uninstall", "--silent", "--no-os-register", "--dir", $smokeDir)
 
           Copy-Item "target\release\open-skydive.exe" "release-win\open-skydive-${ver}-windows-x64.exe"
           Copy-Item "target\release\skydive.exe" "release-win\skydive-${ver}-windows-x64.exe"

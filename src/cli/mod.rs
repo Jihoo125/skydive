@@ -339,6 +339,15 @@ pub enum CliCommand {
     UpdateCheck {
         as_json: bool,
     },
+    UpdateDownload {
+        out_dir: Option<String>,
+        as_json: bool,
+    },
+    UpdateApply {
+        confirmed: bool,
+        silent: bool,
+        install_dir: Option<String>,
+    },
     Monitors {
         as_json: bool,
     },
@@ -419,6 +428,21 @@ pub enum CliCommand {
         remove_models: bool,
         remove_endpoint: bool,
         confirmed: bool,
+    },
+    LocalQuickstart {
+        model_id: Option<String>,
+        backend: Option<String>,
+        mirror: Option<String>,
+        release_tag: Option<String>,
+        confirmed: bool,
+        as_json: bool,
+    },
+    LocalUse {
+        model_id: String,
+        as_json: bool,
+    },
+    LocalHealth {
+        as_json: bool,
     },
     ReleaseNotify {
         dry_run: bool,
@@ -808,17 +832,29 @@ pub fn cli_topic_help(topic: &str) -> Option<&'static str> {
                set <text|->     Write text (or stdin via '-') to the OS clipboard",
         ),
         "local" | "llama" => Some(
-            "skydive local <status|install|start|stop|uninstall>\n\n\
+            "skydive local <status|quickstart|install|start|use|stop|health|uninstall>\n\n\
              Manage optional on-demand local vision LLM inference powered by llama.cpp (localhost-only).\n\n\
              SUBCOMMANDS:\n\
                status [--json]                                        Inspect hardware, backend, models & server\n\
+               quickstart [--model <id>] [--backend <b|auto>] [--mirror <url>] --yes [--json]\n\
+                                                                      1-Click install llama.cpp + model + start + set default\n\
                install [--model <id>] [--backend <auto|cuda|vulkan|cpu>] [--mirror <url>] --yes\n\
                                                                       Download llama.cpp + GGUF & matching --mmproj\n\
                start [--model <id>] [--backend <b|auto>] [--port <n>] [--json]\n\
                                                                       Start managed 127.0.0.1 llama-server & register endpoint\n\
+               use <model-id> [--json]                                1-Click switch to an installed model, restart & activate\n\
                stop [--json]                                          Gracefully stop managed llama-server\n\
+               health [--json]                                        1-Click verify binary, GGUF + mmproj & live /health\n\
                uninstall [--binaries] [--models] [--endpoint] [--all] --yes\n\
                                                                       Selectively remove managed binaries, models, or endpoint",
+        ),
+        "update" | "updater" | "update-check" => Some(
+            "skydive update <check|download|apply>\n\n\
+             Check, download, SHA-256 verify, and apply official Open Skydive releases.\n\n\
+             SUBCOMMANDS:\n\
+               check [--json]                                         Check GitHub Releases for a newer version\n\
+               download [--out <dir>] [--json]                        Download & SHA-256 verify platform installer\n\
+               apply [--silent] [--dir <path>] --yes                  Download, verify & launch platform updater",
         ),
         _ => None,
     }
@@ -2591,6 +2627,78 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
             let as_json = args[1..].iter().any(|a| a == "--json");
             Ok(CliCommand::UpdateCheck { as_json })
         }
+        "update" | "updater" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("check");
+            match sub {
+                "check" | "status" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::UpdateCheck { as_json })
+                }
+                "download" | "fetch" => {
+                    let mut out_dir = None;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--out" | "-o" | "--dir" => {
+                                out_dir = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--out requires a directory path".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'update download' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::UpdateDownload { out_dir, as_json })
+                }
+                "apply" | "install" => {
+                    let mut confirmed = false;
+                    let mut silent = false;
+                    let mut install_dir = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--yes" | "-y" => {
+                                confirmed = true;
+                                i += 1;
+                            }
+                            "--silent" | "-S" => {
+                                silent = true;
+                                i += 1;
+                            }
+                            "--dir" => {
+                                install_dir = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--dir requires an install directory".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'update apply' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::UpdateApply {
+                        confirmed,
+                        silent,
+                        install_dir,
+                    })
+                }
+                other => Err(format!(
+                    "Unknown 'update' subcommand '{}'. Use check, download, or apply.",
+                    other
+                )),
+            }
+        }
         "monitors" | "displays" => {
             let as_json = args[1..].iter().any(|a| a == "--json");
             Ok(CliCommand::Monitors { as_json })
@@ -3201,8 +3309,95 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         confirmed,
                     })
                 }
+                "quickstart" | "oneclick" | "auto" => {
+                    let mut model_id = None;
+                    let mut backend = None;
+                    let mut mirror = None;
+                    let mut release_tag = None;
+                    let mut confirmed = false;
+                    let mut as_json = false;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--model" | "-m" => {
+                                model_id = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--model requires a model ID".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--backend" | "-b" => {
+                                backend = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--backend requires auto, cuda, vulkan, or cpu".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--mirror" => {
+                                mirror = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--mirror requires a base URL".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--release" => {
+                                release_tag = Some(
+                                    args.get(i + 1)
+                                        .ok_or_else(|| "--release requires a release tag".to_string())?
+                                        .clone(),
+                                );
+                                i += 2;
+                            }
+                            "--yes" | "-y" => {
+                                confirmed = true;
+                                i += 1;
+                            }
+                            "--json" => {
+                                as_json = true;
+                                i += 1;
+                            }
+                            other => {
+                                return Err(format!("Unknown 'local quickstart' option '{}'", other))
+                            }
+                        }
+                    }
+                    Ok(CliCommand::LocalQuickstart {
+                        model_id,
+                        backend,
+                        mirror,
+                        release_tag,
+                        confirmed,
+                        as_json,
+                    })
+                }
+                "use" | "switch" => {
+                    let mut model_id = None;
+                    let mut as_json = false;
+                    for a in &args[2..] {
+                        if a == "--json" {
+                            as_json = true;
+                        } else if !a.starts_with('-') && model_id.is_none() {
+                            model_id = Some(a.clone());
+                        } else {
+                            return Err(format!("Unknown 'local use' option '{}'", a));
+                        }
+                    }
+                    let mid = model_id
+                        .ok_or_else(|| "Usage: skydive local use <model-id> [--json]".to_string())?;
+                    Ok(CliCommand::LocalUse {
+                        model_id: mid,
+                        as_json,
+                    })
+                }
+                "health" | "check" => {
+                    let as_json = args[2..].iter().any(|a| a == "--json");
+                    Ok(CliCommand::LocalHealth { as_json })
+                }
                 other => Err(format!(
-                    "Unknown 'local' subcommand '{}'. Use status, install, start, stop, or uninstall.",
+                    "Unknown 'local' subcommand '{}'. Use status, quickstart, install, start, use, stop, health, or uninstall.",
                     other
                 )),
             }
@@ -3357,7 +3552,7 @@ fn entropy_seed() -> u64 {
 
 /// Generates a shell tab-completion script for Bash, Zsh, Fish, or PowerShell.
 pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
-    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit local stats snap fortune roll coin completions update-check path help version";
+    let cmds = "run chat watch batch observe monitors windows clipboard open fs logs config backups endpoints workflows permissions settings vault history memory doctor env audit local update stats snap fortune roll coin completions update-check path help version";
     let flags = "--endpoint --dry-run --max-steps --max-tokens --max-cost --interval --max-runs --stop-on-error --json --markdown --check --dangerously-skip-permissions --ocr --blur --redact --out --limit --keep --yes --var --name --prompt --category --pin --label --username --hints --secret-env --url --model --backend --port --mirror --release --binary-only --model-only --binaries --models --all --protocol --api-key-env --default --no-vision --import --input --output --clear --remove --level --format --status --pattern --ext --max --max-bytes --title --process --hwnd --help --version";
     match shell.trim().to_ascii_lowercase().as_str() {
         "bash" => Ok(format!(
@@ -3419,10 +3614,13 @@ pub fn generate_shell_completions(shell: &str) -> Result<String, String> {
             COMPREPLY=( $(compgen -W "get set --redact" -- "$cur") )
             ;;
         help)
-            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard local" -- "$cur") )
+            COMPREPLY=( $(compgen -W "run chat watch batch fs backups endpoints workflows history memory config permissions vault audit doctor env logs windows clipboard local update" -- "$cur") )
             ;;
         local)
-            COMPREPLY=( $(compgen -W "status install start stop uninstall --model --backend --port --mirror --release --binary-only --model-only --binaries --models --endpoint --all --yes --json" -- "$cur") )
+            COMPREPLY=( $(compgen -W "status quickstart install start use stop health uninstall --model --backend --port --mirror --release --binary-only --model-only --binaries --models --endpoint --all --yes --json" -- "$cur") )
+            ;;
+        update)
+            COMPREPLY=( $(compgen -W "check download apply --out --dir --silent --yes --json" -- "$cur") )
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
@@ -3474,7 +3672,8 @@ complete -c skydive -n "__fish_seen_subcommand_from memory" -a "list add search 
 complete -c skydive -n "__fish_seen_subcommand_from history" -a "show delete prune clear search export checkpoints"
 complete -c skydive -n "__fish_seen_subcommand_from backups" -a "list restore diff delete prune clear"
 complete -c skydive -n "__fish_seen_subcommand_from audit" -a "export"
-complete -c skydive -n "__fish_seen_subcommand_from local" -a "status install start stop uninstall"
+complete -c skydive -n "__fish_seen_subcommand_from local" -a "status quickstart install start use stop health uninstall"
+complete -c skydive -n "__fish_seen_subcommand_from update" -a "check download apply"
 complete -c skydive -n "__fish_seen_subcommand_from permissions" -a "show set profile"
 complete -c skydive -n "__fish_seen_subcommand_from windows" -a "list focus action"
 complete -c skydive -n "__fish_seen_subcommand_from clipboard" -a "get set"
@@ -4701,6 +4900,40 @@ pub fn apply_config_setting(settings: &mut AppSettings, key: &str, value: &str) 
         "annotate_screenshots_with_som" => {
             settings.capture.annotate_screenshots_with_som = parse_loose_bool(v)?
         }
+        "video_stream_enabled" | "video_stream" => {
+            settings.capture.video_stream_enabled = parse_loose_bool(v)?
+        }
+        "video_stream_fps" => {
+            let fps: f32 = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid FPS '{}'", v)))?;
+            if !fps.is_finite() || fps <= 0.0 {
+                return Err(AppError::InvalidInput("video_stream_fps must be positive".into()));
+            }
+            settings.capture.video_stream_fps = fps.clamp(0.25, 4.0);
+        }
+        "video_stream_max_frames" => {
+            let n: usize = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid frame count '{}'", v)))?;
+            settings.capture.video_stream_max_frames = n.clamp(1, 8);
+        }
+        "video_stream_max_dimension" => {
+            let px: u32 = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid pixel dimension '{}'", v)))?;
+            settings.capture.video_stream_max_dimension = px.clamp(384, 1280);
+        }
+        "video_stream_mode" => {
+            let m = crate::perception::video_stream::VideoStreamMode::parse_loose(v);
+            settings.capture.video_stream_mode = m.as_str().to_string();
+        }
+        "video_stream_motion_threshold" => {
+            let t: u32 = v
+                .parse()
+                .map_err(|_| AppError::InvalidInput(format!("Invalid motion threshold '{}'", v)))?;
+            settings.capture.video_stream_motion_threshold = t.clamp(0, 32);
+        }
         "max_history_sessions" => {
             let n: usize = v
                 .parse()
@@ -5178,62 +5411,84 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             return Ok(0);
         }
         CliCommand::UpdateCheck { as_json } => {
-            let current = env!("CARGO_PKG_VERSION").to_string();
-            let client = reqwest::Client::builder()
-                .user_agent(format!("OpenSkydive-CLI/{}", current))
-                .redirect(crate::ai::client::same_origin_redirect_policy())
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            let resp = client
-                .get("https://api.github.com/repos/Jihoo125/skydive/releases/latest")
-                .header("Accept", "application/vnd.github+json")
-                .send()
-                .await
-                .map_err(|e| AppError::AiProvider {
-                    status: None,
-                    message: format!("Update check failed: {}", e),
-                })?;
-            if !resp.status().is_success() {
-                return Err(AppError::AiProvider {
-                    status: Some(resp.status().as_u16()),
-                    message: format!("GitHub Releases returned HTTP {}", resp.status().as_u16()),
-                });
-            }
-            let val: serde_json::Value = resp.json().await.map_err(|e| AppError::AiProvider {
-                status: None,
-                message: format!("Invalid GitHub release payload: {}", e),
-            })?;
-            let latest = val
-                .get("tag_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&current)
-                .trim_start_matches(['v', 'V'])
-                .to_string();
-            let url = val
-                .get("html_url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("https://github.com/Jihoo125/skydive/releases")
-                .to_string();
-            let update_available = crate::update::is_newer_version(&current, &latest);
+            let logger = DiagnosticLogger::new(None);
+            let check = crate::update::check_github_latest_release(&logger).await?;
             if as_json {
+                println!("{}", serde_json::to_string_pretty(&check)?);
+            } else if check.update_available {
                 println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "current_version": current,
-                        "latest_version": latest,
-                        "update_available": update_available,
-                        "release_url": url,
-                    }))?
-                );
-            } else if update_available {
-                println!(
-                    "Update available: v{} -> v{}\nDownload: {}",
-                    current, latest, url
+                    "Update available: v{} -> v{}\n  Asset  : {}\n  Release: {}\n  Run 'skydive update apply --yes' to download, SHA-256 verify, and install.",
+                    check.current_version,
+                    check.latest_version,
+                    check
+                        .recommended_asset_name
+                        .as_deref()
+                        .unwrap_or("see release page"),
+                    check.release_url
                 );
             } else {
-                println!("Open Skydive v{} is up to date (latest: v{}).", current, latest);
+                println!(
+                    "Open Skydive v{} is up to date (latest: v{}).",
+                    check.current_version, check.latest_version
+                );
             }
+            return Ok(0);
+        }
+        CliCommand::UpdateDownload { out_dir, as_json } => {
+            let data_dir = default_app_data_dir();
+            let logger = DiagnosticLogger::new(None);
+            let check = crate::update::check_github_latest_release(&logger).await?;
+            let dest = out_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_dir.join("updates"));
+            let cancel = CancellationToken::new();
+            let cb: crate::update::UpdateProgressCallback = Arc::new(move |ev| {
+                if !as_json && !ev.message.is_empty() {
+                    println!("[{:>5.1}%] {}", ev.percent, ev.message);
+                }
+            });
+            let res = crate::update::download_and_verify_update(&check, &dest, &cancel, Some(cb))
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "Verified Open Skydive v{} downloaded to: {}\n  SHA-256: {} (checksum_verified={}, payload_verified={})",
+                    res.version, res.file_path, res.sha256, res.checksum_verified, res.payload_verified
+                );
+            }
+            return Ok(0);
+        }
+        CliCommand::UpdateApply {
+            confirmed,
+            silent,
+            install_dir,
+        } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "Applying an update downloads and executes the verified platform installer. Re-run with '--yes' to proceed."
+                        .into(),
+                ));
+            }
+            let data_dir = default_app_data_dir();
+            let logger = DiagnosticLogger::new(None);
+            let check = crate::update::check_github_latest_release(&logger).await?;
+            let dest = data_dir.join("updates");
+            let cancel = CancellationToken::new();
+            let cb: crate::update::UpdateProgressCallback = Arc::new(|ev| {
+                if !ev.message.is_empty() {
+                    println!("[{:>5.1}%] {}", ev.percent, ev.message);
+                }
+            });
+            let res = crate::update::download_and_verify_update(&check, &dest, &cancel, Some(cb))
+                .await?;
+            let dir_path = install_dir.map(PathBuf::from);
+            let msg = crate::update::launch_downloaded_update(
+                std::path::Path::new(&res.file_path),
+                silent,
+                dir_path.as_deref(),
+            )?;
+            println!("{}", msg);
             return Ok(0);
         }
         CliCommand::ReleaseNotify { dry_run, tag, repo } => {
@@ -7430,6 +7685,96 @@ async fn run_cli_inner(cmd: CliCommand) -> AppResult<i32> {
             }
             Ok(0)
         }
+        CliCommand::LocalQuickstart {
+            model_id,
+            backend,
+            mirror,
+            release_tag,
+            confirmed,
+            as_json,
+        } => {
+            if !confirmed {
+                return Err(AppError::InvalidInput(
+                    "1-Click local quickstart downloads llama.cpp + multi-GB vision model and starts llama-server. Re-run with '--yes'."
+                        .into(),
+                ));
+            }
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let cb: crate::local_llm::installer::ProgressCallback = Arc::new(move |ev| {
+                if !as_json && !ev.message.is_empty() {
+                    println!("[{:>5.1}%] {}", ev.overall_percent, ev.message);
+                }
+            });
+            let st = mgr
+                .one_click_setup_and_start(
+                    crate::local_llm::LocalLlmInstallRequest {
+                        confirmed: true,
+                        model_id,
+                        backend_override: backend,
+                        hf_mirror_base_url: mirror,
+                        release_tag,
+                        install_binary: true,
+                        install_model: true,
+                        force_reinstall_binary: false,
+                    },
+                    true,
+                    Some(cb),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "1-Click Local Model ready! Running {} on {} (PID {:?}) as your default endpoint.",
+                    st.settings.selected_model_id,
+                    st.server.endpoint_url.as_deref().unwrap_or("127.0.0.1"),
+                    st.server.pid
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::LocalUse { model_id, as_json } => {
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let st = mgr.one_click_switch_and_start_model(&model_id, true).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                println!(
+                    "Switched & started local vision model '{}' -> {} (set as default endpoint).",
+                    st.settings.selected_model_id,
+                    st.server.endpoint_url.as_deref().unwrap_or("127.0.0.1")
+                );
+            }
+            Ok(0)
+        }
+        CliCommand::LocalHealth { as_json } => {
+            let mgr = crate::local_llm::LocalLlmManager::new(
+                &data_dir,
+                db.clone(),
+                endpoints.clone(),
+                logger.clone(),
+            );
+            let rep = mgr.one_click_health_check().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", rep.summary);
+                for issue in &rep.issues {
+                    println!("  - {}", issue);
+                }
+            }
+            Ok(if rep.ok { 0 } else { 2 })
+        }
         CliCommand::LocalUninstall {
             remove_binaries,
             remove_models,
@@ -8961,6 +9306,86 @@ mod tests {
         assert!(cli_topic_help("local").is_some());
         for shell in ["bash", "zsh", "fish", "powershell"] {
             assert!(generate_shell_completions(shell).unwrap().contains("local"));
+        }
+    }
+
+    #[test]
+    fn parses_v083_updater_video_stream_config_and_one_click_local_commands() {
+        assert_eq!(
+            parse_cli_args(&["update".into(), "check".into(), "--json".into()]),
+            Ok(CliCommand::UpdateCheck { as_json: true })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "update".into(),
+                "download".into(),
+                "--out".into(),
+                "C:\\Updates".into(),
+                "--json".into()
+            ]),
+            Ok(CliCommand::UpdateDownload {
+                out_dir: Some("C:\\Updates".into()),
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "update".into(),
+                "apply".into(),
+                "--silent".into(),
+                "--yes".into()
+            ]),
+            Ok(CliCommand::UpdateApply {
+                confirmed: true,
+                silent: true,
+                install_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&[
+                "local".into(),
+                "quickstart".into(),
+                "--model".into(),
+                "qwen3.5-4b-q4".into(),
+                "--yes".into(),
+                "--json".into()
+            ]),
+            Ok(CliCommand::LocalQuickstart {
+                model_id: Some("qwen3.5-4b-q4".into()),
+                backend: None,
+                mirror: None,
+                release_tag: None,
+                confirmed: true,
+                as_json: true,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["local".into(), "use".into(), "qwen3.5-9b-q4".into()]),
+            Ok(CliCommand::LocalUse {
+                model_id: "qwen3.5-9b-q4".into(),
+                as_json: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(&["local".into(), "health".into(), "--json".into()]),
+            Ok(CliCommand::LocalHealth { as_json: true })
+        );
+
+        let mut settings = AppSettings::default();
+        apply_config_setting(&mut settings, "video_stream_enabled", "true").unwrap();
+        apply_config_setting(&mut settings, "video_stream_fps", "2.0").unwrap();
+        apply_config_setting(&mut settings, "video_stream_max_frames", "6").unwrap();
+        apply_config_setting(&mut settings, "video_stream_mode", "contact_sheet").unwrap();
+        apply_config_setting(&mut settings, "video_stream_max_dimension", "1024").unwrap();
+        assert!(settings.capture.video_stream_enabled);
+        assert!((settings.capture.video_stream_fps - 2.0).abs() < 0.01);
+        assert_eq!(settings.capture.video_stream_max_frames, 6);
+        assert_eq!(settings.capture.video_stream_mode, "contact_sheet");
+        assert_eq!(settings.capture.video_stream_max_dimension, 1024);
+
+        assert!(cli_topic_help("update").is_some());
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            assert!(generate_shell_completions(shell).unwrap().contains("update"));
         }
     }
 }

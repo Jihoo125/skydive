@@ -3,7 +3,7 @@ use crate::cli::{
     parse_memories_import_json, parse_redacted_settings_json, probe_platform_tools,
     uninstall_cli_from_path, CliPathStatus, PlatformToolStatus,
 };
-use crate::gui::state::{AppCore, SettingsSection, ToastKind};
+use crate::gui::state::{AppCore, SettingsSection, ToastKind, ToastNotice};
 use crate::gui::theme::{badge_ui, card_frame, FluentPalette};
 use crate::interaction::input_win32::{read_clipboard_text, write_clipboard_text};
 use crate::models::{
@@ -11,8 +11,15 @@ use crate::models::{
     PermissionProfile, VaultEntryMetadata, VaultUpsertRequest,
 };
 use crate::perception::fs_tools::{safe_diff_backup_against_current, safe_restore_file_backup};
+use crate::update::{
+    check_github_latest_release, download_and_verify_update, launch_downloaded_update,
+    UpdateProgressCallback,
+};
 use chrono::Utc;
 use eframe::egui;
+use std::path::Path;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub struct SettingsViewState {
@@ -1064,6 +1071,112 @@ fn render_capture_tab(
             });
     });
 
+    ui.add_space(6.0);
+
+    // Video Streaming Model (Temporal Multi-Frame / Contact Sheet Stream)
+    card_frame(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Video Streaming Model (Temporal Desktop Stream)")
+                    .strong()
+                    .size(13.0),
+            );
+            badge_ui(
+                ui,
+                if settings.capture.video_stream_enabled {
+                    "LIVE STREAM ON"
+                } else {
+                    "OFF (Single Frame)"
+                },
+                if settings.capture.video_stream_enabled {
+                    p.accent
+                } else {
+                    p.text_muted
+                },
+            );
+        });
+        ui.label(
+            egui::RichText::new(
+                "Continuously buffers motion-filtered keyframes during tasks so video-capable models (OpenAI, Gemini, Anthropic, Qwen3.5-VL) see UI animations, loading transitions, and temporal context.",
+            )
+            .size(11.5)
+            .color(p.text_secondary),
+        );
+        dirty |= ui
+            .checkbox(
+                &mut settings.capture.video_stream_enabled,
+                "Enable Video Streaming Model mode (motion-filtered temporal frames)",
+            )
+            .changed();
+
+        egui::Grid::new("video_stream_grid")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Stream packaging mode:");
+                ui.horizontal(|ui| {
+                    dirty |= ui
+                        .selectable_value(
+                            &mut settings.capture.video_stream_mode,
+                            "temporal_frames".into(),
+                            "Temporal Multi-Frame (Best for video/VL models)",
+                        )
+                        .changed();
+                    dirty |= ui
+                        .selectable_value(
+                            &mut settings.capture.video_stream_mode,
+                            "contact_sheet".into(),
+                            "Storyboard Grid (1 stitched image)",
+                        )
+                        .changed();
+                });
+                ui.end_row();
+
+                ui.label("Background sample FPS (0.25–4.0):");
+                dirty |= ui
+                    .add(
+                        egui::Slider::new(&mut settings.capture.video_stream_fps, 0.25..=4.0)
+                            .step_by(0.25)
+                            .suffix(" fps"),
+                    )
+                    .changed();
+                ui.end_row();
+
+                ui.label("Max frames per model turn (2–8):");
+                dirty |= ui
+                    .add(egui::Slider::new(&mut settings.capture.video_stream_max_frames, 2..=8))
+                    .changed();
+                ui.end_row();
+
+                ui.label("Stream keyframe resolution:");
+                ui.horizontal(|ui| {
+                    dirty |= ui
+                        .add(
+                            egui::DragValue::new(&mut settings.capture.video_stream_max_dimension)
+                                .range(384..=1280)
+                                .speed(32),
+                        )
+                        .changed();
+                    for px in [512u32, 768, 1024] {
+                        if ui.small_button(format!("{}px", px)).clicked() {
+                            settings.capture.video_stream_max_dimension = px;
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Motion threshold (dHash Δ, 0=all, 2=skip static):");
+                dirty |= ui
+                    .add(egui::Slider::new(
+                        &mut settings.capture.video_stream_motion_threshold,
+                        0..=10,
+                    ))
+                    .changed();
+                ui.end_row();
+            });
+    });
+
     dirty
 }
 
@@ -1316,11 +1429,220 @@ fn render_diagnostics_tab(
     }
 
     ui.label(
-        egui::RichText::new("System Diagnostics, CLI PATH & Redacted Logs")
+        egui::RichText::new("Software Updater, System Diagnostics, CLI PATH & Redacted Logs")
             .size(15.0)
             .strong()
             .color(p.text_primary),
     );
+    ui.add_space(6.0);
+
+    // Built-in SHA-256 Verified Software Updater card
+    let (upd_check, upd_prog, upd_dl) = core
+        .live
+        .lock()
+        .ok()
+        .map(|g| {
+            (
+                g.update_check.clone(),
+                g.update_progress.clone(),
+                g.update_downloaded.clone(),
+            )
+        })
+        .unwrap_or((None, None, None));
+    let is_upd_downloading = upd_prog.as_ref().map(|pr| pr.active).unwrap_or(false);
+
+    card_frame(p).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Open Skydive Built-in Updater (SHA-256 Verified)")
+                    .strong()
+                    .size(13.0),
+            );
+            badge_ui(ui, &format!("Installed v{}", env!("CARGO_PKG_VERSION")), p.accent);
+            if let Some(chk) = &upd_check {
+                if chk.update_available {
+                    badge_ui(ui, &format!("Update Available: v{}", chk.latest_version), p.success);
+                } else {
+                    badge_ui(ui, "Up to Date", p.success);
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!is_upd_downloading, egui::Button::new("Check for Updates"))
+                .clicked()
+            {
+                let logger = core.logger.clone();
+                let live = core.live.clone();
+                let sink = core.sink.clone();
+                core.runtime.spawn(async move {
+                    match check_github_latest_release(&logger).await {
+                        Ok(res) => {
+                            let msg = if res.update_available {
+                                format!(
+                                    "Update v{} is available (current v{}).",
+                                    res.latest_version, res.current_version
+                                )
+                            } else {
+                                format!("Open Skydive v{} is already up to date.", res.current_version)
+                            };
+                            if let Ok(mut g) = live.lock() {
+                                g.update_check = Some(res);
+                                g.pending_toast = Some(ToastNotice::new(msg, ToastKind::Success));
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut g) = live.lock() {
+                                g.pending_toast =
+                                    Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                            }
+                        }
+                    }
+                    sink.wake_ui();
+                });
+            }
+
+            if let Some(chk) = &upd_check {
+                if chk.recommended_asset_name.is_some() && !is_upd_downloading {
+                    let dl_lbl = if chk.update_available {
+                        format!("Download & Verify v{}", chk.latest_version)
+                    } else {
+                        format!("Re-download v{}", chk.latest_version)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(dl_lbl)
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        let cancel = CancellationToken::new();
+                        if let Ok(mut g) = core.live.lock() {
+                            g.update_cancel = Some(cancel.clone());
+                            g.update_downloaded = None;
+                        }
+                        let chk_clone = chk.clone();
+                        let updates_dir = core.data_dir.join("updates");
+                        let live = core.live.clone();
+                        let sink = core.sink.clone();
+                        let live_p = live.clone();
+                        let sink_p = sink.clone();
+                        let cb: UpdateProgressCallback = Arc::new(move |ev| {
+                            if let Ok(mut g) = live_p.lock() {
+                                g.update_progress = Some(ev);
+                            }
+                            sink_p.wake_ui();
+                        });
+                        core.runtime.spawn(async move {
+                            match download_and_verify_update(
+                                &chk_clone,
+                                &updates_dir,
+                                &cancel,
+                                Some(cb),
+                            )
+                            .await
+                            {
+                                Ok(res) => {
+                                    let msg = format!(
+                                        "Downloaded & verified {} (SHA-256: {}).",
+                                        res.asset_name,
+                                        if res.checksum_verified { "MATCH" } else { "computed" }
+                                    );
+                                    if let Ok(mut g) = live.lock() {
+                                        g.update_cancel = None;
+                                        g.update_downloaded = Some(res);
+                                        g.pending_toast =
+                                            Some(ToastNotice::new(msg, ToastKind::Success));
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut g) = live.lock() {
+                                        g.update_cancel = None;
+                                        g.pending_toast =
+                                            Some(ToastNotice::new(e.to_string(), ToastKind::Error));
+                                    }
+                                }
+                            }
+                            sink.wake_ui();
+                        });
+                    }
+                }
+            }
+
+            if is_upd_downloading && ui.button("Cancel Download").clicked() {
+                if let Ok(mut g) = core.live.lock() {
+                    if let Some(tok) = g.update_cancel.take() {
+                        tok.cancel();
+                    }
+                }
+            }
+
+            if let Some(dl) = &upd_dl {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(format!("🚀 Launch Verified v{} Installer", dl.version))
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(p.success),
+                    )
+                    .clicked()
+                {
+                    match launch_downloaded_update(Path::new(&dl.file_path), false, None) {
+                        Ok(msg) => core.notify(msg, ToastKind::Success),
+                        Err(e) => core.notify(e.to_string(), ToastKind::Error),
+                    }
+                }
+            }
+        });
+
+        if let Some(pr) = &upd_prog {
+            if pr.active || pr.stage == "ready" || pr.stage == "error" {
+                ui.add(
+                    egui::ProgressBar::new((pr.percent / 100.0).clamp(0.0, 1.0))
+                        .text(format!("{} ({:.0}%)", pr.message, pr.percent)),
+                );
+            }
+        }
+        if let Some(dl) = &upd_dl {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Verified file: {} ({:.1} MB, SHA-256 {}…, checksum={}, payload={})",
+                    dl.file_path,
+                    dl.bytes as f64 / (1024.0 * 1024.0),
+                    &dl.sha256[..16.min(dl.sha256.len())],
+                    if dl.checksum_verified { "OK" } else { "unlisted" },
+                    if dl.payload_verified { "SKYDINST OK" } else { "archive" }
+                ))
+                .monospace()
+                .size(10.5)
+                .color(p.text_muted),
+            );
+        }
+        if let Some(chk) = &upd_check {
+            if let Some(asset) = &chk.recommended_asset_name {
+                ui.label(
+                    egui::RichText::new(format!("Platform package: {}", asset))
+                        .size(11.0)
+                        .color(p.text_secondary),
+                );
+            }
+            if !chk.release_notes.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(chk.release_notes.trim())
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
+            }
+        }
+    });
+
     ui.add_space(6.0);
 
     // System & CLI PATH card
