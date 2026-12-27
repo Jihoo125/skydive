@@ -4148,8 +4148,14 @@ pub fn evaluate_doctor_health(
     (issues.is_empty(), issues)
 }
 
-/// Resolves Open Skydive's shared app data directory across Windows, macOS, and Linux.
+/// Resolves Open Skydive's shared app data directory across Windows, macOS, Linux, and Android.
 pub fn default_app_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("OPEN_SKYDIVE_DATA_DIR") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -4167,7 +4173,28 @@ pub fn default_app_data_dir() -> PathBuf {
             }
         }
     }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(prefix) = std::env::var("PREFIX") {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("var")
+                    .join("lib")
+                    .join("open-skydive");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join(".local")
+                    .join("share")
+                    .join("org.openskydive.desktop");
+            }
+        }
+        return PathBuf::from("/data/local/tmp/open-skydive");
+    }
+    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "android")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
@@ -4185,7 +4212,7 @@ pub fn default_app_data_dir() -> PathBuf {
 }
 
 /// Checks if any binary name in `candidates` exists on the current `PATH`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 fn find_first_on_path(candidates: &[&str]) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
@@ -4434,7 +4461,70 @@ pub fn probe_platform_tools() -> Vec<PlatformToolStatus> {
             },
         ]
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let has_screencap = std::path::Path::new("/system/bin/screencap").is_file()
+            || find_first_on_path(&["screencap"]).is_some();
+        let has_uiautomator = std::path::Path::new("/system/bin/uiautomator").is_file()
+            || find_first_on_path(&["uiautomator"]).is_some();
+        let has_input = std::path::Path::new("/system/bin/input").is_file()
+            || find_first_on_path(&["input"]).is_some();
+        let has_dumpsys = std::path::Path::new("/system/bin/dumpsys").is_file()
+            || find_first_on_path(&["dumpsys"]).is_some();
+        let has_clip = find_first_on_path(&["termux-clipboard-get"]).is_some()
+            || std::path::Path::new("/system/bin/cmd").is_file();
+        let has_keystore = std::env::var("OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+
+        vec![
+            PlatformToolStatus {
+                name: "Android screencap / MediaProjection".into(),
+                role: "Screen Capture".into(),
+                available: has_screencap,
+                install_hint: Some("Enable MediaProjection in Open Skydive APK or run via ADB/Termux shell".into()),
+            },
+            PlatformToolStatus {
+                name: "Android UIAutomator / AccessibilityService".into(),
+                role: "UI Inspection".into(),
+                available: has_uiautomator,
+                install_hint: Some("Enable Open Skydive Accessibility Service in Android Settings -> Accessibility".into()),
+            },
+            PlatformToolStatus {
+                name: "Android input (tap/swipe/keyevent)".into(),
+                role: "Touch & Keyboard Input".into(),
+                available: has_input,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "Android dumpsys window / am".into(),
+                role: "Window & App Control".into(),
+                available: has_dumpsys,
+                install_hint: None,
+            },
+            PlatformToolStatus {
+                name: "termux-clipboard / cmd clipboard".into(),
+                role: "Clipboard".into(),
+                available: has_clip,
+                install_hint: Some("Optional in Termux: pkg install termux-api".into()),
+            },
+            PlatformToolStatus {
+                name: if has_keystore {
+                    "Android Keystore (AES-256-GCM active)".into()
+                } else {
+                    "Android Keystore bridge (set by APK or OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY)".into()
+                },
+                role: "Secret Storage".into(),
+                available: has_keystore,
+                install_hint: if !has_keystore {
+                    Some("Launch via Open Skydive Android APK for Android Keystore-backed AES-256-GCM storage".into())
+                } else {
+                    None
+                },
+            },
+        ]
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         Vec::new()
     }

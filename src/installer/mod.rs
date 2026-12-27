@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "android"))]
 pub mod gui;
 pub mod ops;
 pub mod payload;
@@ -680,8 +681,17 @@ pub fn run_setup_cli(args: &[String]) -> AppResult<i32> {
             install_dir,
             source_dir,
         } => {
-            gui::run_installer_gui(uninstall_mode, install_dir, source_dir)?;
-            Ok(0)
+            #[cfg(not(target_os = "android"))]
+            {
+                gui::run_installer_gui(uninstall_mode, install_dir, source_dir)?;
+                Ok(0)
+            }
+            #[cfg(target_os = "android")]
+            {
+                let _ = (uninstall_mode, install_dir, source_dir);
+                eprintln!("Interactive desktop installer GUI is not supported on Android; use --silent or install the Android APK.");
+                Ok(1)
+            }
         }
     }
 }

@@ -51,9 +51,28 @@ Respond strictly with a single valid JSON object matching this schema:
 }
 All coordinates x, y must be in the coordinate space specified in the observation metadata (image pixels of the attached screenshot, or physical desktop coordinates when no image is attached)."#;
 
-/// Builds an OS-aware system prompt tailored for the target desktop platform (`"windows"`, `"linux"`, or `"macos"`).
+/// Builds an OS-aware system prompt tailored for `"windows"`, `"linux"`, `"macos"`, or `"android"`.
 pub fn build_agent_system_prompt_for_os(os: &str) -> String {
-    if os.eq_ignore_ascii_case("macos") {
+    if os.eq_ignore_ascii_case("android") {
+        let mut prompt = AGENT_SYSTEM_PROMPT
+            .replace(
+                "operating on Windows 10/11.",
+                "operating on an Android device (touchscreen + Accessibility UI tree).",
+            )
+            .replace("Read current Windows clipboard text", "Read current Android clipboard text")
+            .replace("C:\\\\Users\\\\Me\\\\Documents\\\\README.md", "/sdcard/Documents/README.md")
+            .replace("C:\\\\Users\\\\Me\\\\Documents", "/sdcard/Documents")
+            .replace("C:\\\\Users\\\\Me\\\\Projects", "/sdcard/Projects")
+            .replace("C:\\\\Users\\\\Me\\\\Downloads", "/sdcard/Download")
+            .replace("chrome.exe", "com.android.chrome")
+            .replace("notepad.exe", "com.google.android.keep")
+            .replace("Open Notepad", "Open Notes")
+            .replace("\"keys\": [\"Ctrl\", \"L\"]", "\"keys\": [\"Back\"]");
+        prompt.push_str(
+            "\nANDROID PLATFORM NOTES:\n- Click actions map to touchscreen taps (`input tap`), drags map to touch swipes (`input swipe`), and scroll actions perform directional finger swipes.\n- Use Android navigation keys (`Back`, `Home`, `Recents`, `Enter`) instead of desktop window hotkeys.\n- Prefer Android Accessibility UI element IDs when present; use `launch_app` with Android package names (e.g. \"com.android.chrome\", \"com.android.settings\") and `open_url` for web URLs.\n",
+        );
+        prompt
+    } else if os.eq_ignore_ascii_case("macos") {
         let mut prompt = AGENT_SYSTEM_PROMPT
             .replace(
                 "operating on Windows 10/11.",
@@ -171,5 +190,12 @@ mod tests {
         assert!(mac.contains("Cmd"));
         assert!(mac.contains("TextEdit"));
         assert!(!mac.contains("notepad.exe"));
+
+        let android = build_agent_system_prompt_for_os("android");
+        assert!(android.contains("Android device"));
+        assert!(android.contains("/sdcard/Documents"));
+        assert!(android.contains("com.android.chrome"));
+        assert!(android.contains("ANDROID PLATFORM NOTES"));
+        assert!(!android.contains("notepad.exe"));
     }
 }

@@ -798,6 +798,72 @@ impl CredentialStore for MacOsCredentialStore {
     }
 }
 
+/// Android Keystore-bridged `MasterKeyProvider` for `AeadEncryptedFileCredentialStore`.
+/// Expects a 32-byte key (64 hex chars or base64) unwrapped by the Android Keystore inside the
+/// native Android APK (`OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY`). Strictly fails closed if absent so
+/// secrets are never written with an unprotected or hardcoded key.
+#[cfg(any(target_os = "android", test))]
+pub struct AndroidKeystoreMasterKeyProvider {
+    env_var: String,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidKeystoreMasterKeyProvider {
+    pub fn new(env_var: impl Into<String>) -> Self {
+        Self {
+            env_var: env_var.into(),
+        }
+    }
+
+    fn decode_key(raw: &str) -> AppResult<Zeroizing<[u8; 32]>> {
+        let trimmed = raw.trim();
+        if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            let mut key = Zeroizing::new([0u8; 32]);
+            for i in 0..32 {
+                key[i] = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16)
+                    .map_err(|_| AppError::Credential("Invalid hex Android Keystore key".into()))?;
+            }
+            return Ok(key);
+        }
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|_| {
+                AppError::Credential(
+                    "OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY must be 64 hex chars or 32-byte base64".into(),
+                )
+            })?;
+        if bytes.len() != 32 {
+            return Err(AppError::Credential(
+                "Android Keystore master key must decode to exactly 32 bytes (256 bits)".into(),
+            ));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&bytes);
+        Ok(key)
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl MasterKeyProvider for AndroidKeystoreMasterKeyProvider {
+    fn load_or_create_key(&self) -> AppResult<Zeroizing<[u8; 32]>> {
+        let raw = std::env::var(&self.env_var).map_err(|_| {
+            AppError::Credential(format!(
+                "Android Keystore master key unavailable ({} not provided by host APK). Refusing insecure plaintext fallback.",
+                self.env_var
+            ))
+        })?;
+        Self::decode_key(&raw)
+    }
+
+    fn load_existing_key(&self) -> AppResult<Option<Zeroizing<[u8; 32]>>> {
+        match std::env::var(&self.env_var) {
+            Ok(raw) if !raw.trim().is_empty() => Ok(Some(Self::decode_key(&raw)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Creates the default platform credential store. Fails closed if the OS has no secure store.
 pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     #[cfg(windows)]
@@ -812,7 +878,17 @@ pub fn default_credential_store() -> Arc<dyn CredentialStore> {
     {
         Arc::new(MacOsCredentialStore::new("OpenSkydive"))
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let store_path = crate::cli::default_app_data_dir().join("android_keystore_vault.aead");
+        Arc::new(AeadEncryptedFileCredentialStore::new(
+            store_path,
+            Arc::new(AndroidKeystoreMasterKeyProvider::new(
+                "OPEN_SKYDIVE_ANDROID_KEYSTORE_KEY",
+            )),
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         Arc::new(UnavailableCredentialStore::new(
             "No OS-backed secure credential storage is configured for this platform.",
@@ -968,5 +1044,17 @@ mod tests {
         assert!(unavail.set_secret("k", "v").is_err());
         assert!(unavail.get_secret("k").is_err());
         assert!(unavail.delete_secret("k").is_err());
+    }
+
+    #[test]
+    fn android_keystore_provider_decodes_valid_keys_and_fails_closed_when_missing() {
+        let missing = AndroidKeystoreMasterKeyProvider::new("OPEN_SKYDIVE_TEST_MISSING_KEY_VAR");
+        assert!(missing.load_or_create_key().is_err());
+        assert!(missing.load_existing_key().unwrap().is_none());
+
+        let hex_key = "11".repeat(32);
+        let decoded = AndroidKeystoreMasterKeyProvider::decode_key(&hex_key).unwrap();
+        assert_eq!(*decoded, [0x11u8; 32]);
+        assert!(AndroidKeystoreMasterKeyProvider::decode_key("too-short").is_err());
     }
 }
