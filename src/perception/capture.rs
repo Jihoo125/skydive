@@ -578,7 +578,75 @@ pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     }])
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Parses Android `wm size` and `wm density` output into a high-DPI `MonitorInfo`.
+pub fn parse_android_wm_display(size_out: &str, density_out: &str) -> MonitorInfo {
+    let dim_re = regex::Regex::new(r"(\d+)\s*x\s*(\d+)").expect("valid android wm size regex");
+    let num_re = regex::Regex::new(r"(\d+)").expect("valid android wm density regex");
+
+    // Prefer Override size over Physical size when both are printed
+    let mut dims: Option<(u32, u32)> = None;
+    for line in size_out.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(c) = dim_re.captures(line) {
+            let pair = (
+                c[1].parse::<u32>().unwrap_or(1080).max(240),
+                c[2].parse::<u32>().unwrap_or(2400).max(240),
+            );
+            if lower.contains("override") || dims.is_none() {
+                dims = Some(pair);
+            }
+        }
+    }
+    let (w, h) = dims.unwrap_or((1080, 2400));
+
+    let mut dpi: Option<u32> = None;
+    for line in density_out.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(c) = num_re.captures(line) {
+            let val = c[1].parse::<u32>().unwrap_or(420).clamp(120, 640);
+            if lower.contains("override") || dpi.is_none() {
+                dpi = Some(val);
+            }
+        }
+    }
+    let scale = (dpi.unwrap_or(420) as f64 / 160.0).clamp(0.75, 4.0);
+
+    MonitorInfo {
+        id: "android-display-0".into(),
+        name: format!("Android Display ({}x{} @ {}dpi)", w, h, dpi.unwrap_or(420)),
+        x: 0,
+        y: 0,
+        width: w,
+        height: h,
+        work_x: 0,
+        work_y: 0,
+        work_width: w,
+        work_height: h,
+        scale_factor: scale,
+        is_primary: true,
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
+    let size_out = std::process::Command::new("/system/bin/wm")
+        .arg("size")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let density_out = std::process::Command::new("/system/bin/wm")
+        .arg("density")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    Ok(vec![parse_android_wm_display(&size_out, &density_out)])
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn list_monitors() -> AppResult<Vec<MonitorInfo>> {
     Ok(vec![MonitorInfo {
         id: "monitor-1".into(),
@@ -698,7 +766,7 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
 
 /// Creates a private (`0700`) per-user temporary file path on Unix (Linux & macOS) so transient
 /// desktop screenshots and OCR buffers are never placed in world-readable `/tmp`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 pub(crate) fn private_linux_temp_file(prefix: &str, ext: &str) -> AppResult<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -894,7 +962,51 @@ pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> A
     Ok(img.to_rgba8().into_raw())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+#[cfg(target_os = "android")]
+pub fn capture_desktop_region_rgba(x: i32, y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
+    use std::process::Command;
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Perception(
+            "Capture region width and height must be > 0".into(),
+        ));
+    }
+
+    let out = Command::new("/system/bin/screencap")
+        .arg("-p")
+        .output()
+        .or_else(|_| Command::new("screencap").arg("-p").output())
+        .map_err(|e| {
+            AppError::Perception(format!(
+                "Android screencap failed (enable MediaProjection in Open Skydive APK or run via ADB/shell): {}",
+                e
+            ))
+        })?;
+
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(AppError::Perception(
+            "Android screencap returned no image data (permission denied — grant MediaProjection or ADB shell access).".into(),
+        ));
+    }
+
+    let mut img = image::load_from_memory(&out.stdout).map_err(|e| {
+        AppError::Perception(format!("Failed decoding Android screencap PNG: {}", e))
+    })?;
+
+    if x > 0 || y > 0 || img.width() != width || img.height() != height {
+        let cx = (x.max(0) as u32).min(img.width().saturating_sub(1));
+        let cy = (y.max(0) as u32).min(img.height().saturating_sub(1));
+        let cw = width.min(img.width().saturating_sub(cx)).max(1);
+        let ch = height.min(img.height().saturating_sub(cy)).max(1);
+        img = img.crop_imm(cx, cy, cw, ch);
+    }
+    if img.width() != width || img.height() != height {
+        img = img.resize_exact(width, height, image::imageops::FilterType::Triangle);
+    }
+    Ok(img.to_rgba8().into_raw())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn capture_desktop_region_rgba(_x: i32, _y: i32, width: u32, height: u32) -> AppResult<Vec<u8>> {
     Ok(vec![24u8; (width as usize) * (height as usize) * 4])
 }
@@ -1088,5 +1200,17 @@ HDMI-A-1 \"LG Electronics\"
         assert_eq!((mons[0].width, mons[0].height), (1536, 960));
         assert!((mons[0].scale_factor - 2.0).abs() < 0.05);
         assert_eq!((mons[1].x, mons[1].width, mons[1].height), (1536, 2560, 1440));
+    }
+
+    #[test]
+    fn parses_android_wm_size_and_density_displays() {
+        let mon = parse_android_wm_display(
+            "Physical size: 1080x2400\nOverride size: 1440x3120\n",
+            "Physical density: 420\nOverride density: 560\n",
+        );
+        assert_eq!(mon.id, "android-display-0");
+        assert_eq!((mon.width, mon.height), (1440, 3120));
+        assert!((mon.scale_factor - 3.5).abs() < 0.05);
+        assert!(mon.is_primary);
     }
 }

@@ -269,7 +269,134 @@ pub fn inspect_foreground_uia(
     Ok(results)
 }
 
-#[cfg(not(windows))]
+/// Parses Android `uiautomator dump` XML hierarchy nodes into Open Skydive `UiElementNode`s
+/// with automatic password-field redaction and bounding-box center calculation.
+pub fn parse_android_uiautomator_xml(
+    xml: &str,
+    max_elements: usize,
+    redact_passwords: bool,
+) -> Vec<UiElementNode> {
+    let node_re = regex::Regex::new(r"<node\b([^>]+)>").expect("valid android uia node regex");
+    let attr_re =
+        regex::Regex::new(r#"([a-zA-Z0-9_-]+)="([^"]*)""#).expect("valid android attr regex");
+    let bounds_re = regex::Regex::new(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+        .expect("valid android bounds regex");
+
+    let mut out = Vec::new();
+    for cap in node_re.captures_iter(xml) {
+        if out.len() >= max_elements {
+            break;
+        }
+        let attrs_raw = &cap[1];
+        let mut text = String::new();
+        let mut content_desc = String::new();
+        let mut res_id = String::new();
+        let mut class_name = String::new();
+        let mut bounds = String::new();
+        let mut clickable = false;
+        let mut enabled = true;
+        let mut focusable = false;
+        let mut password = false;
+
+        for a in attr_re.captures_iter(attrs_raw) {
+            let k = &a[1];
+            let v = &a[2];
+            match k {
+                "text" => text = v.to_string(),
+                "content-desc" => content_desc = v.to_string(),
+                "resource-id" => res_id = v.to_string(),
+                "class" => class_name = v.to_string(),
+                "bounds" => bounds = v.to_string(),
+                "clickable" => clickable = v.eq_ignore_ascii_case("true"),
+                "enabled" => enabled = v.eq_ignore_ascii_case("true"),
+                "focusable" => focusable = v.eq_ignore_ascii_case("true"),
+                "password" => password = v.eq_ignore_ascii_case("true"),
+                _ => {}
+            }
+        }
+
+        let Some(bc) = bounds_re.captures(&bounds) else {
+            continue;
+        };
+        let x1: i32 = bc[1].parse().unwrap_or(0);
+        let y1: i32 = bc[2].parse().unwrap_or(0);
+        let x2: i32 = bc[3].parse().unwrap_or(0);
+        let y2: i32 = bc[4].parse().unwrap_or(0);
+        let width = x2 - x1;
+        let height = y2 - y1;
+        if width <= 2 || height <= 2 {
+            continue;
+        }
+
+        let short_type = class_name
+            .rsplit('.')
+            .next()
+            .unwrap_or("View")
+            .to_string();
+        let name = if !content_desc.trim().is_empty() {
+            content_desc.clone()
+        } else if !text.trim().is_empty() && !password {
+            text.clone()
+        } else if !res_id.trim().is_empty() {
+            res_id.rsplit('/').next().unwrap_or(&res_id).to_string()
+        } else {
+            String::new()
+        };
+
+        let value = if password && redact_passwords {
+            Some("[REDACTED_PASSWORD]".to_string())
+        } else if !text.trim().is_empty() && text != name {
+            Some(text.chars().take(160).collect())
+        } else {
+            None
+        };
+
+        if clickable || focusable || !name.is_empty() || value.is_some() {
+            let idx = out.len() + 1;
+            out.push(UiElementNode {
+                id: format!("e{}", idx),
+                name: name.chars().take(140).collect(),
+                control_type: short_type,
+                automation_id: res_id.chars().take(80).collect(),
+                class_name: class_name.chars().take(80).collect(),
+                value,
+                is_enabled: enabled,
+                is_offscreen: false,
+                is_keyboard_focusable: focusable,
+                x: x1,
+                y: y1,
+                width,
+                height,
+                center_x: x1 + width / 2,
+                center_y: y1 + height / 2,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "android")]
+pub fn inspect_foreground_uia(
+    max_elements: usize,
+    _max_depth: usize,
+    redact_passwords: bool,
+) -> AppResult<Vec<UiElementNode>> {
+    if let Ok(out) = std::process::Command::new("/system/bin/uiautomator")
+        .args(["dump", "/dev/stdout"])
+        .output()
+    {
+        if out.status.success() {
+            let xml = String::from_utf8_lossy(&out.stdout);
+            let parsed = parse_android_uiautomator_xml(&xml, max_elements, redact_passwords);
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub fn inspect_foreground_uia(
     _max_elements: usize,
     _max_depth: usize,
@@ -349,4 +476,33 @@ pub fn try_uia_set_value_at_point(x: i32, y: i32, text: &str) -> AppResult<bool>
 #[cfg(not(windows))]
 pub fn try_uia_set_value_at_point(_x: i32, _y: i32, _text: &str) -> AppResult<bool> {
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_android_uiautomator_xml_and_redacts_passwords() {
+        let xml = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="Search" resource-id="com.android.chrome:id/search_box" class="android.widget.EditText" content-desc="Search or type URL" clickable="true" enabled="true" focusable="true" password="false" bounds="[40,120][1040,220]" />
+  <node text="SuperSecret123" resource-id="com.example:id/pw_field" class="android.widget.EditText" content-desc="Password" clickable="true" enabled="true" focusable="true" password="true" bounds="[40,300][1040,400]" />
+  <node text="Sign In" resource-id="com.example:id/submit_btn" class="android.widget.Button" content-desc="" clickable="true" enabled="true" focusable="true" password="false" bounds="[40,450][540,550]" />
+</hierarchy>"#;
+
+        let nodes = parse_android_uiautomator_xml(xml, 50, true);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].name, "Search or type URL");
+        assert_eq!(nodes[0].control_type, "EditText");
+        assert_eq!((nodes[0].center_x, nodes[0].center_y), (540, 170));
+
+        assert_eq!(nodes[1].name, "Password");
+        assert_eq!(nodes[1].value.as_deref(), Some("[REDACTED_PASSWORD]"));
+        assert!(!format!("{:?}", nodes[1]).contains("SuperSecret123"));
+
+        assert_eq!(nodes[2].name, "Sign In");
+        assert_eq!(nodes[2].control_type, "Button");
+        assert_eq!((nodes[2].center_x, nodes[2].center_y), (290, 500));
+    }
 }

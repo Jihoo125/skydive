@@ -341,7 +341,43 @@ end tell
     Ok(Vec::new())
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Parses Android `dumpsys window` output to detect the focused package & activity.
+pub fn parse_android_dumpsys_focus(dumpsys_out: &str) -> Option<WindowInfo> {
+    let re = regex::Regex::new(r"(?:mCurrentFocus|mFocusedApp)=.*?\s+([a-zA-Z0-9_.\-]+/[a-zA-Z0-9_.$\-]+)")
+        .expect("valid android dumpsys focus regex");
+    for line in dumpsys_out.lines() {
+        if let Some(cap) = re.captures(line) {
+            let component = cap[1].trim();
+            let pkg = component.split('/').next().unwrap_or(component).to_string();
+            let activity = component.split('/').nth(1).unwrap_or("").to_string();
+            return Some(WindowInfo {
+                hwnd: 1,
+                title: if activity.is_empty() {
+                    pkg.clone()
+                } else {
+                    format!("{} ({})", pkg, activity.rsplit('.').next().unwrap_or(&activity))
+                },
+                class_name: activity,
+                process_id: 0,
+                process_name: pkg,
+                x: 0,
+                y: 0,
+                width: 1080,
+                height: 2400,
+                is_foreground: true,
+                is_minimized: false,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "android")]
+pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
+    Ok(get_foreground_window().into_iter().collect())
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
 pub fn list_visible_windows() -> AppResult<Vec<WindowInfo>> {
     Ok(Vec::new())
 }
@@ -436,7 +472,18 @@ pub fn get_foreground_window() -> Option<WindowInfo> {
             is_minimized: false,
         })
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let out = std::process::Command::new("/system/bin/dumpsys")
+            .args(["window", "windows"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return parse_android_dumpsys_focus(&String::from_utf8_lossy(&out.stdout));
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "android")))]
     {
         None
     }
@@ -899,5 +946,14 @@ mod tests {
         assert_eq!(wins[1].title, "Firefox - Open Skydive");
         assert!(wins[1].is_foreground);
         assert_eq!((wins[1].width, wins[1].height), (1920, 1040));
+    }
+
+    #[test]
+    fn parses_android_dumpsys_focused_activity() {
+        let sample = "  mCurrentFocus=Window{a1b2c3 u0 com.android.chrome/org.chromium.chrome.browser.ChromeTabbedActivity}\n";
+        let win = parse_android_dumpsys_focus(sample).unwrap();
+        assert_eq!(win.process_name, "com.android.chrome");
+        assert!(win.title.contains("ChromeTabbedActivity"));
+        assert!(win.is_foreground);
     }
 }
